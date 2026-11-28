@@ -18,7 +18,13 @@ pub enum Kind {
 
 pub struct GpuImage {
     pub image: vk::Image,
+    /// Attachment view (identity swizzle).
     pub view: vk::ImageView,
+    /// Sampled views by fetch-constant swizzle.
+    pub views: std::collections::HashMap<[u8; 4], vk::ImageView>,
+    pub layout: vk::ImageLayout,
+    /// Written by a `Resolve`: holds true RGBA, not the memory order of a CPU-filled texture.
+    pub resolved: bool,
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
@@ -27,6 +33,19 @@ pub struct GpuImage {
 }
 
 impl GpuImage {
+    /// Destroys the Vulkan objects; the caller guarantees no pending work uses them.
+    pub fn destroy(self, device: &ash::Device) {
+        // SAFETY: see above.
+        unsafe {
+            for v in self.views.into_values() {
+                device.destroy_image_view(v, None);
+            }
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+
     fn matches(&self, w: u32, h: u32, f: vk::Format, k: Kind) -> bool {
         (self.width, self.height, self.format, self.kind) == (w, h, f, k)
     }
@@ -102,7 +121,7 @@ impl Gpu {
         }
     }
 
-    fn depth_format(&self) -> vk::Format {
+    pub(crate) fn depth_format(&self) -> vk::Format {
         for f in [vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D24_UNORM_S8_UINT] {
             // SAFETY: valid instance and physical device.
             let p = unsafe { self.instance.get_physical_device_format_properties(self.phys, f) };
@@ -113,18 +132,14 @@ impl Gpu {
         vk::Format::D32_SFLOAT_S8_UINT
     }
 
-    fn ensure_image(&mut self, obj: u32, w: u32, h: u32, format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
+    pub(crate) fn ensure_image(&mut self, obj: u32, w: u32, h: u32, format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
         if self.images.get(&obj).is_some_and(|i| i.matches(w, h, format, kind)) {
             return Ok(&self.images[&obj]);
         }
         if let Some(old) = self.images.remove(&obj) {
-            // SAFETY: the old image may still be referenced by recorded work: wait before destroying.
-            unsafe {
-                let _ = self.device.device_wait_idle();
-                self.device.destroy_image_view(old.view, None);
-                self.device.destroy_image(old.image, None);
-                self.device.free_memory(old.memory, None);
-            }
+            if std::env::var_os("WN_GPU_IMGLOG").is_some() { eprintln!("[gpu] image {obj:#x} recreated: old {}x{} {:?} {:?} -> {w}x{h} {format:?} {kind:?}", old.width, old.height, old.format, old.kind); }
+            // The old image may still be referenced by recorded work: freed after the frame's fence.
+            self.garbage.push(old);
         }
         let depth = matches!(kind, Kind::Depth { .. });
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
@@ -167,7 +182,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, memory, width: w, height: h, format, kind }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, format, kind }
         };
         self.images.insert(obj, img);
         Ok(&self.images[&obj])

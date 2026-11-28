@@ -4,6 +4,7 @@
 use crate::bind::State;
 use crate::d3d17559 as t;
 use crate::decode::{self, Shadows};
+use crate::draw::{self, Source};
 use crate::vk::Gpu;
 use runtime::{mem, PPCContext};
 use std::fmt::Write as _;
@@ -60,7 +61,7 @@ pub fn complete_fences() {
     }
 }
 
-/// Native no-op that stands for a consumer not implemented yet (`Clear`, draws, `Resolve`, tiling).
+/// Completes a native call: returns 0 and keeps D3D's fence bookkeeping coherent.
 pub fn noop(c: &mut PPCContext) {
     c.r[3] = 0;
     complete_fences();
@@ -79,6 +80,7 @@ pub fn nothing(c: &mut PPCContext) {
 
 /// `Swap`: presents the frame.
 pub fn swap(c: &mut PPCContext) {
+    let front = u(c.r[4]);
     let wptr = mem::r32(t::CP_RB_WPTR);
     if wptr != WPTR_SEEN.swap(wptr, Ordering::Relaxed) && !WPTR_REPORTED.swap(true, Ordering::Relaxed) {
         eprintln!(
@@ -88,7 +90,7 @@ pub fn swap(c: &mut PPCContext) {
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
     if let Some(g) = GPU.lock().unwrap().as_mut() {
-        if let Err(e) = g.present(frame) {
+        if let Err(e) = g.present(frame, front) {
             eprintln!("[gpu] present failed at frame {frame}: {e}");
         }
     }
@@ -309,35 +311,123 @@ fn log_consumer(name: &str, c: &PPCContext) {
     // The float constants the bound shaders declare (first 4 of each), read from the device structure.
     for (label, container, consts) in [("vs", st.vs_container(), decode::read_vs_constants(dev)), ("ps", st.ps_container(), decode::read_ps_constants(dev))] {
         if let Some(sh) = g.as_ref().and_then(|g| g.shader(container)) {
-            let v: Vec<String> = sh.meta.float_constants.iter().take(4).map(|(r, n)| format!("c{r} {n}={:?}", consts[*r as usize % 256])).collect();
+            let v: Vec<String> = sh.meta.float_constants.iter().take(if std::env::var_os("WN_GPU_ALLC").is_some() { 64 } else { 4 }).map(|(r, n)| format!("c{r} {n}={:?}", consts[*r as usize % 256])).collect();
             eprintln!("[gpu]    {label} constants: {}", v.join("; "));
         }
     }
 }
 
-macro_rules! consumer {
-    ($($f:ident $name:literal;)*) => {
-        $(
-            /// Native consumer not implemented yet: logs on the traced frames, then completes.
-            pub fn $f(c: &mut PPCContext) {
-                log_consumer($name, c);
-                noop(c);
-            }
-        )*
-    };
+/// Prints an error once per distinct message (draws repeat every frame).
+pub fn warn_once(msg: &str) {
+    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(msg.to_string()) {
+        eprintln!("[gpu] {msg}");
+    }
 }
 
-consumer! {
-    clear "Clear";
-    begin_tiling "BeginTiling";
-    end_tiling "EndTiling";
-    draw_vertices_up "DrawVerticesUP";
-    draw_vertices "DrawVertices";
-    draw_indexed_vertices "DrawIndexedVertices";
-    resolve "Resolve";
+/// Runs `f` on the device with the recorded bindings; errors are reported once.
+fn with_gpu(what: &str, f: impl FnOnce(&mut Gpu, &State) -> Result<(), String>) {
+    let mut st = STATE.lock().unwrap();
+    let st = st.get_or_insert_with(State::default);
+    let mut g = GPU.lock().unwrap();
+    if let Some(g) = g.as_mut() {
+        if let Err(e) = f(g, st) {
+            warn_once(&format!("{what}: {e}"));
+        }
+    }
+}
+
+fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
+    if p == 0 {
+        return Vec::new();
+    }
+    (0..count.min(64))
+        .map(|i| {
+            let a = p + 16 * i;
+            (mem::r32(a) as i32, mem::r32(a + 4) as i32, mem::r32(a + 8) as i32, mem::r32(a + 12) as i32)
+        })
+        .collect()
+}
+
+/// `Clear(dev, count, rects, flags, color, z, stencil)`.
+pub fn clear(c: &mut PPCContext) {
+    log_consumer("Clear", c);
+    let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
+    with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z));
+    noop(c);
+}
+
+/// `BeginTiling(dev, flags, tileCount, tileRects, clearColor, z, stencil)`.
+pub fn begin_tiling(c: &mut PPCContext) {
+    log_consumer("BeginTiling", c);
+    let (tiles, z) = (read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
+    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, z));
+    noop(c);
+}
+
+/// `EndTiling(dev, flags, resolveRects, destTexture, ...)`.
+pub fn end_tiling(c: &mut PPCContext) {
+    log_consumer("EndTiling", c);
+    let dest = u(c.r[6]);
+    with_gpu("EndTiling", |g, _| g.end_tiling(dest));
+    noop(c);
+}
+
+/// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`.
+pub fn resolve(c: &mut PPCContext) {
+    log_consumer("Resolve", c);
+    let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
+    let rect = read_rects(1, u(c.r[5])).first().copied();
+    with_gpu("Resolve", |g, st| {
+        g.resolve(st, dest, rect)?;
+        // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL (unused by the animation, flags are 0).
+        if flags & 0x300 != 0 {
+            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z)?;
+        }
+        Ok(())
+    });
+    noop(c);
+}
+
+static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
+fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
+    log_consumer(name, c);
+    let dev = mem::r32(t::DEVICE_GLOBAL);
+    with_gpu(name, |g, st| {
+        if logging() {
+            let k = format!("{name} {} {}", shader_name(Some(g), st.vs_container()), shader_name(Some(g), st.ps_container()));
+            *DRAW_COUNTS.lock().unwrap().get_or_insert_with(Default::default).entry(k).or_insert(0) += 1;
+        }
+        g.draw(st, dev, prim, src)
+    });
+    noop(c);
+}
+
+/// `DrawVerticesUP(dev, prim, vertexCount, pData, stride)`.
+pub fn draw_vertices_up(c: &mut PPCContext) {
+    let (prim, count, data, stride) = (u(c.r[4]), u(c.r[5]), u(c.r[6]), u(c.r[7]));
+    draw_call("DrawVerticesUP", c, prim, Source::UserData { count, data, stride });
+}
+
+/// `DrawVertices(dev, prim, startVertex, vertexCount)`.
+pub fn draw_vertices(c: &mut PPCContext) {
+    let (prim, start, count) = (u(c.r[4]), u(c.r[5]), u(c.r[6]));
+    draw_call("DrawVertices", c, prim, Source::Streams { start, count });
+}
+
+/// `DrawIndexedVertices(dev, prim, baseVertex, startIndex, indexCount)`: ribbons draw slices of one index
+/// buffer (`r6` = first index, `r7` = count, they add up to the buffer's length).
+pub fn draw_indexed_vertices(c: &mut PPCContext) {
+    let (prim, base_vertex, start_index, count) = (u(c.r[4]), u(c.r[5]) as i32, u(c.r[6]), u(c.r[7]));
+    draw_call("DrawIndexedVertices", c, prim, Source::Indexed { start_index, base_vertex, count });
 }
 
 pub fn report() -> String {
+    if let Some(m) = DRAW_COUNTS.lock().unwrap().as_ref() {
+        for (k, n) in m {
+            eprintln!("[gpu] draws {k}: {n}");
+        }
+    }
     format!(
         "[gpu] {} frames presented, {} fence mailbox updates",
         FRAMES.load(Ordering::Relaxed),

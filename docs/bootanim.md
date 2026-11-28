@@ -267,6 +267,31 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    thread moved to `video.rs`); the 17559 offsets are in `crates/gpu/src/d3d17559.rs`. `Start` returns after ~11 s (release).
    Run: `cargo run --release -p run -- '$flash_bootanim.xex' bootanim [--headless] [--dump-frames <dir> --dump-at 0,100]`
    (frame numbers count `Swap` calls from 0; PNGs are `frame-<n>.png`).
+   **Batches 3-4 done (2026-11-28).** `crates/gpu/src/draw.rs`: one command buffer per frame (begun at the first call after
+   a `Swap`, submitted and fenced by `present`), dynamic rendering (Vulkan 1.3) into the images of the current surfaces,
+   layouts tracked per image (full barrier at each change), a 24 MiB host-visible ring for vertices, indices, the two 4 KiB
+   constant blocks and texture uploads (a bigger ring fails with out-of-device-memory on the 6 GB discrete GPU). Draws build
+   pipelines from a state key (shaders, vertex layout, topology, blend, depth, cull, colour mask), take attributes from the
+   declaration element of the same usage, byte-swap vertices (32-bit words) and indices (16-bit), turn quad lists into
+   indexed triangles, restart strips on `0xFFFF`, and use a negative-height viewport (the shadows' `YSCALE = -h/2` is the
+   D3D convention). CPU textures are uploaded with their endian swap and fetch swizzle, re-uploaded when a hash of their
+   bytes changes; resolve outputs stay images. `Clear` uses 360 flags (`0xF` colour, `0x10` depth, `0x20` stencil; the colour
+   is `D3DCOLOR`), `Resolve` and `EndTiling` are image copies, `BeginTiling` switches to a 1280x720 pair (cleared, viewport
+   and scissor = union of the tile rectangles). `Swap` presents the texture it is given. Facts found on the way:
+   `DrawIndexedVertices` is `(dev, prim, baseVertex = r5, startIndex = r6, indexCount = r7)` (the ribbons draw slices of one
+   index buffer); the index buffer header holds the size in whole dwords (an odd count of 16-bit indices is one short);
+   texture fetch constants carry the guest address of the data (`0xE0xxxxxx` view), not a physical page; `PA_SU_SC_MODE_CNTL`
+   bit 2 set means counter-clockwise front faces (the other way round, every closed mesh was culled inside out).
+   Debug: `WN_DUMP_OBJS=0x1032f2c0,...` with `--dump-at` also writes those images; `WN_GPU_LOG` also counts draws per shader pair.
+   **Result.** The whole sequence renders and `WN_VK_VALIDATION=1` reports no error or warning over a full run (about 635
+   frames in 10.6 s). Against the video (frames at 60 Hz, `ffmpeg -ss N/60`; the timeline follows wall time, so our frame N
+   matches the video within about 0.1 s): background gradient, white sphere with its lighting, green/yellow ribbons (the five
+   glow layers and the large layer included), the blur halo, the green X appearing on the sphere, the fade into the logo and
+   the "XBOX 360" text all match in shape, colour and timing (side by side images in the session notes: 1.0 s, 3.4 s, 4.5 s,
+   8.0 s). **Differences:** the floor shadows (soft ellipses under the ribbons and the sphere) are missing or misplaced: the
+   floor quad `S5/S6` asks for a normal its declaration does not have (we feed an up vector) and its shadow map comes out
+   too small; the video's ribbons have a painterly softness from compression; MSAA is off (1x), so edges are harder than the
+   hardware's 2x; the half-pixel offset is not applied; `PersistDisplay` keeps the last image but nothing re-presents it.
 5. Audio (§5); sound in sync with the picture.
 
 Open: what XAM really passes to `Start` (`r3`, `r4`) and whether it uses exports #2 and #3 (to settle

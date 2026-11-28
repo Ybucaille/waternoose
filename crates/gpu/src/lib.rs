@@ -6,6 +6,7 @@
 pub mod bind;
 pub mod d3d17559;
 pub mod decode;
+pub(crate) mod draw;
 pub mod native;
 mod res;
 pub mod shaders;

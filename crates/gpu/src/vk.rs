@@ -41,10 +41,13 @@ pub struct Gpu {
     pub(crate) device: Device,
     pub(crate) shaders: std::collections::HashMap<u32, crate::shaders::Shader>,
     pub(crate) images: std::collections::HashMap<u32, crate::res::GpuImage>,
-    queue: vk::Queue,
-    cmd: vk::CommandBuffer,
+    pub(crate) queue: vk::Queue,
+    pub(crate) cmd: vk::CommandBuffer,
     fence: vk::Fence,
     front: vk::Image,
+    pub(crate) garbage: Vec<crate::res::GpuImage>,
+    pub(crate) r: crate::draw::Renderer,
+    last_front: u32,
     readback: Option<(vk::Buffer, *mut u8)>,
     surf: Option<Surf>,
     deadline: Instant,
@@ -77,15 +80,6 @@ pub(crate) fn find_memory(inst: &Instance, phys: vk::PhysicalDevice, bits: u32, 
     (0..p.memory_type_count).find(|&i| bits & (1 << i) != 0 && p.memory_types[i as usize].property_flags.contains(want))
 }
 
-/// HSV (s = v = 1) hue in degrees to RGB.
-fn hue(h: f32) -> [f32; 3] {
-    let x = |n: f32| {
-        let k = (n + h / 60.0) % 6.0;
-        1.0 - k.min(4.0 - k).clamp(0.0, 1.0)
-    };
-    [x(5.0), x(3.0), x(1.0)]
-}
-
 impl Gpu {
     pub fn new(cfg: &Config) -> Result<Gpu, String> {
         // SAFETY: loads the system Vulkan loader.
@@ -113,7 +107,7 @@ impl Gpu {
         if have_layer {
             exts.push(ext::debug_utils::NAME.as_ptr());
         }
-        let app = vk::ApplicationInfo::default().application_name(c"waternoose").api_version(vk::API_VERSION_1_1);
+        let app = vk::ApplicationInfo::default().application_name(c"waternoose").api_version(vk::API_VERSION_1_3);
         let mut ci = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts);
         if have_layer {
             ci = ci.enabled_layer_names(&layers);
@@ -169,7 +163,8 @@ impl Gpu {
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let dev_exts = if windowed { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
-        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dev_exts);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dev_exts).push_next(&mut f13);
         // SAFETY: valid physical device and structures.
         let device = unsafe { instance.create_device(phys, &dci, None) }.map_err(vkerr)?;
         // SAFETY: queue 0 of the family was requested.
@@ -212,7 +207,11 @@ impl Gpu {
             Some(d) => crate::shaders::load(&device, d)?,
             None => std::collections::HashMap::new(),
         };
+        let r = crate::draw::Renderer::new(&instance, phys, &device)?;
         let mut g = Gpu {
+            r,
+            garbage: Vec::new(),
+            last_front: 0,
             shaders,
             images: std::collections::HashMap::new(),
             _entry: entry,
@@ -336,7 +335,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn barrier(&self, image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags) {
+    pub(crate) fn barrier(&self, image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags) {
         let b = vk::ImageMemoryBarrier::default()
             .old_layout(from)
             .new_layout(to)
@@ -377,11 +376,10 @@ impl Gpu {
         Ok(None)
     }
 
-    /// Renders and presents frame number `frame` (0-based count of swaps).
-    pub fn present(&mut self, frame: u64) -> Result<(), String> {
-        let colour = hue((frame * 3 % 360) as f32);
+    /// Submits the frame recorded so far and presents the front-buffer texture `front_obj` (frame number
+    /// `frame`, a 0-based count of swaps). A frame that never drew shows the last front buffer, or black.
+    pub fn present(&mut self, frame: u64, front_obj: u32) -> Result<(), String> {
         let dump = self.dump_dir.is_some() && self.dump_at.contains(&frame);
-        let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
 
         // Acquire first (it is what paces a windowed run at the display rate).
@@ -396,22 +394,33 @@ impl Gpu {
         }
         self.deadline = self.deadline.max(now - Duration::from_millis(50)) + Duration::from_nanos(16_666_667);
 
-        // SAFETY: the previous submission completed (we wait for the fence every frame).
-        unsafe {
-            self.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
-            self.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
-        }
-        self.barrier(self.front, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
-        // SAFETY: recording; front is in GENERAL.
-        unsafe {
-            self.device.cmd_clear_color_image(self.cmd, self.front, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [colour[0], colour[1], colour[2], 1.0] }, &[sub]);
-        }
-        self.barrier(self.front, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+        self.ensure_recording()?;
+        self.end_rendering();
+        let key = if self.images.contains_key(&front_obj) {
+            self.last_front = front_obj;
+            front_obj
+        } else {
+            self.last_front
+        };
+        let src = if let Some(img) = self.images.get(&key).map(|i| i.image) {
+            self.transition(key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            img
+        } else {
+            // Nothing was ever rendered: black.
+            self.barrier(self.front, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            // SAFETY: recording; front is in GENERAL.
+            unsafe { self.device.cmd_clear_color_image(self.cmd, self.front, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[sub]) };
+            self.barrier(self.front, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+            self.front
+        };
+        let (sw, sh) = self.images.get(&key).map_or((WIDTH, HEIGHT), |i| (i.width, i.height));
+        let src_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
         if dump {
             let (buf, _) = self.readback.unwrap();
-            let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: WIDTH, height: HEIGHT, depth: 1 });
+            let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: sw.min(WIDTH), height: sh.min(HEIGHT), depth: 1 });
             // SAFETY: recording; sizes match the buffer.
-            unsafe { self.device.cmd_copy_image_to_buffer(self.cmd, self.front, vk::ImageLayout::GENERAL, buf, &[region]) };
+            unsafe { self.device.cmd_copy_image_to_buffer(self.cmd, src, src_layout, buf, &[region]) };
         }
         let mut wait = Vec::new();
         let mut signal = Vec::new();
@@ -420,12 +429,12 @@ impl Gpu {
             self.barrier(img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
             let blit = vk::ImageBlit {
                 src_subresource: layers,
-                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: WIDTH as i32, y: HEIGHT as i32, z: 1 }],
+                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: sw as i32, y: sh as i32, z: 1 }],
                 dst_subresource: layers,
                 dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: s.extent.width as i32, y: s.extent.height as i32, z: 1 }],
             };
             // SAFETY: recording; both images are in the layouts given.
-            unsafe { self.device.cmd_blit_image(self.cmd, self.front, vk::ImageLayout::GENERAL, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR) };
+            unsafe { self.device.cmd_blit_image(self.cmd, src, src_layout, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR) };
             self.barrier(img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty());
             wait.push(s.acquire);
             signal.push(s.done[i]);
@@ -436,6 +445,7 @@ impl Gpu {
         // SAFETY: recorded command buffer, fence unsignalled.
         unsafe {
             self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
+            self.r.recording = false;
             self.device.queue_submit(self.queue, &[submit], self.fence).map_err(vkerr)?;
         }
         if let (Some(i), Some(s)) = (target, self.surf.as_ref()) {
@@ -454,23 +464,61 @@ impl Gpu {
             self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
             self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
+        for g in self.garbage.drain(..) {
+            g.destroy(&self.device);
+        }
         if dump {
-            self.write_png(frame)?;
+            self.write_png(frame, sw.min(WIDTH), sh.min(HEIGHT), &format!("frame-{frame}"))?;
+            // Debug: WN_DUMP_OBJS=0x1032f2c0,... also writes those images (`obj-<addr>-<frame>.png`).
+            if let Ok(v) = std::env::var("WN_DUMP_OBJS") {
+                for k in v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()) {
+                    if let Err(e) = self.dump_image(k, frame) {
+                        eprintln!("[gpu] dump {k:#x}: {e}");
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    fn write_png(&self, frame: u64) -> Result<(), String> {
+    /// Copies image `key` to the readback buffer in its own submission and writes a PNG.
+    fn dump_image(&mut self, key: u32, frame: u64) -> Result<(), String> {
+        let Some((w, h)) = self.images.get(&key).map(|i| (i.width.min(WIDTH), i.height.min(HEIGHT))) else {
+            return Err("no such image".into());
+        };
+        self.ensure_recording()?;
+        self.end_rendering();
+        self.transition(key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let (buf, _) = self.readback.unwrap();
+        let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let cmds = [self.cmd];
+        // SAFETY: recording; the image is in TRANSFER_SRC; we wait for the fence.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.cmd, self.images[&key].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+            self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
+            self.r.recording = false;
+            self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
+            self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+            self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
+        }
+        let n = format!("obj-{key:x}-{frame}");
+        self.write_png(frame, w, h, &n)
+    }
+
+    fn write_png(&self, _frame: u64, w: u32, h: u32, name: &str) -> Result<(), String> {
         let (_, p) = self.readback.unwrap();
         // SAFETY: the buffer is HOST_COHERENT, mapped for its whole size, and the copy has completed.
-        let data = unsafe { std::slice::from_raw_parts(p, (WIDTH * HEIGHT * 4) as usize) };
-        let path = self.dump_dir.as_ref().unwrap().join(format!("frame-{frame}.png"));
+        let mut data = unsafe { std::slice::from_raw_parts(p, (w * h * 4) as usize) }.to_vec();
+        // The display ignores alpha: dumps show what the TV would.
+        data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
+        let path = self.dump_dir.as_ref().unwrap().join(format!("{name}.png"));
         let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), WIDTH, HEIGHT);
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(data).map_err(|e| e.to_string())?;
+        w.write_image_data(&data).map_err(|e| e.to_string())?;
         eprintln!("[gpu] dumped {}", path.display());
         Ok(())
     }
