@@ -44,7 +44,7 @@ const SWAP: u32 = 0x9802_91F0;
 #[derive(Clone, Copy)]
 enum Kind {
     Guest,
-    Wrap(fn(&mut PPCContext)),
+    Wrap(fn(&mut PPCContext, &[u64; 8])),
     Native(fn(&mut PPCContext)),
 }
 use Kind::{Guest, Native, Wrap};
@@ -54,8 +54,10 @@ unsafe fn body(c: *mut PPCContext, kind: Kind, name: &str, cache: &AtomicUsize) 
     match kind {
         Guest => unsafe { real(name, cache)(c) },
         Wrap(h) => {
+            // The guest body clobbers r3..r10: the hook gets the arguments as they were at the call.
+            let args: [u64; 8] = unsafe { std::array::from_fn(|i| (*c).r[3 + i]) };
             unsafe { real(name, cache)(c) };
-            h(unsafe { &mut *c });
+            h(unsafe { &mut *c }, &args);
         }
         Native(f) => f(unsafe { &mut *c }),
     }
@@ -255,11 +257,11 @@ entries! {
     e15 0x980229E8 "f_980229E8" "SetRenderState_ColorWriteEnable" Guest;
     e16 0x980235C0 "f_980235C0" "SetSamplerState_MinFilter" Guest;
     e17 0x98023768 "f_98023768" "SetSamplerState_MagFilter" Guest;
-    e18 0x980240E0 "f_980240E0" "SetStreamSource" Guest;
-    e19 0x98024200 "f_98024200" "SetIndices" Guest;
+    e18 0x980240E0 "f_980240E0" "SetStreamSource" Wrap(native::set_stream_source);
+    e19 0x98024200 "f_98024200" "SetIndices" Wrap(native::set_indices);
     e20 0x98024290 "f_98024290" "GetRenderTarget" Guest;
     e21 0x980242D8 "f_980242D8" "GetDepthStencilSurface" Guest;
-    e22 0x98024CD8 "f_98024CD8" "SetDepthStencilSurface" Guest;
+    e22 0x98024CD8 "f_98024CD8" "SetDepthStencilSurface" Wrap(native::set_depth_stencil);
     e23 0x98024FB0 "f_98024FB0" "SetRenderTarget" Guest;
     e24 0x980250F0 "f_980250F0" "Texture_Unlock" Guest;
     e25 0x980268A8 "f_980268A8" "BaseTexture_GetLevelCount" Guest;
@@ -267,25 +269,25 @@ entries! {
     e27 0x980268C0 "f_980268C0" "Texture_GetLevelAddress" Guest;
     e28 0x980268E0 "f_980268E0" "CreateTexture" Guest;
     e29 0x98026A00 "f_98026A00" "CreateRenderTarget" Guest;
-    e30 0x98026B38 "f_98026B38" "SetTexture" Guest;
+    e30 0x98026B38 "f_98026B38" "SetTexture" Wrap(native::set_texture);
     e31 0x98027560 "f_98027560" "SetVertexShaderConstantF" Guest;
     e32 0x98027638 "f_98027638" "SetPixelShaderConstantF" Guest;
-    e33 0x98027748 "f_98027748" "SetPixelShader" Guest;
-    e34 0x98027950 "f_98027950" "SetVertexShader" Guest;
-    e35 0x98027B68 "f_98027B68" "SetVertexDeclaration" Guest;
-    e36 0x98027C70 "f_98027C70" "CreateVertexDeclaration" Guest;
-    e37 0x98027F38 "f_98027F38" "CreatePixelShader" Guest;
-    e38 0x98028120 "f_98028120" "CreateVertexShader" Guest;
+    e33 0x98027748 "f_98027748" "SetPixelShader" Wrap(native::set_pixel_shader);
+    e34 0x98027950 "f_98027950" "SetVertexShader" Wrap(native::set_vertex_shader);
+    e35 0x98027B68 "f_98027B68" "SetVertexDeclaration" Wrap(native::set_vertex_declaration);
+    e36 0x98027C70 "f_98027C70" "CreateVertexDeclaration" Wrap(native::create_declaration);
+    e37 0x98027F38 "f_98027F38" "CreatePixelShader" Wrap(native::create_shader);
+    e38 0x98028120 "f_98028120" "CreateVertexShader" Wrap(native::create_shader);
     e39 0x980291E8 "f_980291E8" "Device_SyncPresent" Native(native::nothing);
     e40 0x980291F0 "f_980291F0" "Swap" Native(native::swap);
     e41 0x98029958 "f_98029958" "Device_FinishFrame" Native(native::nothing);
-    e42 0x9802ACE8 "f_9802ACE8" "Clear" Native(native::noop);
-    e43 0x9802B038 "f_9802B038" "BeginTiling" Native(native::noop);
-    e44 0x9802B3A8 "f_9802B3A8" "EndTiling" Native(native::noop);
-    e45 0x9802BD30 "f_9802BD30" "DrawVerticesUP" Native(native::noop);
-    e46 0x9802BD78 "f_9802BD78" "DrawVertices" Native(native::noop);
-    e47 0x9802C190 "f_9802C190" "DrawIndexedVertices" Native(native::noop);
-    e48 0x9802E190 "f_9802E190" "Resolve" Native(native::noop);
+    e42 0x9802ACE8 "f_9802ACE8" "Clear" Native(native::clear);
+    e43 0x9802B038 "f_9802B038" "BeginTiling" Native(native::begin_tiling);
+    e44 0x9802B3A8 "f_9802B3A8" "EndTiling" Native(native::end_tiling);
+    e45 0x9802BD30 "f_9802BD30" "DrawVerticesUP" Native(native::draw_vertices_up);
+    e46 0x9802BD78 "f_9802BD78" "DrawVertices" Native(native::draw_vertices);
+    e47 0x9802C190 "f_9802C190" "DrawIndexedVertices" Native(native::draw_indexed_vertices);
+    e48 0x9802E190 "f_9802E190" "Resolve" Native(native::resolve);
     e49 0x9802E1E0 "f_9802E1E0" "PersistDisplay" Native(native::nothing);
     e50 0x9802E738 "f_9802E738" "CreateVertexBuffer" Guest;
     e51 0x9802E800 "f_9802E800" "VertexBuffer_Unlock" Guest;
@@ -295,7 +297,7 @@ entries! {
     e55 0x9802F918 "f_9802F918" "VertexBuffer_Lock" Guest;
     e56 0x9802F968 "f_9802F968" "IndexBuffer_Lock" Guest;
     // Internals (not entry points of the animation): the fence waits and the render-target setter.
-    e57 0x98024948 "f_98024948" "SetRenderTarget_internal" Guest;
+    e57 0x98024948 "f_98024948" "SetRenderTarget_internal" Wrap(native::set_render_target);
     e58 0x98030058 "f_98030058" "BlockUntilFence" Native(native::wait);
     e59 0x980316E8 "f_980316E8" "BlockUntilIdle" Native(native::wait);
 }

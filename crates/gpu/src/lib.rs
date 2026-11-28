@@ -3,8 +3,12 @@
 //! Batch 1: instance, device, window or headless, `Swap` presenting a 1280x720 image cleared to a
 //! colour that follows the frame number, fence bookkeeping, frame dump.
 
+pub mod bind;
 pub mod d3d17559;
+pub mod decode;
 pub mod native;
+mod res;
+pub mod shaders;
 mod vk;
 
 pub use vk::WindowHandles;
@@ -22,6 +26,8 @@ pub struct Config {
     pub dump_dir: Option<PathBuf>,
     /// Frame numbers (0-based count of `Swap` calls) to dump.
     pub dump_at: Vec<u64>,
+    /// Directory with `index.txt`, `S<n>.spv` and `S<n>.meta` (`run` writes `cache/<sha1>/shaders/`).
+    pub shader_dir: Option<PathBuf>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();

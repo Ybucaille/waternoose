@@ -105,9 +105,9 @@ layout the animation and the rest of D3D expect, and nothing of it has to be rew
   fetch constants (`dev+0x480 + 24*slot`: textures, with the sampler bits the animation pokes), render-state shadows. Those
   shadows are Xenos register values (formats in Xenia's `register_file`/`xenos.h`, read only): `RB_DEPTHCONTROL` `dev+0x2934`,
   `RB_COLORCONTROL` (alpha test) `dev+0x293C`, `PA_SU_SC_MODE_CNTL` (cull) `dev+0x2948`, `RB_BLENDCONTROL` `dev+0x2FF8`/`+0x2FFC`,
-  colour mask, and the viewport/window-offset/scissor shadows (`PA_CL_VPORT_*`, `PA_SC_WINDOW_*`: offsets to find from D3D's
-  `SetViewport` and from the draw-time flush, logged at the first draws; no viewport call runs, yet passes of 320x180 and
-  128x128 exist, so the default viewport D3D derives must be learnt, not guessed).
+  colour mask (`dev+0x28DC`), and the viewport/scissor shadows (settled, see "Viewport and render-target state" below; all offsets
+  in `d3d17559.rs`, decoders in `crates/gpu/src/decode.rs`). The `RB_BLENDCONTROL0` to read is the final value at `dev+0x2938`
+  (D3D's raw blend state at `0x2FF8/0x2FFC` is its input; blend disabled stores `0x00010001`).
 - **No PM4 is written any more** (all writers replaced). The native layer keeps D3D's fence bookkeeping coherent itself: after
   each native call that would have inserted a fence it stores the next fence number (`*(dev+0x2B1C)`) in the mailbox
   (`*(dev+0x2B10)`), and clears the in-flight count (`dev+0x2B90`). `crates/kernel/src/gpu.rs` (ring follower, idle GPU) is
@@ -310,8 +310,38 @@ inv src alpha), mesh 0x421E S9/S10 sampling the 256x256 texture, mesh 0x70D x3 S
 
 Mid-run totals per frame: 33 `DrawIndexedVertices`, 33 `DrawVerticesUP`, 1 `DrawVertices`, 30 `Resolve`, 8 `Clear`, 63 shader
 pairs, 98 vertex and 50 pixel constant uploads, 40 `SetTexture`. Every sampled texture but the 5 procedural ones is a `Resolve` output.
-Open: no `SetRenderTarget` or viewport call runs, yet passes at 1280x720 and 1280x256 coexist: the RT switch is presumably done
-by `SetDepthStencilSurface` inside D3D (log the internal setter `0x98024948` in step 4).
+**Viewport and render-target state** (settled by batch 2, `WN_GPU_LOG=1` logs frames 1 and 3, `WN_GPU_LOG=1,3,300` any list):
+- The RT switch is done by the *internal* setter `0x98024948` (called from D3D's own code, not from the animation's call sites):
+  it stores the surface at `dev+0x3210+4*i` and, for RT 0, calls `0x980248B8`, which copies the surface words to the shadows
+  (`+24` -> `RB_SURFACE_INFO` `dev+0x2880`, `+28` -> `RB_COLOR_INFO` `dev+0x2884`) and then applies the default viewport
+  (global at `0x98002AA0`: x 0, y 0, w 65535, h 65535, z 0..1) through `SetViewport`'s body `0x980245B0`, which **clamps it to the
+  target's size** (header `+36`; while tiling, to the extents at `dev+0x34F4/0x34F8`). `SetDepthStencilSurface` stores at
+  `dev+0x3220`, `+28` -> `RB_DEPTH_INFO` `dev+0x2888`. That is how the passes get their extent with no viewport call: each pass has a
+  render-target *surface* of exactly its size (128x128 `0x1032F280`, 320x180 `0x1032F4A0`, 1280x720 `0x103E7010`, tile buffer 1280x256
+  `0x103E6FD0`), viewport and scissor equal that size, and the `Resolve` with a NULL source rect takes the destination's size.
+- Shadows (all 32-bit host-order words of the guest struct): `PA_CL_VPORT_XSCALE..ZOFFSET` floats at `dev+0x2908..0x291C`
+  (XSCALE = w/2, XOFFSET = x + w/2, YSCALE = -h/2, YOFFSET = y + h/2, ZSCALE = maxz - minz, ZOFFSET = minz; `SetViewport`'s own
+  arguments as stored: `dev+0x32E0` x, y, w, h, minz, maxz); `PA_SC_WINDOW_SCISSOR_TL/BR` `dev+0x28C4/0x28C8` (left | top << 16,
+  right | bottom << 16; the scissor rect `SetScissorRect` `0x98023FE8` stores at `dev+0x32FC` is only its input; it intersects the
+  viewport rectangle when `dev+0x3000` is set); `PA_CL_VTE_CNTL` `dev+0x294C` (`0x43F`: scale and offset of x, y, z enabled);
+  `RB_DEPTHCONTROL` `+0x2934`, `RB_COLORCONTROL` `+0x293C`, `PA_SU_SC_MODE_CNTL` `+0x2948`, `RB_COLOR_MASK` `+0x28DC`.
+  `PA_SC_WINDOW_OFFSET` is **not** shadowed: `0x98021A38` writes it to the ring (0 outside tiling, minus the tile origin per tile).
+- Current surfaces (from the wrapped setters, matching the device struct at every consumer call). Frames 1 and 3: DS is
+  `0x103E7050` (1280x256, header says 4 samples) throughout. Passes of the glow layers: RT 0 = `0x1032F280` (128x128, 4x): `Clear`,
+  mesh `DrawIndexedVertices` S2/S3, `Resolve` into texture `0x1032F1E0` (first layer) or `0x1032F230`, then blur quads S0/S11 and
+  S0/S12 with their `Resolve`s into the same texture. Final scene: `SetRenderTarget(0, 0x103E6FD0)` (1280x256, 4x) just before
+  `BeginTiling`; draws S13/S14, S5/S6, S9/S10, S15/S16 into it; `EndTiling` resolves into the front buffer. Later frames add
+  `0x1032F4A0` (320x180) for glow layers and `0x103E7010` + DS `0x103E7090` (1280x720, 1x) for the large layer, then restore.
+- Native `BeginTiling` must do what the guest body did at `0x9802B1D0`: set the viewport to the union of the tile rectangles
+  (1280x720; `SetRenderTarget` had clamped it to 1280x256) and `EndTiling` (`0x9802B388`) restores the default viewport.
+- Vertex declaration elements are 12 bytes: dword 0 = stream << 16 | byte offset, dword 1 = Xenos vertex format word (low 6 bits
+  `VertexFormat`: 57 float3, 37 float2, 38 float4, 6 8_8_8_8; the rest are swizzle/sign bits, constant here), dword 2 = method
+  (byte 0), usage (byte 1, D3DDECLUSAGE: 0 position, 3 normal, 5 texcoord, 10 colour), usage index (byte 2), byte 3 is stack garbage.
+  End marker: stream 0xFF. The 13 declarations: float3 + float3 + float2 (stride 32), float3, float3 + float2, float3 + float4.
+- Surface header (`CreateRenderTarget`): `+24` `RB_SURFACE_INFO` (pitch bits 0-13, samples code bits 16-17: 0 1x, 1 2x, 2 4x; the
+  surfaces called "2x MSAA" above carry code 2, i.e. 4 samples by Xenia's table: to settle in batch 5), `+28` `RB_COLOR_INFO`/`RB_DEPTH_INFO` (EDRAM base), `+32` depth only, `+36` size (width-1 in bits
+  18-31, height-1 in bits 3-17), `+40` D3D format. A vertex buffer header's `+24/+28` are the two dwords of a vertex fetch constant
+  (address `& ~3`, a physical view `0xE0xxxxxx`; size in dwords bits 2-25 of `+28`).
 
 Shaders (container address): S0 `0x98000690` VS (quad), S1 `0x980007D8` PS, S2 `0x980008E0` VS (mesh), S3 `0x98000A08` PS (mesh),
 S4 `0x98000AD0` PS, S5 `0x98000D60` VS, S6 `0x98001018` PS, S7 `0x98001128` PS, S8 `0x98001248` PS (fade), S9 `0x98001528` VS,

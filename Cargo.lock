@@ -1458,6 +1458,7 @@ dependencies = [
  "runtime",
  "sha1",
  "winit",
+ "xenos",
  "xex",
 ]
 

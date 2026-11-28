@@ -16,6 +16,11 @@ pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("repository root")
 }
 
+/// `cache/<xex sha1>/`: everything derived from one module lives under it.
+pub fn cache_dir(xex: &[u8]) -> PathBuf {
+    repo_root().join("cache").join(hex(&Sha1::digest(xex)))
+}
+
 /// Returns the path of the module's shared object, building it when the cache misses.
 pub fn ensure(xex: &[u8], module: &str, force: bool) -> Result<PathBuf, String> {
     let root = repo_root();

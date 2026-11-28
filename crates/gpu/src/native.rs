@@ -1,24 +1,35 @@
 //! The native entry points: what replaces the guest bodies of D3D's GPU-facing functions. All take
 //! the live context of the guest call.
 
+use crate::bind::State;
 use crate::d3d17559 as t;
+use crate::decode::{self, Shadows};
 use crate::vk::Gpu;
 use runtime::{mem, PPCContext};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+/// Bindings recorded by the wrapped setters. Lock order: `STATE` before `GPU`.
+static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Wrap hook of `Direct3D_CreateDevice`: the guest built the device struct, create the native device.
-pub fn create_device(_c: &mut PPCContext) {
+pub fn create_device(_c: &mut PPCContext, _args: &[u64; 8]) {
     let mut g = GPU.lock().unwrap();
     if g.is_none() {
         match Gpu::new(crate::config()) {
-            Ok(x) => *g = Some(x),
+            Ok(x) => {
+                if logging() {
+                    eprintln!("[gpu] {} shaders loaded", x.shader_count());
+                    log_defaults();
+                }
+                *g = Some(x)
+            }
             Err(e) => {
                 eprintln!("[gpu] cannot create the Vulkan device: {e}");
                 std::process::exit(1);
@@ -83,6 +94,247 @@ pub fn swap(c: &mut PPCContext) {
     }
     c.r[3] = 0;
     complete_fences();
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// Wrapped calls: the guest body ran, these record the result natively. `a` holds r3..r10 as they were
+// at the call (the guest body clobbers them), `c.r[3]` is the return value.
+
+fn with_state(f: impl FnOnce(&mut State)) {
+    f(STATE.lock().unwrap().get_or_insert_with(State::default));
+}
+
+fn u(v: u64) -> u32 {
+    v as u32
+}
+
+/// `CreateVertexShader(container)` / `CreatePixelShader(container)`: object to container address.
+pub fn create_shader(c: &mut PPCContext, a: &[u64; 8]) {
+    let (obj, container) = (u(c.r[3]), u(a[0]));
+    with_state(|s| s.create_shader(obj, container));
+    if logging() {
+        let g = GPU.lock().unwrap();
+        let name = g.as_ref().and_then(|g| g.shader(container)).map_or("?".to_string(), |s| format!("S{}", s.index));
+        eprintln!("[gpu] shader object {obj:#x} = container {container:#x} ({name})");
+    }
+}
+
+/// `CreateVertexDeclaration(pElements)`: the 12-byte elements are copied (the caller's array is temporary).
+pub fn create_declaration(c: &mut PPCContext, a: &[u64; 8]) {
+    let (obj, p) = (u(c.r[3]), u(a[0]));
+    let elems = decode::read_vertex_elements(p);
+    if logging() {
+        let f: Vec<String> = elems.iter().map(|e| format!("s{} +{} usage {}/{} fmt {} {:?}", e.stream, e.offset, e.usage, e.usage_index, e.format(), crate::res::vertex_format(e.format()))).collect();
+        eprintln!("[gpu] declaration {obj:#x}: {}", f.join("; "));
+    }
+    with_state(|s| s.create_decl(obj, elems));
+}
+
+/// `SetStreamSource(dev, stream, vb, offset, stride, dirtyMask)`.
+pub fn set_stream_source(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.set_stream(u(a[1]), u(a[2]), u(a[3]), u(a[4])));
+}
+
+pub fn set_indices(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.indices = u(a[1]));
+}
+
+pub fn set_vertex_declaration(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.decl = u(a[1]));
+}
+
+pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.vs = u(a[1]));
+}
+
+pub fn set_pixel_shader(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.ps = u(a[1]));
+}
+
+/// `SetTexture(dev, sampler, texture, pendingMask)`.
+pub fn set_texture(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.set_texture(u(a[1]), u(a[2])));
+}
+
+/// `SetDepthStencilSurface(dev, surface)`.
+pub fn set_depth_stencil(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.depth = u(a[1]));
+    if log_frame() {
+        eprintln!("[gpu] f{} SetDepthStencilSurface {:#x}", frame(), u(a[1]));
+    }
+}
+
+/// Internal `SetRenderTarget(dev, index, surface)` (0x98024948).
+pub fn set_render_target(_c: &mut PPCContext, a: &[u64; 8]) {
+    with_state(|s| s.set_render_target(u(a[1]), u(a[2])));
+    if log_frame() {
+        eprintln!("[gpu] f{} SetRenderTarget[{}] {:#x}", frame(), u(a[1]), u(a[2]));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Debug log (`WN_GPU_LOG=1`).
+
+/// Frames to log: `WN_GPU_LOG=1` logs frames 1 and 3 (the ones `docs/bootanim.md` describes), any other
+/// value is a comma-separated list of frame numbers (`WN_GPU_LOG=1,3,300`); unset or `0`: nothing.
+fn log_frames() -> &'static Option<Vec<u64>> {
+    static F: OnceLock<Option<Vec<u64>>> = OnceLock::new();
+    F.get_or_init(|| {
+        let v = std::env::var("WN_GPU_LOG").ok().filter(|v| !v.is_empty() && v != "0")?;
+        Some(if v == "1" { vec![1, 3] } else { v.split(',').filter_map(|n| n.trim().parse().ok()).collect() })
+    })
+}
+
+fn logging() -> bool {
+    log_frames().is_some()
+}
+
+fn frame() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+fn log_frame() -> bool {
+    log_frames().as_ref().is_some_and(|f| f.contains(&frame()))
+}
+
+/// The globals `SetViewport` and the default viewport read, as found in the module's data section.
+fn log_defaults() {
+    let w: Vec<String> = (0..6).map(|i| format!("{:#x}", mem::r32(t::DEFAULT_VIEWPORT + 4 * i))).collect();
+    let r: Vec<String> = (0..4).map(|i| format!("{}", mem::r32(t::DEFAULT_RECT + 4 * i) as i32)).collect();
+    eprintln!(
+        "[gpu] default viewport struct {:#x}: {} (ints x y w h, floats minz maxz as words); default rect {:#x}: {}; half = {}",
+        t::DEFAULT_VIEWPORT,
+        w.join(" "),
+        t::DEFAULT_RECT,
+        r.join(" "),
+        f32::from_bits(mem::r32(t::HALF))
+    );
+}
+
+fn shader_name(g: Option<&Gpu>, container: u32) -> String {
+    match (container, g.and_then(|g| g.shader(container))) {
+        (0, _) => "-".into(),
+        (_, Some(s)) => format!("S{}", s.index),
+        (c, None) => format!("{c:#x}?"),
+    }
+}
+
+fn describe_surface(g: Option<&mut Gpu>, obj: u32, depth: bool) -> String {
+    if obj == 0 {
+        return "none".into();
+    }
+    let h = decode::read_surface_header(obj);
+    let mut s = format!("{obj:#x} {}x{} {}x", h.width, h.height, h.samples());
+    if let Some(g) = g {
+        match g.surface_image(obj, depth) {
+            Ok(i) => {
+                let _ = write!(s, " img {:?}", i.format);
+            }
+            Err(e) => {
+                let _ = write!(s, " img error {e}");
+            }
+        }
+    }
+    s
+}
+
+fn describe_shadows(sh: &Shadows) -> String {
+    let (x, y, w, h) = sh.viewport_rect();
+    let (z0, z1) = sh.depth_range();
+    let (l, tp, r, b) = sh.scissor();
+    let (cf, cb, cw) = sh.cull();
+    let bl = sh.blend();
+    format!(
+        "viewport {x},{y} {w}x{h} z {z0}..{z1} (raw {:?}) vte {:#x} scissor {l},{tp}-{r},{b} (tl {:#x} br {:#x}) \
+         setviewport_args {:?} rect {:?} | surface_info {:#x} color_info {:#x} depth_info {:#x} | depth z={} w={} {} blend {} {:?} \
+         cull f={cf} b={cb} cw={cw} alpha_test={} mask {:#x}",
+        sh.vport,
+        sh.vte_cntl,
+        sh.scissor_tl,
+        sh.scissor_br,
+        sh.viewport_args,
+        sh.rect,
+        sh.surface_info,
+        sh.color_info,
+        sh.depth_info,
+        sh.z_enable(),
+        sh.z_write(),
+        decode::compare_name(sh.z_func()),
+        sh.blend_enabled(),
+        bl,
+        sh.alpha_test(),
+        sh.color_mask0()
+    )
+}
+
+/// One line per consumer call on the logged frames: current surfaces, bound shaders, textures and the
+/// register shadows. Creates the Vulkan images of what it mentions (the lookup batch 3 relies on).
+fn log_consumer(name: &str, c: &PPCContext) {
+    if !log_frame() {
+        return;
+    }
+    let dev = mem::r32(t::DEVICE_GLOBAL);
+    let mut st = STATE.lock().unwrap();
+    let st = st.get_or_insert_with(State::default);
+    let mut g = GPU.lock().unwrap();
+    // The state recorded by the wrapped setters must agree with the device structure.
+    let rt0_dev = mem::r32(dev + t::DEV_RENDER_TARGETS);
+    let ds_dev = mem::r32(dev + t::DEV_DEPTH_STENCIL);
+    let rt0 = describe_surface(g.as_mut(), st.render_targets[0], false);
+    let ds = describe_surface(g.as_mut(), st.depth, true);
+    let (vs, ps) = (shader_name(g.as_ref(), st.vs_container()), shader_name(g.as_ref(), st.ps_container()));
+    let mut tex = String::new();
+    if let Some(sh) = g.as_ref().and_then(|g| g.shader(st.ps_container())) {
+        let slots: Vec<u32> = sh.meta.samplers.iter().map(|s| s.fetch_constant).collect();
+        for slot in slots {
+            let obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            if obj == 0 {
+                continue;
+            }
+            let f = decode::read_fetch_constant(dev, slot);
+            let img = g.as_mut().map(|g| g.texture_image(obj).map(|i| format!("{:?}", i.format)).unwrap_or_else(|e| e));
+            let _ = write!(tex, " t{slot}={obj:#x} {}x{} fmt {} tiled {} {:?}/{:?} {:?} {:?}", f.width, f.height, f.format, f.tiled, f.mag, f.min, f.clamp[0], img.unwrap_or_default());
+        }
+    }
+    eprintln!(
+        "[gpu] f{} {name} r4..r7={:#x} {:#x} {:#x} {:#x} | rt0 {rt0} (dev {rt0_dev:#x}) ds {ds} (dev {ds_dev:#x}) | vs {vs} ps {ps} |{tex}",
+        frame(),
+        c.r[4] as u32,
+        c.r[5] as u32,
+        c.r[6] as u32,
+        c.r[7] as u32
+    );
+    eprintln!("[gpu]    {}", describe_shadows(&Shadows::read(dev)));
+    // The float constants the bound shaders declare (first 4 of each), read from the device structure.
+    for (label, container, consts) in [("vs", st.vs_container(), decode::read_vs_constants(dev)), ("ps", st.ps_container(), decode::read_ps_constants(dev))] {
+        if let Some(sh) = g.as_ref().and_then(|g| g.shader(container)) {
+            let v: Vec<String> = sh.meta.float_constants.iter().take(4).map(|(r, n)| format!("c{r} {n}={:?}", consts[*r as usize % 256])).collect();
+            eprintln!("[gpu]    {label} constants: {}", v.join("; "));
+        }
+    }
+}
+
+macro_rules! consumer {
+    ($($f:ident $name:literal;)*) => {
+        $(
+            /// Native consumer not implemented yet: logs on the traced frames, then completes.
+            pub fn $f(c: &mut PPCContext) {
+                log_consumer($name, c);
+                noop(c);
+            }
+        )*
+    };
+}
+
+consumer! {
+    clear "Clear";
+    begin_tiling "BeginTiling";
+    end_tiling "EndTiling";
+    draw_vertices_up "DrawVerticesUP";
+    draw_vertices "DrawVertices";
+    draw_indexed_vertices "DrawIndexedVertices";
+    resolve "Resolve";
 }
 
 pub fn report() -> String {

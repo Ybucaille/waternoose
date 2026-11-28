@@ -12,6 +12,7 @@ runtime = { path = "../../crates/runtime" }
 kernel = { path = "../../crates/kernel" }
 recomp = { path = "../../crates/recomp" }
 xex = { path = "../../crates/xex" }
+xenos = { path = "../../crates/xenos" }
 libc = "0.2"
 sha1 = "0.10"
 gpu = { path = "../../crates/gpu" }

@@ -6,6 +6,7 @@
 mod d3d;
 mod modbuild;
 mod probes;
+mod shaders;
 
 use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
 use std::ffi::{c_void, CStr, CString};
@@ -132,7 +133,6 @@ fn main() -> std::process::ExitCode {
 
 fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
     let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at } = a;
-    gpu::configure(gpu::Config { headless, window, dump_dir, dump_at });
     if role != "bootanim" {
         return fail("only the `bootanim` role exists");
     }
@@ -153,6 +153,11 @@ fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
         Err(e) => return fail(&e),
     };
     let module_name = img.module.clone();
+    let shader_dir = modbuild::cache_dir(&bytes).join("shaders");
+    if let Err(e) = shaders::ensure(&img, &shader_dir, rebuild) {
+        return fail(&e);
+    }
+    gpu::configure(gpu::Config { headless, window, dump_dir, dump_at, shader_dir: Some(shader_dir) });
     let so = match modbuild::ensure(&bytes, &module_name, rebuild) {
         Ok(p) => p,
         Err(e) => return fail(&e),

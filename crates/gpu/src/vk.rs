@@ -35,10 +35,12 @@ struct Surf {
 
 pub struct Gpu {
     _entry: Entry,
-    instance: Instance,
+    pub(crate) instance: Instance,
     _debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    phys: vk::PhysicalDevice,
-    device: Device,
+    pub(crate) phys: vk::PhysicalDevice,
+    pub(crate) device: Device,
+    pub(crate) shaders: std::collections::HashMap<u32, crate::shaders::Shader>,
+    pub(crate) images: std::collections::HashMap<u32, crate::res::GpuImage>,
     queue: vk::Queue,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -69,7 +71,7 @@ fn vkerr(e: vk::Result) -> String {
     format!("{e:?}")
 }
 
-fn find_memory(inst: &Instance, phys: vk::PhysicalDevice, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+pub(crate) fn find_memory(inst: &Instance, phys: vk::PhysicalDevice, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
     // SAFETY: valid physical device.
     let p = unsafe { inst.get_physical_device_memory_properties(phys) };
     (0..p.memory_type_count).find(|&i| bits & (1 << i) != 0 && p.memory_types[i as usize].property_flags.contains(want))
@@ -206,7 +208,13 @@ impl Gpu {
             (cmd, fence, img)
         };
         let (instance2, device2) = (instance.clone(), device.clone());
+        let shaders = match &cfg.shader_dir {
+            Some(d) => crate::shaders::load(&device, d)?,
+            None => std::collections::HashMap::new(),
+        };
         let mut g = Gpu {
+            shaders,
+            images: std::collections::HashMap::new(),
             _entry: entry,
             instance,
             _debug: debug,

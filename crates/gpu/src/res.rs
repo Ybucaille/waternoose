@@ -1,0 +1,199 @@
+//! Textures and surfaces as Vulkan images, created on first use from their guest header (size and
+//! format; tiled or linear is recorded for the upload of batch 3). Images are keyed by the guest address
+//! of the object and recreated when the header no longer matches (an address reused by a new object).
+//! One mip level and one sample for now: the 2x/4x surfaces become `vkCmdResolveImage` later.
+
+use crate::decode::{self, SurfaceHeader, TextureFetch};
+use crate::vk::Gpu;
+use ash::vk;
+
+/// What an image stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A texture: `tiled` is the Xenos layout of its guest data, `format` the `TextureFormat` code.
+    Texture { tiled: bool, format: u32 },
+    Colour { samples: u32 },
+    Depth { samples: u32 },
+}
+
+pub struct GpuImage {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub memory: vk::DeviceMemory,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    pub kind: Kind,
+}
+
+impl GpuImage {
+    fn matches(&self, w: u32, h: u32, f: vk::Format, k: Kind) -> bool {
+        (self.width, self.height, self.format, self.kind) == (w, h, f, k)
+    }
+}
+
+/// Vulkan format of a Xenos `TextureFormat` code (`None` when not handled).
+pub fn texture_format(code: u32) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match code {
+        2 | 8 | 9 => F::R8_UNORM,
+        3 => F::A1R5G5B5_UNORM_PACK16,
+        4 => F::R5G6B5_UNORM_PACK16,
+        6 | 14 => F::R8G8B8A8_UNORM,
+        7 => F::A2B10G10R10_UNORM_PACK32,
+        10 => F::R8G8_UNORM,
+        15 => F::R4G4B4A4_UNORM_PACK16,
+        18 => F::BC1_RGBA_UNORM_BLOCK,
+        19 => F::BC2_UNORM_BLOCK,
+        20 => F::BC3_UNORM_BLOCK,
+        24 => F::R16_UNORM,
+        25 => F::R16G16_UNORM,
+        26 => F::R16G16B16A16_UNORM,
+        30 => F::R16_SFLOAT,
+        31 => F::R16G16_SFLOAT,
+        32 => F::R16G16B16A16_SFLOAT,
+        36 => F::R32_SFLOAT,
+        37 => F::R32G32_SFLOAT,
+        38 => F::R32G32B32A32_SFLOAT,
+        _ => return None,
+    })
+}
+
+/// Vulkan format of a vertex declaration element (`VertexFormat` code).
+pub fn vertex_format(code: u32) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match code {
+        6 => F::R8G8B8A8_UNORM,
+        25 => F::R16G16_SNORM,
+        26 => F::R16G16B16A16_SNORM,
+        31 => F::R16G16_SFLOAT,
+        32 => F::R16G16B16A16_SFLOAT,
+        33 => F::R32_UINT,
+        34 => F::R32G32_UINT,
+        35 => F::R32G32B32A32_UINT,
+        36 => F::R32_SFLOAT,
+        37 => F::R32G32_SFLOAT,
+        38 => F::R32G32B32A32_SFLOAT,
+        57 => F::R32G32B32_SFLOAT,
+        _ => return None,
+    })
+}
+
+fn is_compressed(f: vk::Format) -> bool {
+    matches!(f, vk::Format::BC1_RGBA_UNORM_BLOCK | vk::Format::BC2_UNORM_BLOCK | vk::Format::BC3_UNORM_BLOCK)
+}
+
+impl Gpu {
+    /// The image of the texture object at `obj` (header fetch constant `+28..+48`), created on first use.
+    pub fn texture_image(&mut self, obj: u32) -> Result<&GpuImage, String> {
+        let f: TextureFetch = decode::read_texture_header(obj);
+        let fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
+        self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format })
+    }
+
+    /// The image of the surface object at `obj` (`CreateRenderTarget`), colour or depth-stencil.
+    pub fn surface_image(&mut self, obj: u32, depth: bool) -> Result<&GpuImage, String> {
+        let h: SurfaceHeader = decode::read_surface_header(obj);
+        if depth {
+            let fmt = self.depth_format();
+            self.ensure_image(obj, h.width, h.height, fmt, Kind::Depth { samples: h.samples() })
+        } else {
+            self.ensure_image(obj, h.width, h.height, vk::Format::R8G8B8A8_UNORM, Kind::Colour { samples: h.samples() })
+        }
+    }
+
+    fn depth_format(&self) -> vk::Format {
+        for f in [vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D24_UNORM_S8_UINT] {
+            // SAFETY: valid instance and physical device.
+            let p = unsafe { self.instance.get_physical_device_format_properties(self.phys, f) };
+            if p.optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                return f;
+            }
+        }
+        vk::Format::D32_SFLOAT_S8_UINT
+    }
+
+    fn ensure_image(&mut self, obj: u32, w: u32, h: u32, format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
+        if self.images.get(&obj).is_some_and(|i| i.matches(w, h, format, kind)) {
+            return Ok(&self.images[&obj]);
+        }
+        if let Some(old) = self.images.remove(&obj) {
+            // SAFETY: the old image may still be referenced by recorded work: wait before destroying.
+            unsafe {
+                let _ = self.device.device_wait_idle();
+                self.device.destroy_image_view(old.view, None);
+                self.device.destroy_image(old.image, None);
+                self.device.free_memory(old.memory, None);
+            }
+        }
+        let depth = matches!(kind, Kind::Depth { .. });
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        if depth {
+            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        } else if !is_compressed(format) {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        let aspect = if depth { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::COLOR };
+        let err = |e: vk::Result| format!("image {obj:#x} {w}x{h} {format:?}: {e:?}");
+        // SAFETY: valid device; every created object is stored or destroyed on failure paths below.
+        let img = unsafe {
+            let image = self
+                .device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .map_err(err)?;
+            let req = self.device.get_image_memory_requirements(image);
+            let mt = crate::vk::find_memory(&self.instance, self.phys, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .ok_or("no device-local memory")?;
+            let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(err)?;
+            self.device.bind_image_memory(image, memory, 0).map_err(err)?;
+            let view = self
+                .device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(
+                        vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+                    ),
+                    None,
+                )
+                .map_err(err)?;
+            GpuImage { image, view, memory, width: w, height: h, format, kind }
+        };
+        self.images.insert(obj, img);
+        Ok(&self.images[&obj])
+    }
+
+    /// The loaded shader whose container sits at guest address `addr`.
+    pub fn shader(&self, addr: u32) -> Option<&crate::shaders::Shader> {
+        self.shaders.get(&addr)
+    }
+
+    pub fn shader_count(&self) -> usize {
+        self.shaders.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(texture_format(6), Some(vk::Format::R8G8B8A8_UNORM));
+        assert_eq!(texture_format(18), Some(vk::Format::BC1_RGBA_UNORM_BLOCK));
+        assert_eq!(texture_format(63), None);
+        assert_eq!(vertex_format(57), Some(vk::Format::R32G32B32_SFLOAT));
+        assert_eq!(vertex_format(37), Some(vk::Format::R32G32_SFLOAT));
+        assert_eq!(vertex_format(1), None);
+    }
+}
