@@ -1,0 +1,13 @@
+[package]
+name = "xex"
+description = "Xbox 360 container and bootloader parsers (STFS/PIRS, CB/CD/CE headers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32fast = "1"
+rsa = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }

@@ -1,0 +1,11 @@
+[package]
+name = "dumpcheck"
+description = "Prints metadata and verification verdicts for Xbox 360 STFS/PIRS and bootloader files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+xex = { path = "../../crates/xex" }
