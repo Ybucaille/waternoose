@@ -1,8 +1,9 @@
-//! `run <module.xex> [bootanim] [--rebuild]`: recompiles the module (cached), loads it and plays
+//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...]`: recompiles the module (cached), loads it and plays
 //! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread.
 
 mod modbuild;
 mod probes;
+mod trace;
 
 use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
 use std::ffi::{c_void, CStr, CString};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use xex::xex2::Xex;
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("usage: run <module.xex> [bootanim] [--rebuild]");
+    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...]");
     std::process::ExitCode::from(2)
 }
 
@@ -25,9 +26,17 @@ fn main() -> std::process::ExitCode {
     let mut path = None;
     let mut role = String::from("bootanim");
     let mut rebuild = false;
-    for a in std::env::args().skip(1) {
+    let mut trace_d3d = false;
+    let mut extra_frames = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--rebuild" => rebuild = true,
+            "--trace-d3d" => trace_d3d = true,
+            "--trace-frame" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(n) => extra_frames.push(n),
+                None => return usage(),
+            },
             s if path.is_none() => path = Some(s.to_string()),
             s => role = s.to_string(),
         }
@@ -79,10 +88,17 @@ fn main() -> std::process::ExitCode {
     };
     if lib.is_null() {
         // SAFETY: dlerror returns a valid string after a failure.
-        let e = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+        let e = unsafe { CStr::from_ptr(libc::dlerror()) }
+            .to_string_lossy()
+            .into_owned();
         return fail(&format!("dlopen {}: {e}", so.display()));
     }
     probes::MODULE.store(lib as usize, Ordering::Relaxed);
+    if trace_d3d {
+        if let Err(e) = trace::enable(3, extra_frames.clone()) {
+            return fail(&format!("cannot open cache/trace-d3d.log: {e}"));
+        }
+    }
     let sym = |name: String| -> *const c_void {
         let c = CString::new(name).unwrap();
         // SAFETY: valid handle and symbol name.
@@ -109,7 +125,12 @@ fn main() -> std::process::ExitCode {
             } else {
                 match kernel::variable_address(&lib_name, s.ordinal) {
                     Some(a) => mem::w32(s.slot, a),
-                    None => return fail(&format!("kernel variable {lib_name} ordinal {:#x} is not provided", s.ordinal)),
+                    None => {
+                        return fail(&format!(
+                            "kernel variable {lib_name} ordinal {:#x} is not provided",
+                            s.ordinal
+                        ))
+                    }
                 }
                 vars += 1;
             }
@@ -118,12 +139,26 @@ fn main() -> std::process::ExitCode {
     }
     eprintln!("[run] import slots: {fns} functions, {vars} variables");
 
-    let resources = x.resources.iter().map(|r| (r.name.clone(), r.address, r.size)).collect();
-    let handle = kernel::modules::register(&module_name, img.base, resources, img.exports.iter().map(|&(o, a)| (o, a)).collect());
-    let Some(&(_, start)) = img.exports.iter().find(|e| e.0 == 1) else { return fail("module has no export #1") };
+    let resources = x
+        .resources
+        .iter()
+        .map(|r| (r.name.clone(), r.address, r.size))
+        .collect();
+    let handle = kernel::modules::register(
+        &module_name,
+        img.base,
+        resources,
+        img.exports.iter().map(|&(o, a)| (o, a)).collect(),
+    );
+    let Some(&(_, start)) = img.exports.iter().find(|e| e.0 == 1) else {
+        return fail("module has no export #1");
+    };
     eprintln!("[run] calling export #1 Start({handle:#x}, 0) at {start:#010x}");
 
-    let blocks = thread::new_blocks(x.default_stack_size.unwrap_or(0x100000).max(0x100000), start);
+    let blocks = thread::new_blocks(
+        x.default_stack_size.unwrap_or(0x100000).max(0x100000),
+        start,
+    );
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();
     thread::spawn("xam-start", blocks, move |ctx| {
@@ -136,7 +171,10 @@ fn main() -> std::process::ExitCode {
     // XAM role, second half: once the dashboard is ready XAM calls export #2 with 0, which lets the
     // animation end at the end of its timeline (a non-zero argument stops it immediately).
     if let Some(&(_, ready)) = img.exports.iter().find(|e| e.0 == 2) {
-        let after_ms = std::env::var("WN_READY_AFTER_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(500u64);
+        let after_ms = std::env::var("WN_READY_AFTER_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500u64);
         let b = thread::new_blocks(0x10000, ready);
         thread::spawn("xam-ready", b, move |ctx| {
             std::thread::sleep(Duration::from_millis(after_ms));
@@ -146,10 +184,16 @@ fn main() -> std::process::ExitCode {
         })
         .expect("spawn");
     }
-    let limit = std::env::var("WN_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(120u64);
+    let limit = std::env::var("WN_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120u64);
     let code = match rx.recv_timeout(Duration::from_secs(limit)) {
         Ok(r3) => {
-            eprintln!("[run] Start returned r3={r3:#x} after {:.3} s of wall time", t0.elapsed().as_secs_f64());
+            eprintln!(
+                "[run] Start returned r3={r3:#x} after {:.3} s of wall time",
+                t0.elapsed().as_secs_f64()
+            );
             0
         }
         Err(_) => {
@@ -159,6 +203,9 @@ fn main() -> std::process::ExitCode {
         }
     };
     eprintln!("[run] {}", probes::report());
+    if trace_d3d {
+        eprint!("{}", trace::report());
+    }
     eprint!("{}", kernel::summary());
     // SAFETY: ends the process without waiting for guest threads.
     unsafe { libc::_exit(code) }

@@ -80,15 +80,13 @@ in `r3`, guest pointers through the runtime's memory helpers.
 
 ## 4. Direct3D replacement (`crates/gpu`)
 
-The animation calls 57 D3D entry points (appendix). D3D on the 360 is close to D3D9; names and arguments are settled by a trace
-(step 5.2), not guessed.
-- Replace at the **public API boundary** the animation calls: device create/release, render state,
-  shaders (`0x98028120` CreateVertexShader, `0x98027F38` CreatePixelShader), textures and buffers
-  (create, lock, set), draws (`0x9802BD30`, `0x9802BD78`, `0x9802C190`), resolve (reached through
-  `0x9802E190`, body `0x9802D038`), swap `0x980291F0`, persist `0x9802E1E0`.
-- **Risk to check first**: D3D accessors inlined into the animation code (writes to the device struct or
-  command buffer from `0x9800E000–0x98020EF0`). Each one found is either covered by keeping the device
-  struct layout meaningful, or replaced too.
+The animation calls 57 D3D entry points (appendix, named and typed by the step 5.2 trace). D3D on the 360 is close to D3D9
+(device-less creators, `BeginTiling`/`EndTiling`, dirty masks).
+- Replace at the **public API boundary** the animation calls (the 57 of the appendix): device create/release,
+  render state, shaders, textures and buffers, draws, `Resolve` (`0x9802E190`, body `0x9802D038`), `Swap`, `PersistDisplay`.
+- **Inlined D3D (checked, see "Inlined D3D")**: the animation writes shader constants and sampler fields straight
+  into the device struct and sets dirty bits; it never writes to the command buffer. The replacement keeps a guest
+  device struct with those few offsets and reads them at each draw.
 - EDRAM and resolve: render targets are Vulkan images; a resolve is a copy (or a no-op when the target is
   already the texture that is sampled next).
 - Shaders: `crates/gpu` gets a Xenos microcode → SPIR-V recompiler run at recompile time; its output is
@@ -172,8 +170,13 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    - **Open.** `XexGetProcedureAddress(0, 0x369)` is called once (the module handle is 0: probably a
      kernel-module lookup); it fails and the animation does not care. The wall time is 10.6 s, not 8 s:
      the 8 s of the plan is the sound, the timeline is 10 s. Frame pacing to the vertical blank is for step 4.
-2. Trace: temporary replacements that log arguments and call the guest body, for the 57 entry points,
-   over the first frames. Name each entry point here; check for inlined D3D (§4).
+2. Trace. **Done (2026-11-28).** `run <xex> bootanim --trace-d3d [--trace-frame N]...` (`tools/run/src/trace.rs`, same symbol
+   interposition as the probes; off by default). Each of the 57 entry points logs call number, address, name, `lr`, `r3..r10`,
+   `f1..f4` and a 56-byte dump of every pointer-looking argument; the return line gives `r3` (and a dump of the returned
+   object for creators). Only calls whose `lr` lies in the animation (`0x9800E000-0x98020EF0`) are traced and counted, the
+   D3D-internal calls are counted apart. Frame = span between two `Swap` calls. The first 3 frames plus the frames named by
+   `--trace-frame` go to `cache/trace-d3d.log` (gitignored, about 0.7 MB for 4 frames); the per-entry totals print at exit.
+   Result: appendix, "Frame anatomy", "Inlined D3D".
 3. Shader recompiler for the 17 shaders.
 4. Native D3D on Vulkan, window; first frame on screen. Validation: frames compared with a public
    recording of the real boot animation (timings 4.5 s / 10 s as landmarks).
@@ -182,16 +185,134 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
 Open: what XAM really passes to `Start` (`r3`, `r4`) and whether it uses exports #2 and #3 (to settle
 when xam is recompiled; `r4 = 0` until then).
 
-## Appendix: D3D entry points called by the animation
+## Frame anatomy
 
-Addresses (`0x98xxxxxx`), roles *inferred* from the PM4 packets and registers they write, to be named by
-the trace: `21558` `21620` `21630` (release/destroy) `21960` (CreateDevice) `21D20` `21D80` `21DB8` `21ED8`
-`21F68` `221E0` `22240` `22448` `22488` `224B8` `229E8` `235C0` `23768` `240E0` `24200` `24290` `242D8`
-`24CD8` `24FB0` `250F0` `268A8` `268B8` `268C0` `268E0` `26A00` `26B38` (resources) `27560` `27638`
-`27748` `27950` `27B68` (texture / stream setters) `27C70` `27F38` (CreatePixelShader) `28120`
-(CreateVertexShader) `291E8` `291F0` (Swap) `29958` `2ACE8` `2B038` `2B3A8` (scene / fences) `2BD30`
-(DrawVertices wrapper, 13 call sites) `2BD78` `2C190` (draws) `2E190` (33 callers; reaches Resolve
-`2D038`) `2E1E0` (PersistDisplay) `2E738` `2E800` `2E810` `2E8C0` `2F3B8` (Release, 47 callers)
-`2F918` `2F968`. Device internals worth knowing: `338C8` init, `317B8` ring buffer, `330C8` display
-mode, `33298`/`33470` interrupt callback, `404F8` shader and constant upload, `29F90` render target
-state, ~207 render-state accessors at `22058–27000`.
+Shaders are indexed S0..S16 by container address (list at the end of this section). The device is `*0x98077954` (guest `0x103E0700`).
+
+**Created at start-up**: the device (1280x720 X8R8G8B8, 2x MSAA, D24FS8, one back buffer); `CreateRenderTarget` x4: RT 1280x256
+2xMSAA `0x103E6FD0`, RT 1280x720 `0x103E7010`, DS 1280x256 2xMSAA `0x103E7050`, DS 1280x720 `0x103E7090` (a 240-row tile with MSAA
+fits the 10 MiB EDRAM); two 1280x720 front-buffer textures `0x103E70D0`/`0x103E7120` (tiled 8888, alternate every frame);
+render-to-texture targets (tiled 8888): 320x180 x5 (`0x1032F2C0 F310 F360 F3B0 F450`), 1280x720 (`0x1032F400`), 128x128
+(`0x1032F230`); CPU-filled linear 8888 textures (`Texture_GetLevelAddress`, mip tail from level 3): 256x256 x3, 256x128 x2; 39
+vertex buffers, 11 index buffers, 13 vertex declarations, the 17 shaders. Texture header: `+0` common, `+4` refcount, `+28..+48` the
+6-dword Xenos fetch constant (dword 0 bit 31 tiled; dword 1 bits 0-5 format, 12-31 base address >> 12; dword 2 width-1 (13 bits),
+height-1 (13 bits)). Vertex buffer header: `+24` address, `+28` size. Mesh vertices: float3 position, float3 normal, float2 uv
+(stride 32), 16-bit tri-strip indices (a few tri-lists). `DrawVerticesUP` data: float3+float2 (stride 20) or float3 (stride 12).
+
+**Frame 1** (12 draws, between `Swap` 0 and 1): (1) `Clear`, strip 0x421E indices S2/S3, `Resolve` to 128x128, blur quad S0/S11
++ `Resolve`, quad S0/S12 + `Resolve` (strips of 4 vertices, texture = the resolved one); (2) the same again (second layer);
+(3) `BeginTiling` (3 tiles), quad list of 4 vertices S13/S14, `DrawVertices` strip of 4 S5/S6, then blend on (src alpha /
+inv src alpha), mesh 0x421E S9/S10 sampling the 256x256 texture, mesh 0x70D x3 S15/S16; `EndTiling` into front buffer
+`0x103E7120`; `SyncPresent`; `Swap`. RT: the device default (RT0 `0x103E6FD0`, DS `0x103E7050`).
+
+**Steady frame** (about 650 calls mid-run; 2 glow layers at frame 600, 5 at 2000, 4-5 later), in order:
+1. Per-frame dynamic data: 3x `VertexBuffer_Lock`, CPU fill (0x5550 bytes), `Unlock`; `GetRenderTarget`/`GetDepthStencilSurface`.
+2. **Glow layers**, 2 to 6: `Clear(0x3F)` (a colour per layer), the layer's meshes (`DrawIndexedVertices`, S2/S3, 2 to 10 draws),
+   `Resolve` (source rect NULL: the extent comes from the destination) into a 320x180 texture, then a separable blur
+   ping-pong on that texture: quad S0/S11 + `Resolve`, quad S0/S12 + `Resolve`, twice (4 quads, 4 resolves). 128x128 in the first
+   frames.
+3. Optional **large layer**: `SetDepthStencilSurface(0x103E7090)`, `Clear`, meshes, quads, `Resolve` to the 1280x720 texture
+   `0x1032F400`, 4 blur passes (quad + `Resolve`) at 1280x720; then DS restored to `0x103E7050`.
+4. **Final scene** pre-pass: `Clear`, meshes S2/S3, `Resolve` to 128x128, two blur passes.
+5. `BeginTiling(flags 1, 3 tiles 1280x240)`: background quad list S13/S14, strip S5/S6, `AlphaBlendEnable(1) SrcBlend(6)
+   DestBlend(7)`, composite meshes (S2/S3, S9/S10 and S15/S16 with the procedural textures), a 19-vertex triangle fan S0/S1;
+   `EndTiling(front buffer)` resolves the tiles.
+6. Late frames only, **fade overlay** after `EndTiling`: DS 1280x720, `Clear(0x30)`, quad list S0/S8 sampling the front buffer, a
+   mesh, 2 fans (DestBlend 1 then 7), `Resolve` back into the front buffer.
+7. `Device_SyncPresent`, `Swap(front buffer)`.
+
+Mid-run totals per frame: 33 `DrawIndexedVertices`, 33 `DrawVerticesUP`, 1 `DrawVertices`, 30 `Resolve`, 8 `Clear`, 63 shader
+pairs, 98 vertex and 50 pixel constant uploads, 40 `SetTexture`. Every sampled texture but the 5 procedural ones is a `Resolve` output.
+Open: no `SetRenderTarget` or viewport call runs, yet passes at 1280x720 and 1280x256 coexist: the RT switch is presumably done
+by `SetDepthStencilSurface` inside D3D (log the internal setter `0x98024948` in step 4).
+
+Shaders (container address): S0 `0x98000690` VS (quad), S1 `0x980007D8` PS, S2 `0x980008E0` VS (mesh), S3 `0x98000A08` PS (mesh),
+S4 `0x98000AD0` PS, S5 `0x98000D60` VS, S6 `0x98001018` PS, S7 `0x98001128` PS, S8 `0x98001248` PS (fade), S9 `0x98001528` VS,
+S10 `0x98001740` PS, S11 `0x98001C40` PS (blur), S12 `0x98001EF0` PS (blur), S13 `0x98002338` VS, S14 `0x98002418` PS, S15
+`0x98002658` VS, S16 `0x980027A0` PS. Roles come from the use, not from the microcode.
+
+## Inlined D3D
+
+Scan of `0x9800E000-0x98020EF0` for stores whose base register comes from the device global `0x98077954`, for PM4 literals
+(`lis 0xC0xx`) and for the `stwu rX, 4(cursor)` idiom: **no command-buffer write, no register access**. 130 direct stores into the
+device struct, all "write a shadow value, then `ld/or/std` a dirty bit"; the draw functions (`0x9802C190`, `0x9802BD78`,
+`0x9802BD30`) flush the shadows, as `0x98027560` does for its own writes.
+- **Pixel-shader constants** (`dev+0x1780+16*reg`, dirty mask `dev+8`): c0 (a float4 colour/fade factor per draw) at `0x9800EE50`,
+  `0x98010460`, `0x98010EC4`, `0x9801120C`, `0x98011EDC`, `0x980196A8`, `0x9801A0BC`, `0x9801A2C0`, `0x9801C26C`, `0x9801DEC8`,
+  `0x9801E244`, `0x9801E29C`, `0x9801F1EC`; c1, c2 at `0x9801A0FC`, `0x9801A12C`, `0x9801A2EC`; c33 (`+0x1990`) at `0x9801C9A8`, `0x9801C9F8`.
+- **Vertex-shader constant** c12 (`dev+0x840`, dirty mask `dev+0`): `0x980120E8`.
+- **Sampler bits of the fetch constants** (`dev+1152+24*stage`, dwords 0 and 3, dirty mask `dev+24`): stage 0 at `0x980100D8`,
+  `0x98010104`, `0x98010124`, `0x98012148`, `0x9801A328`, `0x9801DDC0`, `0x9801E144`; the loop over stages 0..6 at
+  `0x9800EF18-0x9800EF7C` (address-mode bits, indexed stores).
+Verdict: not a blocker, but the replacement must keep a guest device struct with these fields at their offsets (VS constants
+`+0x780`, PS constants `+0x1780`, fetch constants `+0x480`, dirty masks `+0/+8/+24`) and read them at each draw. Nothing to patch in the animation.
+
+## Appendix: the 57 D3D entry points
+
+Confidence H(igh) 29, M(edium) 23, L(ow) 5. `dev` is `*0x98077954`. Calls per frame: frame 1 / frame 3200 (mid-run), `0`
+= never executed by the animation in the traced run (init-only or unused paths). Signatures are PowerPC `r3..r10`/`f1`
+order; a `dirtyMask` is the 64-bit mask the caller precomputes (bit for the register group).
+
+| Address | Name | Signature | Calls | Conf |
+|---|---|---|---|---|
+| `0x98021558` | D3DDevice_Release | (dev) | 1 shutdown | H |
+| `0x980215E0` | D3DDevice_AcquireThreadOwnership | (dev) | 1 | M |
+| `0x98021620` | D3DDevice_ReleaseThreadOwnership | (dev) | 0 | L |
+| `0x98021630` | D3DDevice_UnbindAll | (dev): RT/DS, streams, shaders, samplers to NULL | 1 shutdown | L |
+| `0x98021960` | Direct3D_CreateDevice | (adapter, devType, hwnd, behavior, pPresentParams, ppDevice) | 1 init | H |
+| `0x98021D20` | SetRenderState_CullMode | (dev, mode): low 3 bits of the mode-control register `dev+0x2948` | 0 | M |
+| `0x98021D80` | SetRenderState_AlphaTestEnable | (dev, bool): bit 3 of `dev+0x293C` | 0 | M |
+| `0x98021DB8` | SetRenderState_AlphaBlendEnable | (dev, bool): bit 31 of `dev+0x2FFC` | 1 / 1 | M |
+| `0x98021ED8` | SetRenderState_SrcBlend | (dev, blend): bits 0-4 of `dev+0x2FF8` | 1 / 1 | M |
+| `0x98021F68` | SetRenderState_DestBlend | (dev, blend): bits 8-12 of `dev+0x2FF8` | 1 / 3 | M |
+| `0x980221E0` | SetRenderState_AlphaRef | (dev, uint8): stored as float at `dev+0x2904` | 0 | M |
+| `0x98022240` | SetRenderState_AlphaFunc | (dev, cmp): bits 0-2 of `dev+0x293C` | 0 | M |
+| `0x98022448` | SetRenderState_ZEnable | (dev, bool): bit 1 of `dev+0x2934` | 0 | M |
+| `0x98022488` | SetRenderState_ZWriteEnable | (dev, bool): bit 2 of `dev+0x2934` | 0 | M |
+| `0x980224B8` | SetRenderState_ZFunc | (dev, cmp): bits 4-6 of `dev+0x2934` | 0 | M |
+| `0x980229E8` | SetRenderState_ColorWriteEnable | (dev, mask4) | 0 | M |
+| `0x980235C0` | SetSamplerState_MinFilter | (dev, sampler, filter): fetch constant dword 3 | 5 / 32 | M |
+| `0x98023768` | SetSamplerState_MagFilter | (dev, sampler, filter): fetch constant dword 3 | 5 / 32 | M |
+| `0x980240E0` | SetStreamSource | (dev, stream, vb, offset, stride, dirtyMask) | 8 / 40 | H |
+| `0x98024200` | SetIndices | (dev, ib) | 6 / 33 | H |
+| `0x98024290` | GetRenderTarget | (dev, index) -> surface (AddRef) | 1 / 3 | H |
+| `0x980242D8` | GetDepthStencilSurface | (dev) -> surface (AddRef) | 0 / 2 | H |
+| `0x98024CD8` | SetDepthStencilSurface | (dev, surface) | 0 / 4 | H |
+| `0x98024FB0` | SetRenderTarget | (dev, index, surface): tail call of the internal setter | 0 | M |
+| `0x980250F0` | Texture_Unlock | (texture, level): cache flush of the written data | 0 (init) | M |
+| `0x980268A8` | BaseTexture_GetLevelCount | (texture) -> n | 5 / 0 | M |
+| `0x980268B8` | BaseTexture_GetTailBaseLevel | (texture) -> level where the mip tail starts | 5 / 0 | L |
+| `0x980268C0` | Texture_GetLevelAddress | (texture, level, pLocked, pRect, flags) -> address | 48 / 0 | M |
+| `0x980268E0` | CreateTexture | (w, h, depth, levels, usage, format, pool, type=3) | 13 / 0 | H |
+| `0x98026A00` | CreateRenderTarget | (w, h, format, multisample, quality, lockable, ppSurface) | 2 / 0 (+4 at init) | H |
+| `0x98026B38` | SetTexture | (dev, sampler, texture, pendingMask) | 9 / 40 | H |
+| `0x98027560` | SetVertexShaderConstantF | (dev, start, pData, vec4Count, dirtyMask64) | 16 / 98 | H |
+| `0x98027638` | SetPixelShaderConstantF | (dev, start, pData, vec4Count, dirtyMask64) | 10 / 50 | H |
+| `0x98027748` | SetPixelShader | (dev, ps) | 12 / 63 | H |
+| `0x98027950` | SetVertexShader | (dev, vs) | 12 / 63 | H |
+| `0x98027B68` | SetVertexDeclaration | (dev, decl) | 11 / 62 | H |
+| `0x98027C70` | CreateVertexDeclaration | (pElements, 12-byte entries) -> decl | 13 / 0 | H |
+| `0x98027F38` | CreatePixelShader | (pContainer) -> ps | 11 / 0 | H |
+| `0x98028120` | CreateVertexShader | (pContainer) -> vs | 6 / 0 | H |
+| `0x980291E8` | Device_SyncPresent | (dev): wait/fence PM4 packet before Swap | 1 / 1 | L |
+| `0x980291F0` | Swap | (dev, frontBufferTexture, pParams) | 1 / 1 | H |
+| `0x98029958` | Device_FinishFrame | (dev): resolve to black + state reset, shutdown path | 0 | L |
+| `0x9802ACE8` | Clear | (dev, count, rects, flags, color, z(f1), stencil) | 2 / 8 | H |
+| `0x9802B038` | BeginTiling | (dev, flags, tileCount, tileRects, clearColor, z(f1), stencil) | 1 / 1 | H |
+| `0x9802B3A8` | EndTiling | (dev, flags, resolveRects, destTexture, clearColor, z(f1), stencil, params) | 1 / 1 | H |
+| `0x9802BD30` | DrawVerticesUP | (dev, prim, vertexCount, pData, stride) | 5 / 33 | H |
+| `0x9802BD78` | DrawVertices | (dev, prim, startVertex, vertexCount) | 1 / 1 | M |
+| `0x9802C190` | DrawIndexedVertices | (dev, prim, startIndex?, baseVertex?, indexCount, primCount) | 6 / 33 | M |
+| `0x9802E190` | Resolve | (dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z(f1), stencil, params) | 6 / 30 | H |
+| `0x9802E1E0` | PersistDisplay | (dev, frontBufferTexture, pParams) | 1 shutdown | H |
+| `0x9802E738` | CreateVertexBuffer | (length, usage, ...) -> vb | 39 / 0 | H |
+| `0x9802E800` | VertexBuffer_Unlock | (vb) | 14 / 3 | M |
+| `0x9802E810` | CreateIndexBuffer | (length, usage, format) -> ib | 11 / 0 | H |
+| `0x9802E8C0` | IndexBuffer_Unlock | (ib) | 11 / 0 | M |
+| `0x9802F3B8` | Resource_Release | (resource) -> refcount | 1 / 5 | H |
+| `0x9802F918` | VertexBuffer_Lock | (vb, offset, size, flags) -> void* | 14 / 3 | H |
+| `0x9802F968` | IndexBuffer_Lock | (ib, offset, size, flags) -> void* | 11 / 0 | M |
+
+Device internals worth knowing: `338C8` init, `317B8` ring buffer, `330C8` display mode, `33298`/`33470` interrupt callback, `404F8`
+shader and constant upload, `29F90` render target state, `28D30` fence/wait packet writer, `24948` internal SetRenderTarget, `2D038`
+Resolve body, ~207 render-state accessors at `22058-27000` (only the 14 above are called by the animation).
