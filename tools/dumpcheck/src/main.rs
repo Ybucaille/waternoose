@@ -1,8 +1,14 @@
-//! `dumpcheck <file> [--expect-crc <hex>] [--extract <name> <outdir>]`: prints
-//! metadata and verification verdicts for an STFS/PIRS package, a XEX2
-//! executable or a CB/CD/CE bootloader. Only metadata is printed, never file
-//! contents. `--extract` writes one file of an STFS package to `outdir`.
+//! `dumpcheck <file> [--expect-crc <hex>] [--extract <name> <outdir>]
+//! [--disasm <hexaddr> <n>] [--decode-stats]`: prints metadata and
+//! verification verdicts for an STFS/PIRS package, a XEX2 executable or a
+//! CB/CD/CE bootloader. Only metadata is printed, never file contents.
+//! `--extract` writes one file of an STFS package to `outdir`. For a XEX2,
+//! `--disasm` prints `n` disassembled instructions from a virtual address and
+//! `--decode-stats` decodes every word of the executable sections and counts
+//! the words the PowerPC decoder does not know, overall and inside the
+//! functions described by `.pdata`.
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use xex::bootloader;
 use xex::stfs::{Package, SignatureVerdict};
@@ -12,6 +18,7 @@ fn main() -> ExitCode {
     let mut path = None;
     let mut expect_crc = None;
     let mut extract: Option<(String, String)> = None;
+    let mut opts = CodeOpts::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -23,6 +30,11 @@ fn main() -> ExitCode {
                 (Some(n), Some(d)) => extract = Some((n, d)),
                 _ => return usage(),
             },
+            "--disasm" => match (args.next().map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16)), args.next().map(|v| v.parse::<u32>())) {
+                (Some(Ok(addr)), Some(Ok(n))) => opts.disasm = Some((addr, n)),
+                _ => return usage(),
+            },
+            "--decode-stats" => opts.stats = true,
             _ if path.is_none() => path = Some(a),
             _ => return usage(),
         }
@@ -41,8 +53,11 @@ fn main() -> ExitCode {
     } else if extract.is_some() {
         eprintln!("--extract needs an STFS package");
         false
+    } else if (opts.disasm.is_some() || opts.stats) && !Xex::detect(&data) {
+        eprintln!("--disasm and --decode-stats need a XEX2 executable");
+        false
     } else if Xex::detect(&data) {
-        check_xex(&data)
+        check_xex(&data, &opts)
     } else if data.first() == Some(&b'C') {
         check_bootloader(&data, expect_crc)
     } else {
@@ -57,7 +72,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: dumpcheck <file> [--expect-crc <hex>] [--extract <name> <outdir>]");
+    eprintln!("usage: dumpcheck <file> [--expect-crc <hex>] [--extract <name> <outdir>] [--disasm <hexaddr> <n>] [--decode-stats]");
     ExitCode::from(2)
 }
 
@@ -201,7 +216,13 @@ fn extract_file(data: &[u8], name: &str, outdir: &str) -> bool {
     }
 }
 
-fn check_xex(data: &[u8]) -> bool {
+#[derive(Default)]
+struct CodeOpts {
+    disasm: Option<(u32, u32)>,
+    stats: bool,
+}
+
+fn check_xex(data: &[u8], opts: &CodeOpts) -> bool {
     let x = match Xex::parse(data) {
         Ok(x) => x,
         Err(e) => {
@@ -292,11 +313,145 @@ fn check_xex(data: &[u8]) -> bool {
                     sec.name, sec.virtual_address, sec.virtual_size, sec.raw_offset, sec.raw_size, sec.characteristics
                 );
             }
+            if machine_ok {
+                let code = Code { img: &img, pe: &pe };
+                if let Some((addr, n)) = opts.disasm {
+                    code.disasm(addr, n);
+                }
+                if opts.stats {
+                    code.decode_stats();
+                }
+            }
             machine_ok
         }
         Err(e) => {
             println!("PE: ERROR {e}");
             false
+        }
+    }
+}
+
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+/// A reconstructed PE image: sections are stored at their virtual offsets.
+struct Code<'a> {
+    img: &'a [u8],
+    pe: &'a xex2::PeInfo,
+}
+
+impl Code<'_> {
+    fn word_at(&self, rva: usize) -> Option<u32> {
+        let b = self.img.get(rva..rva + 4)?;
+        Some(u32::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    fn exec_sections(&self) -> impl Iterator<Item = &xex2::Section> {
+        self.pe.sections.iter().filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    fn disasm(&self, addr: u32, n: u32) {
+        println!("disassembly of {n} instruction(s) from {addr:#010x}:");
+        for k in 0..n {
+            let a = addr.wrapping_add(k * 4);
+            let rva = a.wrapping_sub(self.pe.image_base) as usize;
+            match self.word_at(rva) {
+                Some(w) => println!("  {a:08x}:  {w:08x}  {}", ppc::decode(w, a)),
+                None => {
+                    println!("  {a:08x}:  <outside the image>");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Function ranges (start, end) in absolute addresses from `.pdata`: each
+    /// 8-byte entry is the begin address and a word packing the prologue
+    /// length (8 bits), the function length in instructions (22 bits), and
+    /// two flags.
+    fn pdata_ranges(&self) -> Vec<(u32, u32)> {
+        let Some(sec) = self.pe.sections.iter().find(|s| s.name == ".pdata") else { return vec![] };
+        let start = sec.virtual_address as usize;
+        let len = sec.virtual_size as usize;
+        (0..len / 8)
+            .filter_map(|i| {
+                let begin = self.word_at(start + i * 8)?;
+                let packed = self.word_at(start + i * 8 + 4)?;
+                let words = (packed >> 8) & 0x3f_ffff;
+                (begin != 0 && words != 0).then(|| (begin, begin.wrapping_add(words * 4)))
+            })
+            .collect()
+    }
+
+    fn decode_stats(&self) {
+        let base = self.pe.image_base;
+        let ranges = self.pdata_ranges();
+        println!("decode stats: {} .pdata function entries", ranges.len());
+        // Word-granular mask of the image marking the words inside pdata functions.
+        let mut in_func = vec![false; self.img.len() / 4 + 1];
+        for &(b, e) in &ranges {
+            let (b, e) = (b.wrapping_sub(base) as usize / 4, e.wrapping_sub(base) as usize / 4);
+            for m in in_func.iter_mut().take(e).skip(b) {
+                *m = true;
+            }
+        }
+        let mut all = Stats::default();
+        let mut func = Stats::default();
+        for sec in self.exec_sections() {
+            let first = sec.virtual_address as usize;
+            let size = (sec.virtual_size as usize).min(self.img.len().saturating_sub(first)) & !3;
+            println!("  executable section {:<8} va {:#010x} size {:#x}", sec.name, base.wrapping_add(sec.virtual_address), size);
+            for off in (first..first + size).step_by(4) {
+                let w = self.word_at(off).unwrap();
+                let addr = base.wrapping_add(off as u32);
+                let insn = ppc::decode(w, addr);
+                let inside = in_func[off / 4];
+                for (st, on) in [(&mut all, true), (&mut func, inside)] {
+                    if on {
+                        st.total += 1;
+                        if !insn.is_valid() {
+                            st.unknown += 1;
+                            st.zero += u64::from(w == 0);
+                            let e = st.patterns.entry(pattern(w)).or_insert((0, addr, w));
+                            e.0 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        all.print("all executable sections");
+        func.print("inside .pdata functions");
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    total: u64,
+    unknown: u64,
+    zero: u64,
+    /// pattern -> (count, first address, first word)
+    patterns: BTreeMap<(u32, Option<u32>), (u64, u32, u32)>,
+}
+
+/// Primary opcode and, where one exists, the extended opcode field.
+fn pattern(w: u32) -> (u32, Option<u32>) {
+    let p = w >> 26;
+    let ext = match p {
+        4..=6 => Some(w & 0x7ff),
+        19 | 30 | 31 | 58 | 59 | 62 | 63 => Some((w >> 1) & 0x3ff),
+        _ => None,
+    };
+    (p, ext)
+}
+
+impl Stats {
+    fn print(&self, what: &str) {
+        let pct = if self.total == 0 { 0.0 } else { 100.0 * self.unknown as f64 / self.total as f64 };
+        println!("{what}: {} words, {} unknown ({pct:.3}%), of which {} are zero words", self.total, self.unknown, self.zero);
+        let mut top: Vec<_> = self.patterns.iter().collect();
+        top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+        for ((p, ext), (n, addr, w)) in top.into_iter().take(20) {
+            let ext = ext.map_or("-".to_string(), |e| format!("{e:#x}"));
+            println!("  primary {p:2} ext {ext:>6}: {n:8}  e.g. {addr:#010x}: {w:08x}");
         }
     }
 }

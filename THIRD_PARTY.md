@@ -45,6 +45,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `xe_xex2_retail_key` / `xe_xex2_devkit_key` of `src/xenia/cpu/xex_module.cc` of
 <https://github.com/xenia-project/xenia>. The XEX2 header, security info and compression layouts in
 `xex2.rs` are written by us, using `src/xenia/kernel/util/xex2_info.h` and `xex_module.cc` as references.
+The opcode tables of `crates/ppc` (`src/table.rs`, `src/lookup.rs`: the set of Xenon instructions, their
+extended-opcode decoding and the VMX128 field layouts) follow `src/xenia/cpu/ppc/ppc_opcode_table_gen.cc`,
+`ppc_opcode_lookup_gen.cc` and `ppc_decode_data.h`; the decoder, operand model and disassembly text are written by us.
 
 ```
 Copyright (c) 2015, Ben Vanik.

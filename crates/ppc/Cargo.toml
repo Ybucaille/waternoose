@@ -1,0 +1,11 @@
+[package]
+name = "ppc"
+description = "Xenon (Xbox 360) PowerPC, FPU, VMX and VMX128 instruction decoder and disassembler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+xex = { path = "../xex" }
