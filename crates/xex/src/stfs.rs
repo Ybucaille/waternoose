@@ -430,6 +430,44 @@ impl<'a> Package<'a> {
         }
         Ok(raw)
     }
+
+    /// Looks up a file by full path (`/`-separated, case-sensitive) or by bare name.
+    pub fn find_file(&self, name: &str) -> Result<Option<FileEntry>> {
+        Ok(self
+            .files()?
+            .into_iter()
+            .find(|f| !f.is_directory && (f.path == name || f.name == name)))
+    }
+
+    /// Extracts the contents of a file entry by following its block chain.
+    /// Consecutive files occupy consecutive data blocks; others follow the
+    /// `next_block` links of the level-0 hash entries. Hash tables
+    /// interleaved with data are skipped by [`Package::data_block`].
+    pub fn extract(&self, entry: &FileEntry) -> Result<Vec<u8>> {
+        if entry.is_directory {
+            return Err(Error::Invalid(format!("{} is a directory", entry.path)));
+        }
+        let size = entry.size as usize;
+        let count = size.div_ceil(BLOCK) as u32;
+        if count > self.volume.total_alloc_blocks {
+            return Err(Error::Invalid(format!("{}: {count} blocks exceed the volume", entry.path)));
+        }
+        let mut out = Vec::with_capacity(size);
+        let mut block = entry.start_block;
+        for i in 0..count {
+            let data = self.data_block(block)?;
+            let take = (size - out.len()).min(BLOCK);
+            out.extend_from_slice(&data[..take]);
+            if i + 1 < count {
+                block = if entry.consecutive {
+                    block + 1
+                } else {
+                    self.hash_entry(block)?.next_block
+                };
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn pirs_retail_key() -> Option<RsaPublicKey> {
@@ -549,6 +587,18 @@ mod tests {
     }
 
     #[test]
+    fn extracts_consecutive_file() {
+        let d = synthetic();
+        let p = Package::parse(&d).unwrap();
+        let f = p.find_file("sub/a.bin").unwrap().unwrap();
+        let bytes = p.extract(&f).unwrap();
+        assert_eq!(bytes.len(), 5000);
+        // Data block 1 and 2 hold the pattern starting at offset 0 of block 1.
+        assert_eq!(&bytes[..4], &d[0x1000 + 2 * BLOCK..0x1000 + 2 * BLOCK + 4]);
+        assert!(p.extract(&p.files().unwrap()[0]).is_err());
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert_eq!(Package::parse(b"XXXX").err(), Some(Error::BadMagic));
         assert!(matches!(Package::parse(b"PIRS").err(), Some(Error::Truncated { .. })));
@@ -601,5 +651,11 @@ mod tests {
         assert!(p.verify_hash_chain().unwrap().is_ok());
         assert_eq!(p.verify_signature(), SignatureVerdict::Valid);
         assert!(!p.files().unwrap().is_empty());
+        for name in ["$flash_dash.xex", "$flash_xam.xex"] {
+            let f = p.find_file(name).unwrap().expect(name);
+            let bytes = p.extract(&f).unwrap();
+            assert_eq!(bytes.len(), f.size as usize);
+            assert_eq!(&bytes[..4], b"XEX2");
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! * [`stfs`]: STFS packages (`PIRS`, `LIVE`, `CON `), including hash-chain
 //!   and signature verification.
 //! * [`bootloader`]: the CB/CC/CD/CE/CF/CG bootloader header.
+//! * [`xex2`]: XEX2 executables (headers, decryption, decompression, PE image).
 //!
 //! All parsers work on in-memory byte slices and never copy file contents
 //! beyond what verification needs.
@@ -11,6 +12,7 @@
 
 pub mod bootloader;
 pub mod stfs;
+pub mod xex2;
 
 use std::fmt;
 
