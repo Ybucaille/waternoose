@@ -22,7 +22,7 @@ use winit::window::{Window, WindowId};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 fn usage() -> i32 {
-    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--dump-frames <dir> --dump-at <n,...>]");
+    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--fixed-dt] [--dump-frames <dir> --dump-at <n,...>]");
     2
 }
 
@@ -97,6 +97,8 @@ fn main() -> std::process::ExitCode {
                 None => return std::process::ExitCode::from(usage() as u8),
             },
             "--headless" => headless = true,
+            // SAFETY: single-threaded argument parsing, before the module threads start.
+            "--fixed-dt" => unsafe { std::env::set_var("WN_FIXED_DT", "1") },
             "--dump-frames" => match args.next() {
                 Some(d) => dump_dir = Some(std::path::PathBuf::from(d)),
                 None => return std::process::ExitCode::from(usage() as u8),

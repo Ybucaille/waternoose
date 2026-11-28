@@ -31,6 +31,12 @@ fn real(name: &std::ffi::CStr, cache: &AtomicUsize) -> unsafe extern "C" fn(*mut
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut PPCContext)>(p) }
 }
 
+/// `WN_FIXED_DT=1` (or `--fixed-dt`): Update's `dt` is forced to 1/60 s, so frame N is reproducible.
+pub fn fixed_dt() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("WN_FIXED_DT").is_some_and(|v| v != "0"))
+}
+
 /// Main loop `0x9800FDB0`.
 ///
 /// # Safety
@@ -51,6 +57,10 @@ pub unsafe extern "C" fn f_9800FDB0(c: *mut PPCContext) {
 pub unsafe extern "C" fn f_9800EA10(c: *mut PPCContext) {
     static P: AtomicUsize = AtomicUsize::new(0);
     UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+    if fixed_dt() {
+        // Deterministic mode: every Update advances the animation by exactly one 60 Hz frame.
+        (*c).f[1] = f64::from(1.0f32 / 60.0);
+    }
     DT_SUM_NS.fetch_add(((*c).f[1].max(0.0) * 1e9) as u64, Ordering::Relaxed);
     unsafe { real(c"f_9800EA10", &P)(c) };
 }

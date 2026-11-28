@@ -357,11 +357,21 @@ pub fn clear(c: &mut PPCContext) {
     noop(c);
 }
 
-/// `BeginTiling(dev, flags, tileCount, tileRects, clearColor, z, stencil)`.
+/// `BeginTiling(dev, flags, tileCount, tileRects, pClearColor (D3DVECTOR4), z, stencil)`. Flag bit 0 is
+/// `D3DTILING_SKIP_FIRST_TILE_CLEAR` (guest `0x9802B038`: it skips the clear of the first tile); the animation
+/// passes 1 after its first frame, relying on its background quad to overwrite colour and depth.
 pub fn begin_tiling(c: &mut PPCContext) {
     log_consumer("BeginTiling", c);
-    let (tiles, z) = (read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
-    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, z));
+    let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
+    let p = u(c.r[7]);
+    let colour = if p == 0 {
+        0
+    } else {
+        // D3DVECTOR4 (big-endian floats r, g, b, a) to D3DCOLOR (ARGB).
+        let ch = |k: u32| ((f32::from_bits(mem::r32(p + 4 * k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xFF;
+        ch(3) << 24 | ch(0) << 16 | ch(1) << 8 | ch(2)
+    };
+    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, flags & 1 == 0, colour, z));
     noop(c);
 }
 

@@ -486,6 +486,9 @@ impl Gpu {
         let Some((w, h)) = self.images.get(&key).map(|i| (i.width.min(WIDTH), i.height.min(HEIGHT))) else {
             return Err("no such image".into());
         };
+        if self.images[&key].samples > 1 {
+            return Err("multisampled surface (dump its resolve texture instead)".into());
+        }
         self.ensure_recording()?;
         self.end_rendering();
         self.transition(key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);

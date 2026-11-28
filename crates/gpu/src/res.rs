@@ -1,7 +1,8 @@
 //! Textures and surfaces as Vulkan images, created on first use from their guest header (size and
 //! format; tiled or linear is recorded for the upload of batch 3). Images are keyed by the guest address
 //! of the object and recreated when the header no longer matches (an address reused by a new object).
-//! One mip level and one sample for now: the 2x/4x surfaces become `vkCmdResolveImage` later.
+//! One mip level. Surfaces keep their header's sample count (4x here); a `Resolve` turns them into
+//! single-sample textures with `vkCmdResolveImage` (`WN_NO_MSAA=1` renders everything at 1x).
 
 use crate::decode::{self, SurfaceHeader, TextureFetch};
 use crate::vk::Gpu;
@@ -30,6 +31,8 @@ pub struct GpuImage {
     pub height: u32,
     pub format: vk::Format,
     pub kind: Kind,
+    /// Samples per pixel actually used (the header's count, or 1 when the device lacks it or `WN_NO_MSAA` is set).
+    pub samples: u32,
 }
 
 impl GpuImage {
@@ -121,6 +124,21 @@ impl Gpu {
         }
     }
 
+    /// `want` samples (1, 2 or 4) when the device renders colour and depth with them, else 1.
+    pub(crate) fn supported_samples(&self, want: u32) -> u32 {
+        if want <= 1 || std::env::var_os("WN_NO_MSAA").is_some() {
+            return 1;
+        }
+        // SAFETY: valid instance and physical device.
+        let l = unsafe { self.instance.get_physical_device_properties(self.phys) }.limits;
+        let ok = l.framebuffer_color_sample_counts & l.framebuffer_depth_sample_counts & l.framebuffer_stencil_sample_counts;
+        if ok.as_raw() & want != 0 && want.is_power_of_two() {
+            want
+        } else {
+            1
+        }
+    }
+
     pub(crate) fn depth_format(&self) -> vk::Format {
         for f in [vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D24_UNORM_S8_UINT] {
             // SAFETY: valid instance and physical device.
@@ -142,6 +160,10 @@ impl Gpu {
             self.garbage.push(old);
         }
         let depth = matches!(kind, Kind::Depth { .. });
+        let samples = match kind {
+            Kind::Colour { samples } | Kind::Depth { samples } => self.supported_samples(samples),
+            Kind::Texture { .. } => 1,
+        };
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         if depth {
             usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
@@ -161,7 +183,7 @@ impl Gpu {
                         .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(vk::SampleCountFlags::from_raw(samples))
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
@@ -182,7 +204,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, format, kind }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, format, kind, samples }
         };
         self.images.insert(obj, img);
         Ok(&self.images[&obj])

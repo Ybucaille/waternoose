@@ -139,8 +139,9 @@ per-build part. Another build (dash, FC3) gets its own table, found by signature
   per `vfetch` location of the `.meta`, its format from the declaration element with the same usage/usage index. Primitive
   types: list, strip, fan as in Vulkan; quad list and rect list rewritten to an indexed triangle list.
 - **Pipelines** cached by (VS, PS, vertex layout, topology, blend, depth, cull, colour mask, target formats, samples).
-  Dynamic viewport and scissor. Viewport: from the shadow registers; Y flipped with a negative height (Vulkan core), D3D depth
-  range kept; the half-pixel offset question (Xenos pixel centres) is settled on the blur passes, against the video.
+  Dynamic viewport and scissor. Viewport: from the shadow registers, positive height (the translated vertex shaders already
+  negate Y, so D3D's +1 stays at the top; a negative height on top turned every pass upside down), D3D depth range kept,
+  shifted by +0.5 px (half-pixel verdict in step 4, batch 5).
 - **Constants**: the two 4 KiB blocks byte-swapped into a per-draw slice of a uniform ring (bindings of `shaders.md` §5).
   **Textures**: resolve outputs are already images; CPU-filled textures (linear, from `GetLevelAddress`) are uploaded from guest
   memory on first bind and again when a hash of their bytes changes; samplers from fetch-constant dwords 0 and 3 (filters,
@@ -152,7 +153,7 @@ per-build part. Another build (dash, FC3) gets its own table, found by signature
   destination texture.
 - **Swap**: blit the front-buffer texture to the swapchain image, present with FIFO (the vertical blank paces the animation;
   today it runs at 950 fps). `PersistDisplay`: keep the last image (nothing reads it before the dashboard).
-- MSAA: 1x first; the surfaces' 2x after the first correct frame (resolve becomes `vkCmdResolveImage`).
+- MSAA: surfaces keep their header's sample count (4x, see batch 5); `Resolve`/`EndTiling` use `vkCmdResolveImage`.
 - Validation layers on in debug builds (`WN_VK_VALIDATION=1` forces them).
 
 ### 4.4 Validation
@@ -288,10 +289,37 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    matches the video within about 0.1 s): background gradient, white sphere with its lighting, green/yellow ribbons (the five
    glow layers and the large layer included), the blur halo, the green X appearing on the sphere, the fade into the logo and
    the "XBOX 360" text all match in shape, colour and timing (side by side images in the session notes: 1.0 s, 3.4 s, 4.5 s,
-   8.0 s). **Differences:** the floor shadows (soft ellipses under the ribbons and the sphere) are missing or misplaced: the
+   8.0 s). **Differences (floor shadows and MSAA fixed in batch 5, which also found the frames were upside down):** the floor shadows (soft ellipses under the ribbons and the sphere) are missing or misplaced: the
    floor quad `S5/S6` asks for a normal its declaration does not have (we feed an up vector) and its shadow map comes out
    too small; the video's ribbons have a painterly softness from compression; MSAA is off (1x), so edges are harder than the
    hardware's 2x; the half-pixel offset is not applied; `PersistDisplay` keeps the last image but nothing re-presents it.
+   **Batch 5 done (2026-11-28).** *Deterministic mode*: `--fixed-dt` (or `WN_FIXED_DT=1`) forces Update's `dt` (f1, read from the
+   guest clock by the main loop at `0x9800FE20`, capped) to 1/60 s in the probe; 629 Update calls, `dt` sum 10.483 s, frame N =
+   N/60 s. Two runs are pixel-identical except the sphere's textures (random noise, not clock driven). Video offset: our frame N
+   is video frame N+7 (checked at 60, 210, 270: best match of 1080p frames, `ffmpeg -vf select=eq(n,N+7)`); the video has 506
+   frames (8.4 s) and a 1-3 px crop, so it ends before our 629 frames (static logo). *Shadows*: not the normal (S5's `cndeq`
+   makes `o1.x` 1.0 for the real fallback vector too) but a global Y flip. `naga` negates `gl_Position.y` in every translated
+   VS, and the viewport had a negative height as well: all passes ran upside down. Passes that only sample their own
+   screen-space quads flipped back, and the final fade pass hid it from frame ~200 on; the shadow map, sampled with light-space
+   coordinates (`v = (1 - clip_y) / 2`), landed 128 - row away from the floor. Fix: positive viewport height (cull winding
+   inverted accordingly). Frames 60 and 210 were upside down before. The missing normal is patched by D3D as a normalised
+   8_8_8_8 fetch at offset 0 of stream 0 with its stride (`0x9803F8B0`, unmatched path), now implemented (the floor's normal is
+   the low bytes of its X coordinate); no effect on the picture. *MSAA*: 4x. `CreateRenderTarget`'s MultiSample is 2 and in
+   the 360 enum 2 = `D3DMULTISAMPLE_4_SAMPLES` (Xenia `xenos.h`: 1x 0, 2x 1, 4x 2); header code 2; three 240-row tiles of 1280
+   x 4 samples x (colour + depth) fill the 10 MiB of EDRAM, 2x would need two. Surfaces and the tile pair are 4x images, the
+   pipelines 4x, `Resolve`/`EndTiling` are `vkCmdResolveImage`; `WN_NO_MSAA=1` goes back to 1x. *Half pixel*: the animation's
+   quads carry `-0.5 px` (x) and `+0.5 px` (y, clip space) corrections at every size (blur, fade), i.e. `PIX_CENTER` is D3D
+   zero and the hardware adds 0.5 px (Xenia does the same): the viewport is shifted by +0.5 px (`WN_NO_HALF_PIXEL=1` to
+   disable). The video's compression and crop hide a half pixel, so this rests on the quad data and Xenia, not on a pixel
+   diff. *Other*: `RB_COLORCONTROL` is `0x8700000C` on most draws (alpha test on, func 4 greater, reference not found in the
+   device struct, probably 0) and `0x87000007` on others; not implemented, since discarding alpha 0 changes nothing under
+   the source-alpha blends and the frames match. `BeginTiling` now reads its arguments: flag bit 0 = skip the clear (1 after
+   the first frame, the background quad overwrites colour and depth), clear colour from the `D3DVECTOR4` pointer (black),
+   z; partial colour-channel `Clear` flags (never used here: 0x3F and 0x30 only) clear all channels with a one-time warning.
+   Frames 60, 210, 270, 480 against the video: shapes, colours, ribbons, sphere, X, text and the soft floor shadows match.
+   **Remaining differences:** the video's compression softness and crop; slightly stronger specular on the sphere than the
+   video at 3.5 s; the sphere textures' noise; the 1280x720 large-layer images fail with out-of-device-memory when another
+   program fills the 6 GB GPU (seen once, nothing to do with this code); `PersistDisplay` still re-presents nothing.
 5. Audio (§5); sound in sync with the picture.
 
 Open: what XAM really passes to `Start` (`r3`, `r4`) and whether it uses exports #2 and #3 (to settle
@@ -364,7 +392,7 @@ pairs, 98 vertex and 50 pixel constant uploads, 40 `SetTexture`. Every sampled t
   (byte 0), usage (byte 1, D3DDECLUSAGE: 0 position, 3 normal, 5 texcoord, 10 colour), usage index (byte 2), byte 3 is stack garbage.
   End marker: stream 0xFF. The 13 declarations: float3 + float3 + float2 (stride 32), float3, float3 + float2, float3 + float4.
 - Surface header (`CreateRenderTarget`): `+24` `RB_SURFACE_INFO` (pitch bits 0-13, samples code bits 16-17: 0 1x, 1 2x, 2 4x; the
-  surfaces called "2x MSAA" above carry code 2, i.e. 4 samples by Xenia's table: to settle in batch 5), `+28` `RB_COLOR_INFO`/`RB_DEPTH_INFO` (EDRAM base), `+32` depth only, `+36` size (width-1 in bits
+  surfaces called "2x MSAA" above carry code 2: 4 samples, settled in batch 5), `+28` `RB_COLOR_INFO`/`RB_DEPTH_INFO` (EDRAM base), `+32` depth only, `+36` size (width-1 in bits
   18-31, height-1 in bits 3-17), `+40` D3D format. A vertex buffer header's `+24/+28` are the two dwords of a vertex fetch constant
   (address `& ~3`, a physical view `0xE0xxxxxx`; size in dwords bits 2-25 of `+28`).
 

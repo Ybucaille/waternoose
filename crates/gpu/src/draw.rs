@@ -5,7 +5,7 @@
 
 use crate::bind::State;
 use crate::d3d17559 as t;
-use crate::decode::{self, Address, Filter, Shadows, TextureFetch};
+use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
 use crate::res::Kind;
 use crate::vk::Gpu;
 use ash::vk;
@@ -50,6 +50,7 @@ struct PipeKey {
     colour_mask: u32,
     depth: Option<(bool, bool, u32)>,
     cull: (bool, bool, bool),
+    samples: u32,
 }
 
 pub struct Renderer {
@@ -294,9 +295,11 @@ impl Gpu {
     /// The colour/depth keys the next draw or clear renders into.
     fn target_keys(&mut self, st: &State) -> Result<(u32, Option<u32>), String> {
         if self.r.tiling.is_some() {
-            self.ensure_image(TILE_COLOUR, 1280, 720, vk::Format::R8G8B8A8_UNORM, Kind::Colour { samples: 1 })?;
+            // The tile pair stands for the whole frame in EDRAM: same sample count as the surface being tiled.
+            let samples = if st.render_targets[0] != 0 { decode::read_surface_header(st.render_targets[0]).samples() } else { 1 };
+            self.ensure_image(TILE_COLOUR, 1280, 720, vk::Format::R8G8B8A8_UNORM, Kind::Colour { samples })?;
             let df = self.depth_format();
-            self.ensure_image(TILE_DEPTH, 1280, 720, df, Kind::Depth { samples: 1 })?;
+            self.ensure_image(TILE_DEPTH, 1280, 720, df, Kind::Depth { samples })?;
             return Ok((TILE_COLOUR, Some(TILE_DEPTH)));
         }
         let rt = st.render_targets[0];
@@ -306,7 +309,13 @@ impl Gpu {
         self.surface_image(rt, false)?;
         let depth = if st.depth != 0 {
             self.surface_image(st.depth, true)?;
-            Some(st.depth)
+            // Attachments of one rendering instance share a sample count.
+            if self.images[&st.depth].samples == self.images[&rt].samples {
+                Some(st.depth)
+            } else {
+                crate::native::warn_once(&format!("depth {:#x} and colour {rt:#x} differ in sample count: depth test off", st.depth));
+                None
+            }
         } else {
             None
         };
@@ -363,6 +372,10 @@ impl Gpu {
         self.ensure_recording()?;
         let (c, d) = self.target_keys(st)?;
         self.begin_target(c, d)?;
+        if flags & 0xF != 0 && flags & 0xF != 0xF {
+            // A per-channel clear would need a masked draw; the animation only clears all channels or none.
+            crate::native::warn_once(&format!("Clear: partial colour channels {:#x} cleared as a whole", flags & 0xF));
+        }
         self.clear_attachments(rects, flags & 0xF != 0, flags & 0x30 != 0, colour, z);
         Ok(())
     }
@@ -409,7 +422,7 @@ impl Gpu {
     }
 
     /// `BeginTiling`: from here, rendering goes to a 1280x720 pair (cleared), viewport = union of the tiles.
-    pub fn begin_tiling(&mut self, st: &State, tiles: &[Rect], z: f32) -> Result<(), String> {
+    pub fn begin_tiling(&mut self, st: &State, tiles: &[Rect], clear: bool, colour: u32, z: f32) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
         let mut u = (u32::MAX, u32::MAX, 0u32, 0u32);
@@ -422,7 +435,9 @@ impl Gpu {
         self.r.tiling = Some(Tiling { rect: u });
         let (c, d) = self.target_keys(st)?;
         self.begin_target(c, d)?;
-        self.clear_attachments(&[], true, true, 0, z);
+        if clear {
+            self.clear_attachments(&[], true, true, colour, z);
+        }
         Ok(())
     }
 
@@ -477,7 +492,15 @@ impl Gpu {
         };
         let dimg = self.images[&dest].image;
         // SAFETY: recording outside a rendering instance, layouts set above.
-        unsafe { self.device.cmd_copy_image(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        unsafe {
+            if self.images[&src_key].samples > 1 {
+                // The destination is single-sample: the hardware's resolve averages the samples of each pixel.
+                let r = vk::ImageResolve { src_subresource: region.src_subresource, src_offset: region.src_offset, dst_subresource: region.dst_subresource, dst_offset: region.dst_offset, extent: region.extent };
+                self.device.cmd_resolve_image(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[r]);
+            } else {
+                self.device.cmd_copy_image(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            }
+        }
         self.images.get_mut(&dest).unwrap().resolved = true;
         Ok(())
     }
@@ -585,8 +608,9 @@ impl Gpu {
         let restart = matches!(vk::PrimitiveTopology::from_raw(key.topology), vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN | vk::PrimitiveTopology::LINE_STRIP);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::from_raw(key.topology)).primitive_restart_enable(restart);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        // PA_SU_SC_MODE_CNTL bit 2 set: counter-clockwise front faces (checked against the video: D3D's
-        // default, clockwise front, is bit 2 clear; our Y flip keeps the screen-space winding).
+        // PA_SU_SC_MODE_CNTL bit 2 set: clockwise front faces in framebuffer space (checked against the video).
+        // The translated vertex shaders negate Y and the viewport is not flipped, so D3D's clip space maps
+        // to the framebuffer the way D3D does.
         let (cf, cb, ccw) = key.cull;
         let cull = match (cf, cb) {
             (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
@@ -597,9 +621,9 @@ impl Gpu {
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(cull)
-            .front_face(if ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
+            .front_face(if ccw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
             .line_width(1.0);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
         let mut ds = vk::PipelineDepthStencilStateCreateInfo::default();
         if let Some((test, write, func)) = key.depth {
             ds = ds.depth_test_enable(test).depth_write_enable(test && write).depth_compare_op(vk::CompareOp::from_raw(func as i32));
@@ -696,24 +720,18 @@ impl Gpu {
         let mut attrs = Vec::new();
         for (i, va) in vattrs.iter().enumerate() {
             let found = va.usage.and_then(|u| elements.iter().find(|e| u32::from(e.usage) == u && e.usage_index == 0));
-            if found.is_none() && va.usage == Some(3) {
-                // The floor quad (S5) asks for a normal its declaration does not have. Real hardware reads
-                // whatever D3D left in the unpatched `vfetch`; an up vector gives the soft shadow of the video.
-                if let std::collections::hash_map::Entry::Vacant(v) = stream_off.entry(15) {
-                    let off = self.ring_alloc(16, 16)?;
-                    let d = self.ring_slice(off, 12);
-                    for (k, x) in [0.0f32, 1.0, 0.0].iter().enumerate() {
-                        d[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
-                    }
-                    v.insert((off, 0));
-                }
-                attrs.push((va.location, 15, vk::Format::R32G32B32_SFLOAT.as_raw(), 0));
-                continue;
-            }
-            let el = found
-                .or_else(|| elements.get(i))
-                .or_else(|| elements.first())
-                .ok_or_else(|| format!("no declaration element for location {}", va.location))?;
+            // A usage the declaration lacks is patched by D3D (`0x9803F8B0`, unmatched path) into an unsigned
+            // normalised 8_8_8_8 fetch at offset 0 of stream 0, with stream 0's stride: the first four bytes of
+            // each vertex (the floor quad's "normal" is the low bytes of its X coordinate).
+            let unmatched = VertexElement { stream: 0, offset: 0, ty: 6, method: 0, usage: 0, usage_index: 0 };
+            let el = match (found, va.usage) {
+                (Some(e), _) => e,
+                (None, Some(_)) => &unmatched,
+                (None, None) => elements
+                    .get(i)
+                    .or_else(|| elements.first())
+                    .ok_or_else(|| format!("no declaration element for location {}", va.location))?,
+            };
             let fmt = crate::res::vertex_format(el.format()).ok_or_else(|| format!("vertex format {}", el.format()))?;
             let stream = u32::from(el.stream);
             if let std::collections::hash_map::Entry::Vacant(v) = stream_off.entry(stream) {
@@ -829,6 +847,7 @@ impl Gpu {
             colour_mask: sh.color_mask0(),
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             cull: sh.cull(),
+            samples: self.images[&ckey].samples,
         };
         let pipe = self.pipeline(&key, depth_fmt)?;
         self.begin_target(ckey, dkey)?;
@@ -859,7 +878,7 @@ impl Gpu {
         // SAFETY: the infos outlive the call.
         unsafe { self.device.update_descriptor_sets(&w, &[]) };
 
-        // Viewport (negative height flips Y back to D3D's up) and scissor.
+        // Viewport (the translated shaders already negate Y, so D3D's up stays up) and scissor.
         let (vx, vy, vw, vh, z0, z1, sc) = if let Some(tl) = self.r.tiling {
             let r = tl.rect;
             (r.0 as f32, r.1 as f32, (r.2 - r.0) as f32, (r.3 - r.1) as f32, 0.0, 1.0, r)
@@ -878,7 +897,10 @@ impl Gpu {
             let (l, tp, r, b) = (sc.0.min(area.0), sc.1.min(area.1), sc.2.min(area.0), sc.3.min(area.1));
             if r > l && b > tp { (l, tp, r, b) } else { (0, 0, area.0, area.1) }
         };
-        let viewport = vk::Viewport { x: vx, y: vy + vh, width: vw, height: -vh, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };
+        // D3D's pixel centre is at the integer corner (`PA_SU_VTX_CNTL.PIX_CENTER` = D3D zero: Xenia adds half a pixel
+        // to vertices then); the animation pre-compensates its quads by -0.5 px, so the hardware's +0.5 px is applied.
+        let half = if std::env::var_os("WN_NO_HALF_PIXEL").is_some() { 0.0 } else { 0.5 };
+        let viewport = vk::Viewport { x: vx + half, y: vy + half, width: vw, height: vh, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: sc.0 as i32, y: sc.1 as i32 }, extent: vk::Extent2D { width: sc.2 - sc.0, height: sc.3 - sc.1 } };
         // SAFETY: recording inside the rendering instance, everything bound is alive until the fence.
         unsafe {
