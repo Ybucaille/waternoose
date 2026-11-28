@@ -2,6 +2,8 @@
 //! Skipped when the XEX is not in the repository checkout (it is never committed).
 
 use xenos::container::{find, parse};
+use xenos::glsl::{translate, Translation};
+use xenos::spirv::{glsl_to_spirv, spirv_bytes};
 use xenos::ucode::Program;
 use xenos::ShaderKind;
 
@@ -24,6 +26,13 @@ fn boot_animation_shaders() {
     let found = find(&img.data, img.base);
     assert_eq!(found, ADDRS, "container addresses");
     let (mut vs, mut ps) = (0, 0);
+    let mut translations: Vec<Translation> = Vec::new();
+    let spv_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("xenos-spv");
+    std::fs::create_dir_all(&spv_dir).unwrap();
+    let have_spirv_val = std::process::Command::new("spirv-val").arg("--version").output().is_ok();
+    if !have_spirv_val {
+        eprintln!("spirv-val not found: SPIR-V validation by naga only");
+    }
     for (n, &addr) in found.iter().enumerate() {
         let c = parse(&img.data[(addr - img.base) as usize..]).unwrap_or_else(|e| panic!("S{n}: {e}"));
         match c.kind {
@@ -42,6 +51,28 @@ fn boot_animation_shaders() {
         for k in &c.ctab.constants {
             assert!(!k.name.is_empty(), "S{n}: unnamed constant");
         }
+        let t = translate(&c, &p).unwrap_or_else(|e| panic!("S{n}: {e}"));
+        let words = glsl_to_spirv(&t.glsl, c.kind).unwrap_or_else(|e| panic!("S{n}: {e}\n{}", t.glsl));
+        if have_spirv_val {
+            let path = spv_dir.join(format!("S{n}.spv"));
+            std::fs::write(&path, spirv_bytes(&words)).unwrap();
+            let out = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.1"]).arg(&path).output().unwrap();
+            assert!(out.status.success(), "S{n}: spirv-val: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        translations.push(t);
     }
     assert_eq!((vs, ps), (6, 11));
+    // The vertex and pixel shaders used together ("Frame anatomy" of `bootanim.md`):
+    // every interpolator a pixel shader reads is written by its vertex shader.
+    let pairs = [(0, 1), (0, 11), (0, 12), (0, 8), (2, 3), (5, 6), (9, 10), (13, 14), (15, 16)];
+    for (v, p) in pairs {
+        let (v, p) = (&translations[v], &translations[p]);
+        assert_eq!((v.kind, p.kind), (ShaderKind::Vertex, ShaderKind::Pixel));
+        assert!(
+            p.interpolators_read.is_subset(&v.interpolators_written),
+            "VS writes {:?}, PS reads {:?}",
+            v.interpolators_written,
+            p.interpolators_read
+        );
+    }
 }

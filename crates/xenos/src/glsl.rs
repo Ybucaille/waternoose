@@ -1,0 +1,829 @@
+//! GLSL 450 emission from decoded Xenos microcode, and the shader metadata.
+//! The rules are in `docs/shaders.md` §4 and §5.
+//!
+//! The generated source is meant for `naga`'s GLSL front end (see `spirv.rs`):
+//! one `main`, one `vec4` variable per temporary register, every instruction in
+//! its own block so that the two halves of an ALU instruction read their
+//! sources before either one writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::container::Container;
+use crate::ctab::{Ctab, RegisterSet};
+use crate::disasm;
+use crate::ucode::*;
+use crate::{err, Result, ShaderKind};
+
+/// First binding of the sampled images (`16 + fetch constant`).
+pub const TEXTURE_BINDING_BASE: u32 = 16;
+/// First binding of the samplers (`32 + fetch constant`): naga's GLSL front end
+/// has no combined image samplers, so image and sampler are two bindings.
+pub const SAMPLER_BINDING_BASE: u32 = 32;
+/// Binding of the float constants uniform block of vertex shaders.
+pub const VS_CONSTANTS_BINDING: u32 = 0;
+/// Binding of the float constants uniform block of pixel shaders.
+pub const PS_CONSTANTS_BINDING: u32 = 1;
+
+/// The result of translating one shader.
+#[derive(Clone, Debug)]
+pub struct Translation {
+    pub kind: ShaderKind,
+    /// The GLSL 450 source (entry point `main`).
+    pub glsl: String,
+    /// The `S<n>.meta` text.
+    pub meta: String,
+    /// Interpolators written by a vertex shader (`layout(location = i) out`).
+    pub interpolators_written: BTreeSet<u32>,
+    /// Interpolators a pixel shader takes as input (`layout(location = i) in`).
+    pub interpolators_read: BTreeSet<u32>,
+}
+
+fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
+    err(format!("unsupported: {what}"))
+}
+
+/// Translates a parsed container and its decoded program.
+pub fn translate(c: &Container, p: &Program) -> Result<Translation> {
+    translate_parts(c.kind, p, &c.ctab, &c.literals, &c.info)
+}
+
+/// Like [`translate`], from the parts of a container.
+pub fn translate_parts(kind: ShaderKind, p: &Program, ctab: &Ctab, literals: &[u32], info: &[u32]) -> Result<Translation> {
+    let mut g = Gen::new(kind, ctab, literals);
+    g.program(p)?;
+    g.finish(info)
+}
+
+struct VertexAttr {
+    location: u32,
+    instr: usize,
+    fetch_constant: u32,
+    dest: u32,
+    swizzle: String,
+}
+
+struct Gen<'a> {
+    kind: ShaderKind,
+    ctab: &'a Ctab,
+    literals: &'a [u32],
+    body: String,
+    max_reg: i32,
+    float_consts: BTreeSet<u32>,
+    literal_consts: BTreeSet<u32>,
+    samplers: BTreeMap<u32, Dimension>,
+    attrs: Vec<VertexAttr>,
+    /// Written component mask of each interpolator (VS) and colour (PS).
+    interp_out: BTreeMap<u32, u8>,
+    color_out: BTreeMap<u32, u8>,
+    position_written: bool,
+    point_size_written: bool,
+}
+
+fn comp_ch(k: usize) -> char {
+    ['x', 'y', 'z', 'w'][k]
+}
+
+fn mask_text(mask: u8) -> String {
+    (0..4).filter(|k| mask >> k & 1 != 0).map(comp_ch).collect()
+}
+
+fn float_lit(v: f32) -> String {
+    if v.is_finite() {
+        format!("{v:?}")
+    } else {
+        format!("uintBitsToFloat({:#x}u)", v.to_bits())
+    }
+}
+
+/// Helper functions of the generated source; each is emitted only when used.
+/// A helper may only use the ones before it.
+const HELPERS: &[(&str, &str)] = &[
+    // Shader Model 3 multiply: 0 * x is 0 even when x is infinite or NaN.
+    ("lmul1", "float lmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }"),
+    ("lmul4", "vec4 lmul4(vec4 a, vec4 b) { return vec4(lmul1(a.x, b.x), lmul1(a.y, b.y), lmul1(a.z, b.z), lmul1(a.w, b.w)); }"),
+    ("dp4x", "float dp4x(vec4 a, vec4 b) { return ((lmul1(a.x, b.x) + lmul1(a.y, b.y)) + lmul1(a.z, b.z)) + lmul1(a.w, b.w); }"),
+    ("dp3x", "float dp3x(vec4 a, vec4 b) { return (lmul1(a.x, b.x) + lmul1(a.y, b.y)) + lmul1(a.z, b.z); }"),
+    ("dp2x", "float dp2x(vec4 a, vec4 b) { return lmul1(a.x, b.x) + lmul1(a.y, b.y); }"),
+    // max/min as `a op b ? a : b`: the Shader Model 3 NaN behaviour.
+    ("vmax", "vec4 vmax(vec4 a, vec4 b) { return vec4(a.x >= b.x ? a.x : b.x, a.y >= b.y ? a.y : b.y, a.z >= b.z ? a.z : b.z, a.w >= b.w ? a.w : b.w); }"),
+    ("vmin", "vec4 vmin(vec4 a, vec4 b) { return vec4(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w); }"),
+    ("vseq", "vec4 vseq(vec4 a, vec4 b) { return vec4(a.x == b.x ? 1.0 : 0.0, a.y == b.y ? 1.0 : 0.0, a.z == b.z ? 1.0 : 0.0, a.w == b.w ? 1.0 : 0.0); }"),
+    ("vsgt", "vec4 vsgt(vec4 a, vec4 b) { return vec4(a.x > b.x ? 1.0 : 0.0, a.y > b.y ? 1.0 : 0.0, a.z > b.z ? 1.0 : 0.0, a.w > b.w ? 1.0 : 0.0); }"),
+    ("vsge", "vec4 vsge(vec4 a, vec4 b) { return vec4(a.x >= b.x ? 1.0 : 0.0, a.y >= b.y ? 1.0 : 0.0, a.z >= b.z ? 1.0 : 0.0, a.w >= b.w ? 1.0 : 0.0); }"),
+    ("vsne", "vec4 vsne(vec4 a, vec4 b) { return vec4(a.x != b.x ? 1.0 : 0.0, a.y != b.y ? 1.0 : 0.0, a.z != b.z ? 1.0 : 0.0, a.w != b.w ? 1.0 : 0.0); }"),
+    ("vcndeq", "vec4 vcndeq(vec4 a, vec4 b, vec4 c) { return vec4(a.x == 0.0 ? b.x : c.x, a.y == 0.0 ? b.y : c.y, a.z == 0.0 ? b.z : c.z, a.w == 0.0 ? b.w : c.w); }"),
+    ("vcndge", "vec4 vcndge(vec4 a, vec4 b, vec4 c) { return vec4(a.x >= 0.0 ? b.x : c.x, a.y >= 0.0 ? b.y : c.y, a.z >= 0.0 ? b.z : c.z, a.w >= 0.0 ? b.w : c.w); }"),
+    ("vcndgt", "vec4 vcndgt(vec4 a, vec4 b, vec4 c) { return vec4(a.x > 0.0 ? b.x : c.x, a.y > 0.0 ? b.y : c.y, a.z > 0.0 ? b.z : c.z, a.w > 0.0 ? b.w : c.w); }"),
+    // Reciprocal and reciprocal square root: clamped to +-FLT_MAX (`c`) or
+    // infinities flushed to +-0 (`f`).
+    ("clampinf", "float clampinf(float r) { return isinf(r) ? (r > 0.0 ? 3.4028235e38 : -3.4028235e38) : r; }"),
+    ("flushinf", "float flushinf(float r) { return isinf(r) ? (r > 0.0 ? 0.0 : -0.0) : r; }"),
+    ("logclamp", "float logclamp(float r) { return (isinf(r) && r < 0.0) ? -3.4028235e38 : r; }"),
+    // muls_prev2: the product of `a` and `ps`, or -FLT_MAX unless both are finite and `b` is positive.
+    (
+        "mulsprev2",
+        "float mulsprev2(float a, float b, float ps) { return (ps != -3.4028235e38 && -abs(ps) >= -3.4028235e38 && -abs(b) >= -3.4028235e38 && b > 0.0) ? lmul1(a, ps) : -3.4028235e38; }",
+    ),
+];
+
+impl<'a> Gen<'a> {
+    fn new(kind: ShaderKind, ctab: &'a Ctab, literals: &'a [u32]) -> Gen<'a> {
+        Gen {
+            kind,
+            ctab,
+            literals,
+            body: String::new(),
+            max_reg: -1,
+            float_consts: BTreeSet::new(),
+            literal_consts: BTreeSet::new(),
+            samplers: BTreeMap::new(),
+            attrs: Vec::new(),
+            interp_out: BTreeMap::new(),
+            color_out: BTreeMap::new(),
+            position_written: false,
+            point_size_written: false,
+        }
+    }
+
+    fn literal_count(&self) -> u32 {
+        (self.literals.len() / 4) as u32
+    }
+
+    fn reg(&mut self, n: u32) -> String {
+        self.max_reg = self.max_reg.max(n as i32);
+        format!("r{n}")
+    }
+
+    fn const_ref(&mut self, n: u32) -> String {
+        if n >= 256 - self.literal_count() {
+            self.literal_consts.insert(n);
+            format!("c{n}")
+        } else {
+            self.float_consts.insert(n);
+            format!("fc[{n}]")
+        }
+    }
+
+    /// The vec4 an operand reads, before the swizzle and the modifiers.
+    fn operand_base(&mut self, o: &Operand) -> Result<String> {
+        if o.mode != IndexMode::Absolute {
+            return unsupported(format!(
+                "relative {} addressing ({})",
+                if o.file == SrcFile::Register { "register" } else { "constant" },
+                if o.mode == IndexMode::A0 { "a0" } else { "aL" }
+            ));
+        }
+        Ok(match o.file {
+            SrcFile::Register => self.reg(o.index),
+            SrcFile::Constant => self.const_ref(o.index),
+        })
+    }
+
+    /// The whole operand as a vec4 with its literal swizzle: absolute value
+    /// first, then negation.
+    fn vec_operand(&mut self, o: &Operand) -> Result<String> {
+        let base = self.operand_base(o)?;
+        let base = if o.abs { format!("abs({base})") } else { base };
+        let swz: String = o.comps.iter().map(|c| c.ch()).collect();
+        Ok(format!("({}{base}.{swz})", if o.negate { "-" } else { "" }))
+    }
+
+    /// Component `k` of a scalar operand, as a float.
+    fn scalar_operand(&mut self, o: &Operand, k: usize) -> Result<String> {
+        let base = self.operand_base(o)?;
+        let e = format!("{base}.{}", o.comps[k].ch());
+        let e = if o.abs { format!("abs({e})") } else { e };
+        Ok(format!("({}{e})", if o.negate { "-" } else { "" }))
+    }
+
+    fn line(&mut self, s: impl AsRef<str>) {
+        self.body.push_str("    ");
+        self.body.push_str(s.as_ref());
+        self.body.push('\n');
+    }
+
+    fn program(&mut self, p: &Program) -> Result<()> {
+        'cf: for (i, c) in p.cf.iter().enumerate() {
+            match c.op {
+                CfOp::Nop | CfOp::Alloc { .. } => {}
+                CfOp::Exec(e) => {
+                    if e.cond != ExecCond::Always {
+                        return unsupported(format!("conditional exec ({})", c.kind_name()));
+                    }
+                    for k in 0..e.count {
+                        let a = (e.address + k) as usize;
+                        let Some(Some(ins)) = p.instrs.get(a) else { return err(format!("cf {i}: no instruction at {a}")) };
+                        self.instruction(a, ins)?;
+                    }
+                    if e.end {
+                        break 'cf;
+                    }
+                }
+                _ => return unsupported(format!("control flow {}", c.kind_name())),
+            }
+        }
+        Ok(())
+    }
+
+    fn instruction(&mut self, index: usize, ins: &Instr) -> Result<()> {
+        let text = match ins {
+            Instr::Alu(a) => disasm::alu_lines(a, self.kind, Some(self.ctab)).join("  "),
+            Instr::VertexFetch(v) => disasm::vertex_fetch_text(v),
+            Instr::TextureFetch(t) => disasm::texture_fetch_text(t, Some(self.ctab)),
+        };
+        self.line(format!("// [{index}] {}", text.replace("*/", "").replace("/*", "")));
+        match ins {
+            Instr::Alu(a) => self.alu(a),
+            Instr::VertexFetch(v) => self.vertex_fetch(index, v),
+            Instr::TextureFetch(t) => self.texture_fetch(t),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Fetches
+    // -----------------------------------------------------------------
+
+    /// Writes the components of `src` (a vec4 expression) to a register
+    /// following a fetch destination swizzle.
+    fn fetch_store(&mut self, dest: u32, rel: bool, swz: &[FetchDest; 4], src: &str, indent: &str) -> Result<()> {
+        if rel {
+            return unsupported("relative fetch destination");
+        }
+        let r = self.reg(dest);
+        for (k, d) in swz.iter().enumerate() {
+            let v = match d {
+                FetchDest::Keep => continue,
+                FetchDest::Comp(Sw::Zero) => "0.0".to_string(),
+                FetchDest::Comp(Sw::One) => "1.0".to_string(),
+                FetchDest::Comp(c) => format!("{src}.{}", c.ch()),
+            };
+            self.line(format!("{indent}{r}.{} = {v};", comp_ch(k)));
+        }
+        Ok(())
+    }
+
+    fn vertex_fetch(&mut self, index: usize, v: &VertexFetch) -> Result<()> {
+        if v.predicated {
+            return unsupported("predicated vfetch");
+        }
+        if v.is_mini {
+            return unsupported("vfetch_mini");
+        }
+        let location = self.attrs.len() as u32;
+        let swizzle: String = v
+            .dest_swizzle
+            .iter()
+            .map(|d| match d {
+                FetchDest::Keep => '_',
+                FetchDest::Comp(c) => c.ch(),
+            })
+            .collect();
+        self.attrs.push(VertexAttr { location, instr: index, fetch_constant: v.fetch_constant, dest: v.dest, swizzle });
+        self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vin_{location}"), "")
+    }
+
+    fn texture_fetch(&mut self, t: &TextureFetch) -> Result<()> {
+        if t.op != TexOp::Fetch {
+            return unsupported(format!("texture fetch operation {:?}", t.op));
+        }
+        if t.predicated {
+            return unsupported("predicated tfetch");
+        }
+        if t.dimension == Dimension::Cube {
+            return unsupported("cube map fetch");
+        }
+        if t.unnormalized {
+            return unsupported("unnormalized texture coordinates");
+        }
+        if t.offset[..t.dimension.components() as usize].iter().any(|&o| o != 0.0) {
+            return unsupported("texture fetch offsets");
+        }
+        if t.use_register_lod || t.use_register_gradients || !t.use_computed_lod {
+            return unsupported("texture fetch with register or explicit LOD or gradients");
+        }
+        if t.src_rel {
+            return unsupported("relative fetch source");
+        }
+        if let Some(d) = self.samplers.insert(t.fetch_constant, t.dimension) {
+            if d != t.dimension {
+                return unsupported(format!("fetch constant {} sampled with two dimensions", t.fetch_constant));
+            }
+        }
+        let n = t.dimension.components() as usize;
+        let src = self.reg(t.src);
+        let coords: Vec<String> = t.src_swizzle[..n].iter().map(|c| format!("{src}.{}", c.ch())).collect();
+        let coord = if n == 1 { coords[0].clone() } else { format!("vec{n}({})", coords.join(", ")) };
+        let sampler = format!("sampler{}D(tex{}, smp{})", n, t.fetch_constant, t.fetch_constant);
+        let sample = if self.kind == ShaderKind::Vertex {
+            format!("textureLod({sampler}, {coord}, {})", float_lit(t.lod_bias))
+        } else if t.lod_bias != 0.0 {
+            format!("texture({sampler}, {coord}, {})", float_lit(t.lod_bias))
+        } else {
+            format!("texture({sampler}, {coord})")
+        };
+        self.line("{");
+        self.line(format!("  vec4 tx = {sample};"));
+        self.fetch_store(t.dest, t.dest_rel, &t.dest_swizzle, "tx", "  ")?;
+        self.line("}");
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // ALU
+    // -----------------------------------------------------------------
+
+    fn alu(&mut self, a: &Alu) -> Result<()> {
+        if a.predicated {
+            return unsupported("predicated ALU instruction");
+        }
+        let kind = self.kind;
+        let (vnop, snop) = (a.vector_is_default_nop(kind), a.scalar_is_default_nop(kind));
+        if vnop && snop {
+            return Ok(());
+        }
+        let vres = a.vector_result(kind)?;
+        let sres = a.scalar_result(kind)?;
+        self.line("{");
+        // Read every source before anything is written.
+        let mut vexpr = None;
+        if !vnop && vres.mask != 0 {
+            let ops = a.vector_operands();
+            let mut names = Vec::new();
+            for (i, o) in ops.iter().enumerate() {
+                let n = ["va", "vb", "vc"][i];
+                let e = self.vec_operand(o)?;
+                self.line(format!("  vec4 {n} = {e};"));
+                names.push(n);
+            }
+            vexpr = Some(self.vector_expr(a.vector_op, &names)?);
+        }
+        let mut sexpr = None;
+        if !snop {
+            let ops = a.scalar_operands();
+            let (mut sa, mut sb) = (String::new(), String::new());
+            match (ops.len(), ops.first().map(|o| o.count)) {
+                (0, _) => {}
+                (1, Some(2)) => {
+                    sa = self.scalar_operand(&ops[0], 0)?;
+                    sb = self.scalar_operand(&ops[0], 1)?;
+                }
+                (1, _) => sa = self.scalar_operand(&ops[0], 0)?,
+                _ => {
+                    sa = self.scalar_operand(&ops[0], 0)?;
+                    sb = self.scalar_operand(&ops[1], 0)?;
+                }
+            }
+            let e = self.scalar_expr(a.scalar_op, &sa, &sb)?;
+            if let Some(e) = e {
+                self.line(format!("  float sr = {e};"));
+                sexpr = Some(());
+            } else {
+                // retain_prev: the result is the previous scalar result.
+                self.line("  float sr = ps;");
+                sexpr = Some(());
+            }
+        }
+        if let Some(e) = vexpr {
+            self.line(format!("  vec4 vr = {e};"));
+            if vres.clamp {
+                self.line("  vr = clamp(vr, 0.0, 1.0);");
+            }
+            self.store_vector(&vres)?;
+        }
+        if sexpr.is_some() {
+            if a.scalar_op != ScalarOp::RetainPrev {
+                self.line("  ps = sr;");
+            }
+            if sres.mask != 0 {
+                if sres.clamp {
+                    self.line("  sr = clamp(sr, 0.0, 1.0);");
+                }
+                self.store_scalar(&sres)?;
+            }
+        }
+        self.line("}");
+        Ok(())
+    }
+
+    fn vector_expr(&mut self, op: VectorOp, v: &[&str]) -> Result<String> {
+        let (a, b, c) = (v.first().copied().unwrap_or(""), v.get(1).copied().unwrap_or(""), v.get(2).copied().unwrap_or(""));
+        Ok(match op {
+            VectorOp::Add => format!("{a} + {b}"),
+            VectorOp::Mul => format!("lmul4({a}, {b})"),
+            VectorOp::Mad => format!("lmul4({a}, {b}) + {c}"),
+            VectorOp::Max => format!("vmax({a}, {b})"),
+            VectorOp::Min => format!("vmin({a}, {b})"),
+            VectorOp::Seq => format!("vseq({a}, {b})"),
+            VectorOp::Sgt => format!("vsgt({a}, {b})"),
+            VectorOp::Sge => format!("vsge({a}, {b})"),
+            VectorOp::Sne => format!("vsne({a}, {b})"),
+            VectorOp::Frc => format!("fract({a})"),
+            VectorOp::Trunc => format!("trunc({a})"),
+            VectorOp::Floor => format!("floor({a})"),
+            VectorOp::CndEq => format!("vcndeq({a}, {b}, {c})"),
+            VectorOp::CndGe => format!("vcndge({a}, {b}, {c})"),
+            VectorOp::CndGt => format!("vcndgt({a}, {b}, {c})"),
+            VectorOp::Dp4 => format!("vec4(dp4x({a}, {b}))"),
+            VectorOp::Dp3 => format!("vec4(dp3x({a}, {b}))"),
+            VectorOp::Dp2Add => format!("vec4(dp2x({a}, {b}) + {c}.x)"),
+            VectorOp::Max4 => format!("vec4(max(max({a}.x, {a}.y), max({a}.z, {a}.w)))"),
+            other => return unsupported(format!("vector opcode {}", other.name())),
+        })
+    }
+
+    /// The scalar result, or `None` for `retain_prev`.
+    fn scalar_expr(&mut self, op: ScalarOp, a: &str, b: &str) -> Result<Option<String>> {
+        Ok(Some(match op {
+            ScalarOp::Adds => format!("{a} + {b}"),
+            ScalarOp::Subs => format!("{a} - {b}"),
+            ScalarOp::AddsPrev => format!("{a} + ps"),
+            ScalarOp::SubsPrev => format!("{a} - ps"),
+            ScalarOp::Muls => format!("lmul1({a}, {b})"),
+            ScalarOp::MulsPrev => format!("lmul1({a}, ps)"),
+            ScalarOp::MulsPrev2 => format!("mulsprev2({a}, {b}, ps)"),
+            ScalarOp::Maxs => format!("({a} >= {b} ? {a} : {b})"),
+            ScalarOp::Mins => format!("({a} < {b} ? {a} : {b})"),
+            ScalarOp::Seqs => format!("({a} == 0.0 ? 1.0 : 0.0)"),
+            ScalarOp::Sgts => format!("({a} > 0.0 ? 1.0 : 0.0)"),
+            ScalarOp::Sges => format!("({a} >= 0.0 ? 1.0 : 0.0)"),
+            ScalarOp::Snes => format!("({a} != 0.0 ? 1.0 : 0.0)"),
+            ScalarOp::Frcs => format!("fract({a})"),
+            ScalarOp::Truncs => format!("trunc({a})"),
+            ScalarOp::Floors => format!("floor({a})"),
+            ScalarOp::Exp => format!("exp2({a})"),
+            ScalarOp::Log => format!("log2({a})"),
+            ScalarOp::Logc => format!("logclamp(log2({a}))"),
+            ScalarOp::Rcp => format!("(1.0 / {a})"),
+            ScalarOp::Rcpc => format!("clampinf(1.0 / {a})"),
+            ScalarOp::Rcpf => format!("flushinf(1.0 / {a})"),
+            ScalarOp::Rsq => format!("inversesqrt({a})"),
+            ScalarOp::Rsqc => format!("clampinf(inversesqrt({a}))"),
+            ScalarOp::Rsqf => format!("flushinf(inversesqrt({a}))"),
+            ScalarOp::Sqrt => format!("sqrt({a})"),
+            ScalarOp::Sin => format!("sin({a})"),
+            ScalarOp::Cos => format!("cos({a})"),
+            ScalarOp::Mulsc0 | ScalarOp::Mulsc1 => format!("lmul1({a}, {b})"),
+            ScalarOp::Addsc0 | ScalarOp::Addsc1 => format!("{a} + {b}"),
+            ScalarOp::Subsc0 | ScalarOp::Subsc1 => format!("{a} - {b}"),
+            ScalarOp::RetainPrev => return Ok(None),
+            other => return unsupported(format!("scalar opcode {}", other.name())),
+        }))
+    }
+
+    /// The assignable GLSL lvalue of a destination, for the components `mask`.
+    fn target(&mut self, r: &AluResult, mask: u8) -> Result<String> {
+        if r.mode != IndexMode::Absolute {
+            return unsupported("relative register destination");
+        }
+        Ok(match r.target {
+            Target::Register => self.reg(r.index),
+            Target::Interpolator => {
+                *self.interp_out.entry(r.index).or_default() |= mask;
+                format!("o{}", r.index)
+            }
+            Target::Position => {
+                self.position_written = true;
+                "gl_Position".into()
+            }
+            Target::Color => {
+                *self.color_out.entry(r.index).or_default() |= mask;
+                format!("oC{}", r.index)
+            }
+            Target::PointSize => {
+                if mask & !1 != 0 {
+                    return unsupported("edge flag or kill vertex export");
+                }
+                self.point_size_written = true;
+                "gl_PointSize".into()
+            }
+            Target::Depth => return unsupported("depth export"),
+            Target::ExportAddress | Target::ExportData => return unsupported("memory export"),
+        })
+    }
+
+    fn store_vector(&mut self, r: &AluResult) -> Result<()> {
+        let t = self.target(r, r.mask)?;
+        let scalar_target = r.target == Target::PointSize;
+        let varying: u8 = (0..4).filter(|&k| r.mask >> k & 1 != 0 && !matches!(r.comps[k], Sw::Zero | Sw::One)).fold(0, |m, k| m | 1 << k);
+        if varying != 0 {
+            let m = mask_text(varying);
+            if scalar_target {
+                self.line(format!("  {t} = vr.{m};"));
+            } else {
+                self.line(format!("  {t}.{m} = vr.{m};"));
+            }
+        }
+        for k in 0..4 {
+            match r.comps[k] {
+                Sw::Zero | Sw::One if r.mask >> k & 1 != 0 => {
+                    let v = if r.comps[k] == Sw::One { "1.0" } else { "0.0" };
+                    if scalar_target {
+                        return unsupported("constant export to the point size");
+                    }
+                    self.line(format!("  {t}.{} = {v};", comp_ch(k)));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn store_scalar(&mut self, r: &AluResult) -> Result<()> {
+        let t = self.target(r, r.mask)?;
+        if r.target == Target::PointSize {
+            self.line(format!("  {t} = sr;"));
+            return Ok(());
+        }
+        for k in 0..4 {
+            if r.mask >> k & 1 != 0 {
+                self.line(format!("  {t}.{} = sr;", comp_ch(k)));
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Output
+    // -----------------------------------------------------------------
+
+    /// Patch words of the vertex fetches in the info block (VS only): the
+    /// `info[7]` words that follow `info[9]`.
+    fn fetch_patches(&self, info: &[u32]) -> Vec<Option<u32>> {
+        let n = info.get(7).copied().unwrap_or(0) as usize;
+        let words = if self.kind == ShaderKind::Vertex && info.len() >= 10 + n { &info[10..10 + n] } else { &[][..] };
+        self.attrs.iter().map(|a| words.iter().copied().find(|w| (w & 0xfff) as usize == a.instr)).collect()
+    }
+
+    fn finish(self, info: &[u32]) -> Result<Translation> {
+        let kind = self.kind;
+        let ps = kind == ShaderKind::Pixel;
+        // Pixel shader interpolators arrive in r0..: the mask of the info block.
+        let interp_in: BTreeSet<u32> = if ps { (0..16).filter(|&i| info.get(6).copied().unwrap_or(0) >> i & 1 != 0).collect() } else { BTreeSet::new() };
+        let mut reg_count = (self.max_reg + 1) as u32;
+        if let Some(&m) = interp_in.iter().next_back() {
+            reg_count = reg_count.max(m + 1);
+        }
+        if self.max_reg < 0 && interp_in.is_empty() {
+            reg_count = 1;
+        }
+
+        let mut s = String::from("#version 450\n");
+        let _ = writeln!(s, "// {} translated from Xenos microcode", kind.name());
+        if !self.float_consts.is_empty() {
+            let b = if ps { PS_CONSTANTS_BINDING } else { VS_CONSTANTS_BINDING };
+            let _ = writeln!(s, "layout(set = 0, binding = {b}, std140) uniform FloatConstants {{ vec4 fc[256]; }};");
+        }
+        for &n in &self.literal_consts {
+            let i = (n - (256 - self.literal_count())) as usize * 4;
+            let v: Vec<String> = self.literals[i..i + 4].iter().map(|&w| float_lit(f32::from_bits(w))).collect();
+            let _ = writeln!(s, "const vec4 c{n} = vec4({});", v.join(", "));
+        }
+        for (&t, &d) in &self.samplers {
+            let ty = match d {
+                Dimension::D1 => "texture1D",
+                Dimension::D2 => "texture2D",
+                Dimension::D3 => "texture3D",
+                Dimension::Cube => "textureCube",
+            };
+            let _ = writeln!(s, "layout(set = 0, binding = {}) uniform {ty} tex{t};", TEXTURE_BINDING_BASE + t);
+            let _ = writeln!(s, "layout(set = 0, binding = {}) uniform sampler smp{t};", SAMPLER_BINDING_BASE + t);
+        }
+        for a in &self.attrs {
+            let _ = writeln!(s, "layout(location = {}) in vec4 vin_{};", a.location, a.location);
+        }
+        for &i in &interp_in {
+            let _ = writeln!(s, "layout(location = {i}) in vec4 ps_in{i};");
+        }
+        for &i in self.interp_out.keys() {
+            let _ = writeln!(s, "layout(location = {i}) out vec4 o{i};");
+        }
+        for &i in self.color_out.keys() {
+            let _ = writeln!(s, "layout(location = {i}) out vec4 oC{i};");
+        }
+        // Helpers.
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        loop {
+            let before = used.len();
+            for (i, (name, _)) in HELPERS.iter().enumerate() {
+                let call = format!("{name}(");
+                if used.contains(&i) {
+                    continue;
+                }
+                if self.body.contains(&call) || used.iter().any(|&j| HELPERS[j].1.contains(&call)) {
+                    used.insert(i);
+                }
+            }
+            if used.len() == before {
+                break;
+            }
+        }
+        for &i in &used {
+            s.push_str(HELPERS[i].1);
+            s.push('\n');
+        }
+        s.push_str("void main() {\n");
+        for i in 0..reg_count {
+            if interp_in.contains(&i) {
+                let _ = writeln!(s, "    vec4 r{i} = ps_in{i};");
+            } else {
+                let _ = writeln!(s, "    vec4 r{i} = vec4(0.0);");
+            }
+        }
+        if !ps {
+            s.push_str("    r0.x = float(gl_VertexIndex);\n");
+        }
+        s.push_str("    float ps = 0.0;\n");
+        if self.position_written {
+            s.push_str("    gl_Position = vec4(0.0);\n");
+        }
+        for &i in self.interp_out.keys() {
+            let _ = writeln!(s, "    o{i} = vec4(0.0);");
+        }
+        for &i in self.color_out.keys() {
+            let _ = writeln!(s, "    oC{i} = vec4(0.0);");
+        }
+        s.push_str(&self.body);
+        s.push_str("}\n");
+
+        // Metadata.
+        let mut m = String::new();
+        let _ = writeln!(m, "stage {}", kind.name());
+        let _ = writeln!(m, "registers {reg_count}");
+        for &n in &self.float_consts {
+            match self.ctab.name_of(RegisterSet::Float4, n) {
+                Some(name) => {
+                    let _ = writeln!(m, "float_constant c{n} {name}");
+                }
+                None => {
+                    let _ = writeln!(m, "float_constant c{n}");
+                }
+            }
+        }
+        for &n in &self.literal_consts {
+            let _ = writeln!(m, "literal_constant c{n}");
+        }
+        let _ = writeln!(m, "bool_constants none");
+        let _ = writeln!(m, "loop_constants none");
+        let patches = self.fetch_patches(info);
+        for (a, patch) in self.attrs.iter().zip(&patches) {
+            let _ = write!(
+                m,
+                "vertex_attr location={} instr={} fetch_constant={} dest=r{} swizzle={}",
+                a.location, a.instr, a.fetch_constant, a.dest, a.swizzle
+            );
+            if let Some(w) = patch {
+                let _ = write!(m, " patch={w:#x} usage={}", (w >> 12) & 0xf);
+            }
+            let _ = writeln!(m, " format=from_draw");
+        }
+        for (&t, &d) in &self.samplers {
+            let _ = write!(m, "sampler texture_binding={} sampler_binding={} fetch_constant={t} dimension={:?}", TEXTURE_BINDING_BASE + t, SAMPLER_BINDING_BASE + t, d);
+            if let Some(name) = self.ctab.name_of(RegisterSet::Sampler, t) {
+                let _ = write!(m, " name={name}");
+            }
+            m.push('\n');
+        }
+        for &i in &interp_in {
+            let _ = writeln!(m, "interpolator_in location={i}");
+        }
+        if self.position_written {
+            let _ = writeln!(m, "export position gl_Position");
+        }
+        if self.point_size_written {
+            let _ = writeln!(m, "export point_size gl_PointSize");
+        }
+        for (&i, &mask) in &self.interp_out {
+            let _ = writeln!(m, "export interpolator location={i} mask={}", mask_text(mask));
+        }
+        for (&i, &mask) in &self.color_out {
+            let _ = writeln!(m, "export color location={i} mask={}", mask_text(mask));
+        }
+        Ok(Translation {
+            kind,
+            glsl: s,
+            meta: m,
+            interpolators_written: self.interp_out.keys().copied().collect(),
+            interpolators_read: interp_in,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctab::Ctab;
+
+    fn ctab() -> Ctab {
+        Ctab { creator: String::new(), version: 0, flags: 0, target: "vs_3_0".into(), constants: vec![] }
+    }
+
+    /// One source operand of a hand-built ALU instruction.
+    struct Src {
+        temp: bool,
+        reg: u8,
+        swizzle: u8,
+        negate: bool,
+    }
+
+    fn src(temp: bool, reg: u8) -> Src {
+        Src { temp, reg, swizzle: 0, negate: false }
+    }
+
+    /// Builds the 3 words of an ALU instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn alu_words(vop: u32, sop: u32, export: bool, vdest: u32, vmask: u32, sdest: u32, smask: u32, srcs: [&Src; 3]) -> [u32; 3] {
+        let w0 = vdest | sdest << 8 | (export as u32) << 15 | vmask << 16 | smask << 20 | sop << 26;
+        let mut w1 = 0;
+        let mut w2 = vop << 24;
+        for (i, s) in srcs.iter().enumerate() {
+            let shift = 8 * (2 - i as u32);
+            w1 |= u32::from(s.swizzle) << shift | (s.negate as u32) << (26 - i as u32);
+            w2 |= u32::from(s.reg) << shift | (s.temp as u32) << (31 - i as u32);
+        }
+        [w0, w1, w2]
+    }
+
+    /// A program of one `exece` clause holding the given ALU instructions.
+    fn program(kind: ShaderKind, alus: &[[u32; 3]]) -> Program {
+        let mut words = vec![1 | (alus.len() as u32) << 12, 0x2000, 0];
+        for a in alus {
+            words.extend_from_slice(a);
+        }
+        Program::decode(&words, kind).unwrap()
+    }
+
+    const NOP_SCALAR: u32 = 50; // retain_prev
+    const NOP_VECTOR: u32 = 2; // max
+
+    fn translate_alus(kind: ShaderKind, alus: &[[u32; 3]], lits: &[u32]) -> Result<Translation> {
+        translate_parts(kind, &program(kind, alus), &ctab(), lits, &[])
+    }
+
+    #[test]
+    fn add_masks_and_swizzles_literally() {
+        let mut s0 = src(true, 2);
+        s0.swizzle = 0b01_00_11_10;
+        let w = alu_words(0, NOP_SCALAR, false, 1, 0b0111, 0, 0, [&s0, &src(false, 3), &src(true, 0)]);
+        let t = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap();
+        assert!(t.glsl.contains("vec4 va = (r2."), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vb = (fc[3].xyzw);"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vr = va + vb;"), "{}", t.glsl);
+        assert!(t.glsl.contains("r1.xyz = vr.xyz;"), "{}", t.glsl);
+        assert!(t.glsl.contains("layout(set = 0, binding = 0, std140) uniform FloatConstants"));
+        assert!(t.meta.contains("float_constant c3"));
+        assert!(t.meta.contains("registers 3"));
+    }
+
+    #[test]
+    fn legacy_multiply_and_negation() {
+        let mut b = src(true, 1);
+        b.negate = true;
+        let w = alu_words(1, NOP_SCALAR, false, 4, 0b1111, 0, 0, [&src(true, 0), &b, &src(true, 0)]);
+        let t = translate_alus(ShaderKind::Pixel, &[w], &[]).unwrap();
+        assert!(t.glsl.contains("vec4 vr = lmul4(va, vb);"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vb = (-r1.xyzw);"), "{}", t.glsl);
+        assert!(t.glsl.contains("float lmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }"));
+        assert!(t.glsl.contains("r4.xyzw = vr.xyzw;"));
+    }
+
+    #[test]
+    fn co_issue_reads_sources_before_writing() {
+        // add r1.x, r1, r2   +   adds r1.y, r1.x(a), r1.y(b)
+        let w = alu_words(0, 0, false, 1, 0b0001, 1, 0b0010, [&src(true, 1), &src(true, 2), &src(true, 1)]);
+        let t = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap();
+        let g = &t.glsl;
+        let (read_v, read_s) = (g.find("vec4 va").unwrap(), g.find("float sr").unwrap());
+        let (write_v, write_s) = (g.find("r1.x = vr.x;").unwrap(), g.find("r1.y = sr;").unwrap());
+        assert!(read_v < write_v && read_s < write_v && write_v < write_s, "{g}");
+        assert!(g.contains("ps = sr;"));
+    }
+
+    #[test]
+    fn export_constants_and_literals() {
+        // mov oC0.xyz1: vector mask xyz|w from the scalar export mask: vector mask 0b1111, scalar mask 0b1000.
+        let w = alu_words(NOP_VECTOR, NOP_SCALAR, true, 0, 0b1111, 0, 0b1000, [&src(true, 3), &src(true, 3), &src(false, 255)]);
+        let lits = [0, 0, 0, 0, 0, 0, 0, 0, 0x3f00_0000, 0x3f80_0000, 0, 0, 0, 0, 0, 0];
+        let t = translate_alus(ShaderKind::Pixel, &[w], &lits).unwrap();
+        assert!(t.glsl.contains("layout(location = 0) out vec4 oC0;"), "{}", t.glsl);
+        assert!(t.glsl.contains("oC0.xyz = vr.xyz;"), "{}", t.glsl);
+        assert!(t.glsl.contains("oC0.w = 1.0;"), "{}", t.glsl);
+        assert!(t.meta.contains("export color location=0 mask=xyzw"), "{}", t.meta);
+        // The literal block overrides c252..c255.
+        let w = alu_words(0, NOP_SCALAR, false, 0, 0b1111, 0, 0, [&src(false, 254), &src(false, 255), &src(true, 0)]);
+        let t = translate_alus(ShaderKind::Pixel, &[w], &lits).unwrap();
+        assert!(t.glsl.contains("const vec4 c254 = vec4(0.5, 1.0, 0.0, 0.0);"), "{}", t.glsl);
+        assert!(!t.glsl.contains("uniform FloatConstants"));
+        assert!(t.meta.contains("literal_constant c254"));
+    }
+
+    #[test]
+    fn unsupported_opcodes_are_named() {
+        let w = alu_words(18, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
+        assert!(e.0.contains("unsupported") && e.0.contains("cube"), "{e}");
+        let w = alu_words(NOP_VECTOR, 27, false, 1, 0, 1, 0b0001, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
+        assert!(e.0.contains("setp_eq"), "{e}");
+    }
+}

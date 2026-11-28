@@ -2,11 +2,14 @@
 //! decoder and disassembler.
 //!
 //! No I/O and no GPU API: everything works on byte slices and instruction words.
-//! The layout of the XDK shader container is documented in `docs/shaders.md`.
+//! The layout of the XDK shader container and the GLSL/SPIR-V translation are documented in
+//! `docs/shaders.md`.
 
 pub mod container;
 pub mod ctab;
 pub mod disasm;
+pub mod glsl;
+pub mod spirv;
 pub mod ucode;
 
 use std::fmt;

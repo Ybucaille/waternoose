@@ -84,31 +84,40 @@ One GLSL function per shader, straight from the microcode, then `naga` to SPIR-V
 - **Float constants**: one uniform block per stage, `vec4 c[256]`, VS and PS apart (D3D shadows them at
   `dev+0x780` and `dev+0x1780`, 256 each). Bool and loop constants: a second small block. Binding numbers
   are fixed by stage (§5) so step 5.4 needs no reflection.
-- **Vertex fetch** (`vfetch`): each distinct (fetch constant, dword offset, format) becomes a vertex input
-  `layout(location = k) in`; the format conversion (normalised, signed, 16/32-bit) follows
-  `_fetch.cc`. `.meta` lists the attributes so step 5.4 builds the Vulkan vertex input from it.
-- **Texture fetch** (`tfetch`): fetch constant `t` → combined image sampler at binding `16 + t`. 1D/2D/3D/
-  cube by the instruction's dimension; LOD bias, offsets and gradients as `_fetch.cc` does them. Fetch
-  constants that only `getTextureWeights`/`getGradients` read are handled the same way or rejected.
+- **Vertex fetch** (`vfetch`): every `vfetch_full` of the microcode, in order, becomes `layout(location = k) in
+  vec4 vin_k` (k = 0, 1, ...), and the fetch destination swizzle (component, 0, 1, keep) is applied to it
+  (decided 2026-11-28). Formats are not in the shaders (§7): step 5.4 sets the Vulkan format of each location from
+  the D3D vertex declaration (Vulkan fills missing components with 0, 0, 0, 1). `.meta` gives, per location, the
+  instruction index, the fetch constant and, when the info block lists it, the patch word of that `vfetch`.
+  `vfetch_mini` and relative addressing are `unsupported`. The vertex index goes to `r0.x` (`gl_VertexIndex`).
+- **Texture fetch** (`tfetch`): fetch constant `t` gives a sampled image at binding `16 + t` and a sampler at
+  binding `32 + t` (naga's GLSL front end has no combined image samplers). 1D/2D/3D by the instruction's
+  dimension, `texture()` in a pixel shader, `textureLod` in a vertex shader, LOD bias as given. Cube maps,
+  offsets, unnormalised coordinates, register LOD/gradients and the non-`tfetch` operations are `unsupported`
+  (none is used by the 17 shaders). Filters and wrapping come from the fetch constant, not the shader.
+- **Literal constants**: the literal block of the container (`c252..c255`) is emitted as `const vec4 cN`, which
+  replaces the uniform for those registers.
 - **Exports**: VS position → `gl_Position` (raw: the viewport transform, the half-pixel offset and the Y
   flip are step 5.4's, through a uniform), interpolators 0..15 → `layout(location = i) out vec4`, point
   size if written. PS colours 0..3 → `layout(location = i) out vec4`, depth → `gl_FragDepth`.
 - **Control flow**: exec / exec-end, conditional exec on a bool constant or on the predicate (`if`),
   predicated ALU/fetch instructions, `kill`. Loops, calls and jumps: translated only if one of the 17
-  shaders uses them; otherwise an explicit "unsupported" error.
+  shaders uses them; otherwise an explicit "unsupported" error. The 17 shaders only use `exec`/`exece`.
 - **ALU semantics**: each opcode as in `spirv_shader_translator_alu.cc`, including the Xenos rules a naive
   translation gets wrong: `mul`/`dp`/`mad` treat `0 * x` as 0 even for infinite or NaN `x` (the "legacy"
   multiply of D3D9), `rcp`/`rsq` clamping variants, `max`/`min` NaN handling, `setp_*` and `kill_*`,
   `frc`/`trunc`/`floor`, `exp`/`log` base 2, the scalar `*_prev` forms. An opcode not used by the 17
-  shaders may stay unimplemented, with an explicit error.
+  shaders may stay unimplemented, with an explicit error (`unsupported: ... <opcode>`): implemented are the
+  arithmetic, comparison, `cnd*`, `dp*`, `max4` vector opcodes and all scalar opcodes except `setp*`, `kill*`,
+  `maxas*`; predication, `a0`/`aL` addressing and `cube`, `dst`, `maxa` are unsupported.
 
 ## 5. Metadata (`S<n>.meta`)
 
 Plain text, one fact per line: stage; register count; float constants used (register, CTAB name); bool
 and loop constants used; vertex attributes (location, fetch constant, dword offset, format, stride if the
-instruction gives it); samplers (binding, fetch constant, dimension, CTAB name); exports. Bindings: VS
+instruction gives it); samplers (texture and sampler bindings, fetch constant, dimension, CTAB name); exports. Bindings: VS
 float constants set 0 binding 0, PS float constants set 0 binding 1, bool/loop constants binding 2,
-samplers set 0 binding `16 + fetch constant`.
+sampled images set 0 binding `16 + fetch constant`, samplers set 0 binding `32 + fetch constant`.
 
 ## 6. Validation
 

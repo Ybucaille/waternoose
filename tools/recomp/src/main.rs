@@ -117,7 +117,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Writes `S<n>.txt` for every shader container of the image (n = index by
+/// Writes `S<n>.txt`, `.glsl`, `.spv` and `.meta` for every shader container of the image (n = index by
 /// address) and prints a one-line summary of each. Fails if any of them does not parse or decode.
 fn write_shaders(img: &Image, dir: &std::path::Path) -> Result<(), String> {
     use std::fmt::Write;
@@ -168,6 +168,21 @@ fn write_shaders(img: &Image, dir: &std::path::Path) -> Result<(), String> {
         t.push_str(&xenos::disasm::disassemble(&p, Some(&c.ctab)));
         let path = dir.join(format!("S{n}.txt"));
         std::fs::write(&path, t).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The GLSL and the metadata are written even when naga rejects the GLSL.
+        let write = |ext: &str, bytes: Vec<u8>| {
+            let path = dir.join(format!("S{n}.{ext}"));
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let spirv = xenos::glsl::translate(&c, &p).map_err(|e| e.to_string()).and_then(|t| {
+            write("glsl", t.glsl.clone().into_bytes())?;
+            write("meta", t.meta.into_bytes())?;
+            let words = xenos::spirv::glsl_to_spirv(&t.glsl, c.kind).map_err(|e| e.to_string())?;
+            write("spv", xenos::spirv::spirv_bytes(&words))
+        });
+        if let Err(e) = spirv {
+            eprintln!("S{n} {addr:#010x}: translation: {e}");
+            failed += 1;
+        }
         let f = p.features();
         let kinds: Vec<String> = f.cf_kinds.iter().map(|(k, v)| format!("{k}x{v}")).collect();
         let special: Vec<&str> = f.special.iter().map(String::as_str).collect();
