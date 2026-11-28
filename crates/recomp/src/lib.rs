@@ -8,7 +8,8 @@
 pub mod analyse;
 pub mod codegen;
 pub mod image;
+pub mod jumptable;
 
 pub use analyse::{analyse, Analysis, Function};
 pub use codegen::{emit_function, Stats};
-pub use image::Image;
+pub use image::{Image, Import};

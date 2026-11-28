@@ -63,6 +63,7 @@ pub fn emit_function(img: &Image, f: &Function, out: &mut String, stats: &mut St
         .iter()
         .filter(|i| matches!(i.op, Opcode::B | Opcode::Bc) && !i.lk)
         .filter_map(branch_target)
+        .chain(f.tables.values().flatten().copied())
         .filter(|&t| in_body(t))
         .collect();
     let mut em = Em { out, f, labels, callees };
@@ -462,6 +463,23 @@ impl Em<'_> {
                 }
                 true
             }
+            Opcode::Bcctr if !insn.lk && self.f.tables.contains_key(&insn.addr) => {
+                // Jump table: switch on the target address CTR holds (the index register may no
+                // longer be live); every entry is an internal label or a tail call.
+                let targets: BTreeSet<u32> = self.f.tables[&insn.addr].iter().copied().collect();
+                w!(self, "    switch ((uint32_t)c->ctr) {{");
+                for t in targets {
+                    if in_body(t) {
+                        w!(self, "    case 0x{t:08X}u: goto L_{t:08X};");
+                    } else {
+                        let tc = self.tail_call(t);
+                        w!(self, "    case 0x{t:08X}u: {tc}");
+                    }
+                }
+                w!(self, "    default: rt_call_indirect(c, (uint32_t)c->ctr); return;");
+                w!(self, "    }}");
+                true
+            }
             Opcode::Bcctr => {
                 let (cbo, bi) = (bo(ops[0]) | 4, Self::imm(ops[1]) as u32);
                 let action = if insn.lk {
@@ -754,9 +772,30 @@ impl Em<'_> {
 /// Number of functions per emitted C file.
 pub const FUNCS_PER_FILE: usize = 400;
 
+/// Identifier-safe library stem: `xam.xex` becomes `xam`.
+fn lib_stem(library: &str) -> String {
+    let stem = library.split('.').next().unwrap_or(library);
+    stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+/// Native implementation symbol of an import (kernel layer), declared weak.
+fn native_name(library: &str, ordinal: u32) -> String {
+    format!("{}_{ordinal:04x}", lib_stem(library))
+}
+
+/// Symbol under which a recompiled module exports its function with `ordinal`.
+fn export_name(module: &str, ordinal: u32) -> String {
+    format!("export_{module}_{ordinal:04x}")
+}
+
 /// Emits `funcs` as C files: `(file name, contents)` pairs. Each file includes
-/// `ppc.h` and declares what it calls; `function_table.c` lists
-/// `(address, function)` pairs for the runtime's indirect call table.
+/// `ppc.h` and declares what it calls.
+///
+/// * `function_table.c`: `<module>_function_table`, the `(address, function)` pairs
+///   (recompiled functions and import thunks) the runtime loads into its indirect call table.
+/// * `imports.c` (when the module has imports): `f_<thunk>` for every function thunk and
+///   `<module>_import_slots`, the slot / thunk list the loader fills (spec section 11).
+/// * `exports.c` (when the module exports code): `export_<module>_<ordinal>` entry points.
 pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for (n, chunk) in funcs.chunks(FUNCS_PER_FILE).enumerate() {
@@ -774,13 +813,58 @@ pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(S
         text.push_str(&body);
         files.push((format!("recomp_{n:04}.c"), text));
     }
-    let mut t = String::from("#include \"ppc.h\"\n\n");
-    for f in funcs {
-        let _ = writeln!(t, "void {}(PPCContext *restrict c);", func_name(f.begin));
+    let module = &img.module;
+    let thunks: Vec<_> = img.imports.iter().filter(|i| i.thunk).collect();
+    if !img.imports.is_empty() {
+        let mut t = String::from("#include \"ppc.h\"\n\n");
+        let mut natives = BTreeSet::new();
+        for i in &thunks {
+            natives.insert((native_name(&i.library, i.ordinal), export_name(&lib_stem(&i.library), i.ordinal)));
+        }
+        for (n, e) in &natives {
+            let _ = writeln!(t, "extern PPCFunc {n} __attribute__((weak));");
+            let _ = writeln!(t, "extern PPCFunc {e} __attribute__((weak));");
+        }
+        t.push('\n');
+        for i in &thunks {
+            let (n, e) = (native_name(&i.library, i.ordinal), export_name(&lib_stem(&i.library), i.ordinal));
+            let _ = writeln!(t, "void {}(PPCContext *restrict c) {{", func_name(i.addr));
+            let _ = writeln!(t, "    if ({n}) {{ {n}(c); return; }}");
+            let _ = writeln!(t, "    if ({e}) {{ {e}(c); return; }}");
+            let _ = writeln!(t, "    rt_import_missing(c, \"{}\", 0x{:x}u);", i.library, i.ordinal);
+            t.push_str("}\n\n");
+        }
+        let thunk_of: BTreeMap<(&str, u32), u32> =
+            thunks.iter().map(|i| ((i.library.as_str(), i.ordinal), i.addr)).collect();
+        let _ = writeln!(t, "const PPCImportSlot {module}_import_slots[] = {{");
+        for i in img.imports.iter().filter(|i| !i.thunk) {
+            let th = thunk_of.get(&(i.library.as_str(), i.ordinal)).copied().unwrap_or(0);
+            let _ = writeln!(t, "    {{ 0x{:08X}u, 0x{th:08X}u, \"{}\", 0x{:x}u }},", i.addr, i.library, i.ordinal);
+        }
+        t.push_str("    { 0, 0, 0, 0 }\n};\n");
+        files.push(("imports.c".into(), t));
     }
-    t.push_str("\nconst struct { uint32_t addr; PPCFunc *fn; } recomp_function_table[] = {\n");
-    for f in funcs {
-        let _ = writeln!(t, "    {{ 0x{:08X}u, {} }},", f.begin, func_name(f.begin));
+    let known: BTreeSet<u32> = funcs.iter().map(|f| f.begin).collect();
+    let exports: Vec<_> = img.exports.iter().filter(|(_, a)| known.contains(a)).collect();
+    if !exports.is_empty() {
+        let mut t = String::from("#include \"ppc.h\"\n\n");
+        for &&(_, a) in &exports {
+            let _ = writeln!(t, "void {}(PPCContext *restrict c);", func_name(a));
+        }
+        t.push('\n');
+        for &&(o, a) in &exports {
+            let _ = writeln!(t, "void {}(PPCContext *restrict c) {{ {}(c); }}", export_name(module, o), func_name(a));
+        }
+        files.push(("exports.c".into(), t));
+    }
+    let mut t = String::from("#include \"ppc.h\"\n\n");
+    let entries: Vec<u32> = funcs.iter().map(|f| f.begin).chain(thunks.iter().map(|i| i.addr)).collect();
+    for a in &entries {
+        let _ = writeln!(t, "void {}(PPCContext *restrict c);", func_name(*a));
+    }
+    let _ = writeln!(t, "\nconst PPCFuncEntry {module}_function_table[] = {{");
+    for a in &entries {
+        let _ = writeln!(t, "    {{ 0x{a:08X}u, {} }},", func_name(*a));
     }
     t.push_str("    { 0, 0 }\n};\n");
     files.push(("function_table.c".into(), t));

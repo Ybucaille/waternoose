@@ -103,7 +103,7 @@ gets a label `L_XXXXXXXX`.
 | `b` / `bc` to another function | `__attribute__((musttail)) return f_target(c);` |
 | `bl` | `c->lr = next; f_target(c);` |
 | `blr` (and conditional forms) | `return;` |
-| `bctr` with a resolved jump table | `switch` on the index register, `goto` per case |
+| `bctr` with a resolved jump table | `switch` on the CTR target address, `goto` per case (section 10) |
 | `bctr` otherwise | indirect tail call through the table |
 | `bctrl`, `blrl` | `c->lr = next;` indirect call through the table |
 | `bdnz`/`bdz` forms | `if (--c->ctr != 0) goto …` (CTR compared on 32 bits in 32-bit mode) |
@@ -154,6 +154,13 @@ value and set `cr0.eq` from its success (ABA-tolerant approximation used by Xeni
    `.text`, code addresses found in data (aligned words of `.rdata`/`.data` pointing into `.text`: vtables,
    callbacks) and in code (`lis`+`addi`/`ori` pairs), and config extras. A seed is kept only if its first
    instructions decode.
+
+   Implemented as a second phase after the first fixed point: a data or code-pair candidate is dropped when
+   it lies strictly inside a `.pdata` range or inside a body already walked (jump table entries, labels),
+   then the survivors are walked and the filter repeated. Exports come from the export address table (`.edata`
+   is not scanned). Measured on dash.xex: 32656 functions before, 37999 after (exports 117, data words 4304
+   and `lis`/`addi` pairs 544 only found that way; no new function starts inside another body); xam.xex 16825
+   to 19232; Far Cry 3 136489 to 159481 (no exports). Most are small leaf virtual methods (getters).
 2. **Range** of a function: `[begin, begin + length)` from its `.pdata` entry (packed: prolog length 8 bits,
    function length 22 bits in words); without `.pdata` (leaves), `[entry, next seed)`.
 3. **Body**: blocks reachable from the entry. A branch to a target inside the range is internal; outside,
@@ -168,30 +175,77 @@ value and set `cr0.eq` from its success (ABA-tolerant approximation used by Xeni
 
 ## 10. Jump tables
 
-At each `bctr`, a small backward symbolic evaluation over the block and its predecessors (not exact
-sequence matching) recovers `mtctr rX`, the table base (`lis`+`addi`), the load (`lwzx`: absolute
-entries; `lbzx`/`lhzx` + shift + add: relative entries) and the bound (`cmplwi rI, N` + `bgt`). Resolved
-tables become `switch` statements and their targets are internal labels. Unresolved `bctr`s are reported
-and fall back to indirect tail calls (a target inside a function then shows up as a missing function).
+Implemented in `crates/recomp/src/jumptable.rs`. At each unconditional `bctr`, a backward symbolic
+evaluation over the straight-line instructions before it (at most 64, stopping after a jump, return or call;
+not exact sequence matching) rebuilds CTR as an expression of one index register: `lis`/`addi`/`ori`
+constants, `mr`, `add`, `rlwinm` (so `slwi`), and `lwz`/`lhz`/`lbz`/`lwzx`/`lhzx`/`lbzx` loads from the image.
+The index register is the one of a preceding `cmplwi`/`cmpwi rI, N` whose guarding branch (`bgt` or `bge`,
+`bc` or `bclr`, i.e. `bgtlr`, on the same CR field, else a branch right after the compare) leaves for the
+default case; a copy of `rI` made before the compare counts as `rI`. The expression is then evaluated for
+every index below the bound, which covers absolute entries (`lwzx`) and offset entries (`lbzx`/`lhzx`, shift,
+`add` of a code base) alike. A table is accepted only if every entry is an aligned, decodable address inside
+the function (internal label) or a plausible function start (tail call); otherwise the `bctr` stays unresolved.
+
+Codegen emits `switch ((uint32_t)c->ctr)` on the *target address*, not on the index: the index register may
+be dead or overwritten by the table load, and the entries are exactly what the switch needs. Each distinct
+target is a `case` that `goto`s its label (or tail-calls a function); `default` calls `rt_call_indirect`, so a
+wrong or short table degrades to a slow path instead of a wrong jump. The entries go in `Function::tables`
+(and their targets into the function body or the seeds). Unresolved `bctr`s are listed by `--report` and
+compile to `rt_call_indirect(c, ctr); return;`.
+
+Measured (`recomp --report`, before: unresolved `bctr` with no table support; after: resolved / unresolved,
+with the larger function set of section 9 step 1):
+
+| module | before | after |
+|---|---|---|
+| dash.xex | 459 unresolved | 169 tables (3355 entries), 1278 unresolved |
+| xam.xex | 195 unresolved | 103 tables (2493 entries), 298 unresolved |
+| Far Cry 3 | 808 unresolved | 367 tables (9681 entries), 2071 unresolved |
+
+The unresolved ones are almost all calls through a vtable or function pointer (`lwz r11, off(r11); mtctr; bctr`,
+virtual-call thunks, runtime-filled pointers in `.data`), which are indirect tail calls by nature and not jump
+tables: 1 (dash), 2 (xam) and 60 (Far Cry 3) of them index a table with `lwzx` but have no bound check in
+sight (state machines dispatching through a stride-24 table of function pointers); they stay indirect.
+The bound must be in the same straight-line window; a table whose check sits in another block is not found.
 
 ## 11. Imports and modules
 
-Each import record address points to a word `type << 24 | library << 16 | ordinal` in the image.
-Type 0 is a variable slot; type 1 is a 16-byte function thunk (`.long`, `.long`, `mtctr r11`, `bctr`) that
-the console loader patches. A function import is a pair (slot, thunk); a variable import is a slot only.
+Each import record address points to a word `type << 24 | library << 16 | ordinal` in the image
+(`Image::imports`). Type 0 is a variable slot; type 1 is a 16-byte function thunk (`.long`, `.long`,
+`mtctr r11`, `bctr`) that the console loader patches. A function import is a pair (slot, thunk); a variable
+import is a slot only. The import blocks of a library list slots and thunks alternately; pairs are matched by
+(library, ordinal).
 
 Checked on dash.xex 17559: both import blocks have `name_index` 0 and the same id because both are
 `xam.xex` (623 + 421 records): every record word carries library byte 0, and ordinals such as `0x885` and
 `0xaf3` are far beyond `xboxkrnl` (≈ 0x340 ordinals). dash.xex imports nothing directly from the kernel;
-the name table merely lists `xboxkrnl.exe` too.
+the name table merely lists `xboxkrnl.exe` too. (Far Cry 3 imports both `xam.xex` and `xboxkrnl.exe`.)
+dash has 522 thunks and 522 slots; xam.xex 443 and 463 (the 20 extra slots are variable imports).
 
-Resolution per thunk, emitted as `f_<thunk>`:
-1. a native implementation `xboxkrnl_<ordinal>` / `xam_<ordinal>` in the kernel layer, if it exists;
-2. otherwise, if the library is a recompiled module (e.g. `xam.xex` for the dashboard), its export with
-   that ordinal (export table → `f_<address>`);
-3. otherwise a stub that logs library and ordinal and aborts.
+Thunk addresses are not code of the module: discovery rejects every seed inside a 16-byte thunk record
+(otherwise its `mtctr`/`bctr` tail became a fake function).
 
-Variable slots are filled by the runtime at load time with guest addresses of runtime-owned objects.
+Resolution per thunk, emitted in `imports.c` as `f_<thunk>`; the first available wins at run time:
+1. a native implementation `<lib>_<ordinal>` in the kernel layer (`xboxkrnl_00cf`, `xam_0885`: library stem,
+   ordinal in 4 hex digits), declared `extern PPCFunc ... __attribute__((weak))` and tested for non-null;
+2. otherwise, if the library is a recompiled module, its export `export_<lib>_<ordinal>` (also weak). A
+   module defines these in `exports.c`, one wrapper `export_<module>_<ordinal>` calling `f_<address>` per
+   export of its export table (`xex2::parse_exports`; ordinal = first ordinal + index). The module name is the
+   PE name stem (`dash`) or `--module <name>` (`xam` for xam.xex, whose PE name is `xamc.dll`);
+3. otherwise `rt_import_missing(c, "<library>", <ordinal>)` (declared in `ppc.h`), which logs and aborts.
+
+Weak references keep every module linkable on its own; the kernel layer and the module exports only have to
+define the symbols they provide. Checked: `imports.c` links with a stub `rt_import_missing` and a call to a
+thunk reports `xam.xex` ordinal `0x210`.
+
+Variable slots and function slots are listed in `imports.c` as `<module>_import_slots[]`, an array of
+`PPCImportSlot { slot, thunk, library, ordinal }` ending with a zero entry. The runtime fills each slot with
+the guest address of `f_<thunk>` when `thunk` is not 0 (code that loads the slot and calls through it ends up in
+the same place as `bl thunk`), and with the address of a runtime-owned object otherwise.
+
+The indirect call table input is `<module>_function_table[]` in `function_table.c`: `PPCFuncEntry { addr, fn }`
+pairs for every recompiled function and every import thunk, ending with a zero entry; `rt_call_indirect` is
+declared in `ppc.h`.
 
 ## 12. System instructions
 
@@ -235,7 +289,9 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
   ```
 
   `XENIA_TESTS=<dir>` selects another clone, `XENIA_FILTER=<text>` restricts the run to matching files.
-  Needs `llvm-mc`, `llvm-nm`, `llvm-objcopy` and `clang`. Conventions settled by these tests (Xenia's
+  Needs `llvm-mc`, `ld.lld`, `llvm-nm`, `llvm-objcopy` and `clang`. The code is linked at `0x7FFF0000` (so
+  `lis rX, label@h` relocations fit) and, for files with jump tables, the image is mapped in guest memory
+  because the table is read by `lwzx`. Conventions settled by these tests (Xenia's
   behaviour, which XenonRecomp shares): CR0 of record forms looks at the low 32 bits (`andis.` giving
   `0xCAFE0000` sets LT); XER[CA] is the carry out of the low 32 bits even for 64-bit results (`addic` of
   `0xFFFFFFFF` + 1 gives `0x1_0000_0000` with CA = 1); `mulhw` and `fctiw(z)` results are sign-extended
@@ -252,7 +308,7 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
    ALU, loads/stores, compares and branches; `ppc.h`; one dash leaf function recompiled and checked by a
    C harness.
 2. Xenia instruction tests as the oracle; full integer + FPU coverage.
-3. Jump tables, data-pointer seeds, imports and indirect table; whole of dash.xex compiles.
+3. Jump tables, data-pointer seeds, imports and indirect table; whole of dash.xex compiles (done: sections 9-11).
 4. VMX/VMX128; MXCSR tracking.
 5. Runtime: memory, threads, guest calls; then the kernel layer (`crates/kernel`).
 

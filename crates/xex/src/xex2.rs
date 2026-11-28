@@ -701,6 +701,26 @@ pub fn pdata_ranges(img: &[u8], pe: &PeInfo) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Exports of a module: `(ordinal, address)` pairs from the export address table that the
+/// security info points to (`table` is its absolute address). Empty when the module has none.
+/// Layout: 3 magic words (`0x48000000 "HVE" 0x48000000`), module number (2), version (3),
+/// image base >> 16, count, first ordinal, then `count` offsets from the image base (0 = unused).
+pub fn parse_exports(img: &[u8], image_base: u32, table: u32) -> Vec<(u32, u32)> {
+    let Some(o) = table.checked_sub(image_base).map(|o| o as usize) else { return vec![] };
+    if o == 0 || o.checked_add(0x2c).is_none_or(|e| e > img.len()) || be32(img, o + 4) != 0x0048_5645 {
+        return vec![];
+    }
+    let base = be32(img, o + 0x20) << 16;
+    let count = (be32(img, o + 0x24) as usize).min((img.len() - o - 0x2c) / 4);
+    let first = be32(img, o + 0x28);
+    (0..count)
+        .filter_map(|i| {
+            let off = be32(img, o + 0x2c + i * 4);
+            (off != 0).then(|| (first + i as u32, base.wrapping_add(off)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,5 +964,18 @@ mod tests {
             let entry = x.entry_point.unwrap();
             assert_eq!(entry - x.security.load_address, pe.entry_rva);
         }
+    }
+
+    #[test]
+    fn export_table_is_parsed() {
+        let mut img = vec![0u8; 0x200];
+        let t = 0x100;
+        for (o, v) in [(0, 0x4800_0000u32), (4, 0x0048_5645), (8, 0x4800_0000), (0x20, 0x8200), (0x24, 3), (0x28, 10), (0x2c, 0x1000), (0x30, 0), (0x34, 0x2000)] {
+            put32(&mut img, t + o, v);
+        }
+        // Module at 0x8200_0000, table at 0x8200_0100: ordinals 10 and 12 exist, 11 does not.
+        assert_eq!(parse_exports(&img, 0x8200_0000, 0x8200_0100), vec![(10, 0x8200_1000), (12, 0x8200_2000)]);
+        assert!(parse_exports(&img, 0x8200_0000, 0).is_empty());
+        assert!(parse_exports(&img, 0x8200_0000, 0x8200_0000).is_empty());
     }
 }

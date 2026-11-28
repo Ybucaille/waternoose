@@ -20,7 +20,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BASE: u32 = 0x8201_0000;
+/// Guest address of the assembled code. Below 2 GiB so that `lis rX, label@h` relocations fit.
+const BASE: u32 = 0x7FFF_0000;
 const TESTING: &str = "src/xenia/cpu/ppc/testing";
 
 #[derive(Default)]
@@ -227,10 +228,19 @@ fn assemble(src: &str, tests: &mut [Test], dir: &Path) -> Result<Vec<u32>, Strin
                 .for_each(String::clear);
         }
     }
+    // Link at BASE so the relocations (`lis`/`addi` of a label, `.long label`) are applied.
+    let elf = dir.join("t.elf");
+    let (ok, msg) = run(Command::new("ld.lld")
+        .args(["-m", "elf64ppc", "-e", "0", &format!("-Ttext={BASE:#x}"), "-o"])
+        .arg(&elf)
+        .arg(&obj));
+    if !ok {
+        return Err(msg);
+    }
     let bin = dir.join("t.bin");
     let (ok, msg) = run(Command::new("llvm-objcopy")
         .args(["-O", "binary", "-j", ".text"])
-        .arg(&obj)
+        .arg(&elf)
         .arg(&bin));
     if !ok {
         return Err(msg);
@@ -324,12 +334,21 @@ static void end(void) { if (bad) nfail++; else npass++; }
 "#;
 
 /// The C harness of the runnable tests of a file.
-fn harness(tests: &[&Test]) -> String {
+fn harness(tests: &[&Test], image: Option<&[u32]>) -> String {
     let mut c = String::from(PRELUDE);
     for t in tests {
         let _ = writeln!(c, "void f_{:08X}(PPCContext *restrict c);", t.addr);
     }
     c.push_str("int main(void) {\n    if (mmap((void *)(GUEST_BASE + 0x10000000ull), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror(\"mmap\"); return 2; }\n");
+    if let Some(words) = image {
+        // Jump tables are read from guest memory: map the code image where it was assembled.
+        let bytes: Vec<String> = words.iter().flat_map(|w| w.to_be_bytes()).map(|b| b.to_string()).collect();
+        let _ = writeln!(
+            c,
+            "    {{ static const uint8_t img[] = {{{}}}; if (mmap((void *)(GUEST_BASE + 0x{BASE:x}ull), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {{ perror(\"mmap image\"); return 2; }} memcpy(PPC_MEM(0x{BASE:x}u), img, sizeof img); }}",
+            bytes.join(",")
+        );
+    }
     for t in tests {
         let _ = writeln!(c, "    begin();");
         for (a, bytes) in &t.mem_in {
@@ -413,8 +432,8 @@ fn run_file(path: &Path, work: &Path) -> FileResult {
         .map(|t| t.addr)
         .collect();
     let an = analyse(&img, &starts);
-    if an.functions.values().any(|f| f.unresolved_bctr > 0) {
-        res.skip.insert("jump tables (spec step 3)".into(), starts.len());
+    if an.functions.values().any(|f| !f.unresolved.is_empty()) {
+        res.skip.insert("unresolved bctr".into(), starts.len());
         return res;
     }
     let mut c_text = String::new();
@@ -483,7 +502,8 @@ fn run_file(path: &Path, work: &Path) -> FileResult {
         work.join(&stem),
     );
     std::fs::write(&gen_c, full).unwrap();
-    std::fs::write(&main_c, harness(&runnable)).unwrap();
+    let has_tables = an.functions.values().any(|f| !f.tables.is_empty());
+    std::fs::write(&main_c, harness(&runnable, has_tables.then_some(&words[..]))).unwrap();
     let (ok, msg) = run(Command::new("clang")
         .args([
             "-std=c17",

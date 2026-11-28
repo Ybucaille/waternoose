@@ -25,7 +25,7 @@ fn build_and_run(img: &Image, extra_seeds: &[u32], only: &[u32], harness: &str, 
     std::fs::create_dir_all(&dir).unwrap();
     let mut sources = vec![manifest_dir().join("tests").join(harness)];
     for (file, text) in &files {
-        if file != "function_table.c" {
+        if file.starts_with("recomp_") {
             std::fs::write(dir.join(file), text).unwrap();
             sources.push(dir.join(file));
         }

@@ -72,8 +72,19 @@ static inline void ppc_dcbz(uint64_t ea, uint32_t size) {
 
 /* ---- Runtime entry points (sections 6 and 12), implemented by the runtime ---- */
 
-/* Calls the recompiled function registered at guest address addr. */
+/* Calls the recompiled function registered at guest address addr, in any loaded module's
+ * indirect call table; an empty slot reports the address and aborts (spec section 6). */
 void rt_call_indirect(PPCContext *restrict c, uint32_t addr);
+/* Called by a generated import thunk when neither a native implementation nor a recompiled export exists. */
+__attribute__((noreturn)) void rt_import_missing(PPCContext *restrict c, const char *library, uint32_t ordinal);
+
+/* Per-module tables emitted by the recompiler (`<module>_function_table`, `<module>_import_slots`),
+ * both terminated by an all-zero entry. The function table feeds the indirect call table behind
+ * rt_call_indirect. An import slot is a guest word the loader fills: with the guest address of
+ * f_<thunk> when `thunk` is not 0 (function import), with a runtime-owned object otherwise. */
+typedef struct PPCFuncEntry { uint32_t addr; PPCFunc *fn; } PPCFuncEntry;
+typedef struct PPCImportSlot { uint32_t slot, thunk; const char *library; uint32_t ordinal; } PPCImportSlot;
+
 /* Instruction the recompiler does not translate (yet): reports and aborts. */
 __attribute__((noreturn)) void rt_unimplemented(PPCContext *restrict c, uint32_t addr, uint32_t word);
 /* tw/twi/td/tdi whose condition holds; kind is the raw instruction word. */
