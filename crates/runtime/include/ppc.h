@@ -3,7 +3,9 @@
 #ifndef WATERNOOSE_PPC_H
 #define WATERNOOSE_PPC_H
 
+#include <fenv.h>
 #include <immintrin.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -29,7 +31,8 @@ typedef struct PPCContext {
     uint32_t fpscr;
     uint8_t vscr_sat, vscr_nj;
     uint32_t res_addr; /* lwarx / stwcx. reservation */
-    uint64_t res_val;
+    uint64_t res_val;  /* raw (big-endian) memory contents seen by the load */
+    uint8_t res_valid;
     uint64_t msr;
 } PPCContext;
 
@@ -130,25 +133,27 @@ static inline void ppc_mtxer(PPCContext *restrict c, uint64_t v) {
     c->ca = (v >> 29) & 1;
 }
 
+/* Carries are those of the low 32 bits, whatever the width of the result: Xenia's tests and
+ * XenonRecomp agree on it (e.g. addic r4,0xFFFFFFFF,1 gives r4 = 0x100000000 with CA = 1). */
+
 /* a + b, carry out in XER.CA. */
 static inline uint64_t ppc_addc(PPCContext *restrict c, uint64_t a, uint64_t b) {
     uint64_t t = a + b;
-    c->ca = t < a;
+    c->ca = (uint32_t)t < (uint32_t)a;
     return t;
 }
 
 /* a + b + XER.CA, carry out in XER.CA. */
 static inline uint64_t ppc_adde(PPCContext *restrict c, uint64_t a, uint64_t b) {
-    uint64_t t = a + b;
-    uint8_t k = t < a;
-    uint64_t u = t + c->ca;
-    c->ca = k | (u < t);
-    return u;
+    uint8_t ci = c->ca;
+    uint64_t k = (uint64_t)(uint32_t)a + (uint32_t)b + ci;
+    c->ca = (k >> 32) & 1;
+    return a + b + ci;
 }
 
-/* b - a, carry set when no borrow (b >= a unsigned). */
+/* b - a, carry set when no borrow (low words: b >= a unsigned). */
 static inline uint64_t ppc_subfc(PPCContext *restrict c, uint64_t a, uint64_t b) {
-    c->ca = b >= a;
+    c->ca = (uint32_t)b >= (uint32_t)a;
     return b - a;
 }
 
@@ -230,6 +235,154 @@ static inline uint64_t ppc_divdu(uint64_t a, uint64_t b) {
 static inline int ppc_trap_cond(int to, int64_t sa, int64_t sb, uint64_t ua, uint64_t ub) {
     return ((to & 16) && sa < sb) || ((to & 8) && sa > sb) || ((to & 4) && sa == sb) ||
            ((to & 2) && ua < ub) || ((to & 1) && ua > ub);
+}
+
+/* ---- Atomics (section 8) ---------------------------------------------------- */
+
+/* lwarx / ldarx record the address and the raw memory value; stwcx. / stdcx. succeed when
+ * the memory still holds it (compare-exchange, ABA tolerant) and set cr0.eq accordingly. */
+static inline uint64_t ppc_lwarx(PPCContext *restrict c, uint32_t ea) {
+    uint32_t raw = *(volatile uint32_t *)PPC_MEM(ea);
+    c->res_addr = ea;
+    c->res_val = raw;
+    c->res_valid = 1;
+    return __builtin_bswap32(raw);
+}
+
+static inline uint64_t ppc_ldarx(PPCContext *restrict c, uint32_t ea) {
+    uint64_t raw = *(volatile uint64_t *)PPC_MEM(ea);
+    c->res_addr = ea;
+    c->res_val = raw;
+    c->res_valid = 1;
+    return __builtin_bswap64(raw);
+}
+
+static inline void ppc_stcx_cr0(PPCContext *restrict c, int ok) {
+    c->res_valid = 0;
+    c->cr[0] = 0;
+    c->cr[1] = 0;
+    c->cr[2] = ok;
+    c->cr[3] = c->so;
+}
+
+static inline void ppc_stwcx(PPCContext *restrict c, uint32_t ea, uint32_t v) {
+    uint32_t expect = (uint32_t)c->res_val;
+    int ok = c->res_valid && c->res_addr == ea &&
+             __atomic_compare_exchange_n((uint32_t *)PPC_MEM(ea), &expect, __builtin_bswap32(v), 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    ppc_stcx_cr0(c, ok);
+}
+
+static inline void ppc_stdcx(PPCContext *restrict c, uint32_t ea, uint64_t v) {
+    uint64_t expect = c->res_val;
+    int ok = c->res_valid && c->res_addr == ea &&
+             __atomic_compare_exchange_n((uint64_t *)PPC_MEM(ea), &expect, __builtin_bswap64(v), 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    ppc_stcx_cr0(c, ok);
+}
+
+/* mcrxr: cr field = XER[SO, OV, CA, 0], then those XER bits are cleared. */
+static inline void ppc_mcrxr(PPCContext *restrict c, int field) {
+    c->cr[field * 4] = c->so;
+    c->cr[field * 4 + 1] = c->ov;
+    c->cr[field * 4 + 2] = c->ca;
+    c->cr[field * 4 + 3] = 0;
+    c->so = c->ov = c->ca = 0;
+}
+
+/* ---- Floating point (section 7) ---------------------------------------------- */
+
+static inline uint64_t ppc_fbits(double d) {
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+static inline double ppc_fd(uint64_t u) {
+    double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+/* Rounds to single precision, keeping the double representation. */
+static inline double ppc_fs(double d) { return (double)(float)d; }
+
+static inline double ppc_ldfs(uint32_t u) {
+    float f;
+    memcpy(&f, &u, 4);
+    return (double)f;
+}
+
+static inline uint32_t ppc_stfs(double d) {
+    float f = (float)d;
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+/* fctid(z) of an already rounded value: saturates, NaN gives the most negative value. */
+static inline uint64_t ppc_fctid_sat(double r) {
+    if (r != r) return 0x8000000000000000ull;
+    if (r >= 9223372036854775808.0) return 0x7fffffffffffffffull;
+    if (r < -9223372036854775808.0) return 0x8000000000000000ull;
+    return (uint64_t)(int64_t)r;
+}
+
+/* fctiw(z): the 32-bit result sign-extended (Xenia's convention; the upper word is undefined). */
+static inline uint64_t ppc_fctiw_sat(double r) {
+    if (r != r) return (uint64_t)(int64_t)INT32_MIN;
+    if (r >= 2147483648.0) return 0x7fffffffull;
+    if (r < -2147483648.0) return (uint64_t)(int64_t)INT32_MIN;
+    return (uint64_t)(int64_t)(int32_t)r;
+}
+
+/* fcmpu / fcmpo: the unordered bit lives in the SO slot of the field. */
+static inline void ppc_fcmp(PPCContext *restrict c, int field, double a, double b) {
+    c->cr[field * 4] = a < b;
+    c->cr[field * 4 + 1] = a > b;
+    c->cr[field * 4 + 2] = a == b;
+    c->cr[field * 4 + 3] = a != a || b != b;
+}
+
+/* Record form of floating point instructions: CR1 = FPSCR[FX, FEX, VX, OX]. */
+static inline void ppc_cr1(PPCContext *restrict c) {
+    for (int i = 0; i < 4; i++) c->cr[4 + i] = (c->fpscr >> (31 - i)) & 1;
+}
+
+/* FPSCR[RN] drives the host rounding mode. Exception and FPRF bits are not tracked. */
+static inline void ppc_fpscr_round(PPCContext *restrict c) {
+    static const int mode[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+    fesetround(mode[c->fpscr & 3]);
+}
+
+/* mtfsf: field i (0 = most significant) is written when bit 7-i of mask is set. */
+static inline void ppc_mtfsf(PPCContext *restrict c, uint32_t mask, uint64_t v) {
+    for (int f = 0; f < 8; f++) {
+        if (mask & (0x80u >> f)) {
+            uint32_t m = 0xfu << (28 - 4 * f);
+            c->fpscr = (c->fpscr & ~m) | ((uint32_t)v & m);
+        }
+    }
+    ppc_fpscr_round(c);
+}
+
+static inline void ppc_mtfsfi(PPCContext *restrict c, int field, uint32_t imm) {
+    uint32_t m = 0xfu << (28 - 4 * field);
+    c->fpscr = (c->fpscr & ~m) | ((imm << (28 - 4 * field)) & m);
+    ppc_fpscr_round(c);
+}
+
+/* mtfsb0 / mtfsb1: bit is in IBM numbering (0 = most significant). */
+static inline void ppc_mtfsb(PPCContext *restrict c, int bit, int value) {
+    uint32_t m = 0x80000000u >> bit;
+    c->fpscr = value ? c->fpscr | m : c->fpscr & ~m;
+    ppc_fpscr_round(c);
+}
+
+static inline void ppc_mcrfs(PPCContext *restrict c, int dst, int src) {
+    uint32_t v = (c->fpscr >> (28 - 4 * src)) & 0xf;
+    for (int b = 0; b < 4; b++) c->cr[dst * 4 + b] = (v >> (3 - b)) & 1;
+    c->fpscr &= ~(0xfu << (28 - 4 * src));
 }
 
 #endif

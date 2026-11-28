@@ -137,6 +137,10 @@ the argument registers and calls through the table.
   not as `cvttsd2si`.
 - Estimates (`fres`, `frsqrte`, `vrefp`, `vrsqrtefp`): exact results at first; bit-exact Xenon tables
   only if a title depends on them.
+- FPSCR: only RN is acted on (`fesetround` on `mtfsf`/`mtfsfi`/`mtfsb*`); FPRF and the exception bits
+  are not computed, so `mffs` and the CR1 copy of record forms read what was written. Generated code
+  relies on `-fno-math-errno`; `-frounding-math` is needed for the guest rounding mode to reach constant
+  folded code.
 
 ## 8. Memory ordering and atomics
 
@@ -220,9 +224,23 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
 ## 15. Validation
 
 - **Instruction oracle**: Xenia's PPC instruction tests (`src/xenia/cpu/ppc/testing/instr_*.s`, with
-  `REGISTER_IN`/`REGISTER_OUT` annotations, BSD-3-Clause), fetched by a script, not committed. Each test
-  is assembled (llvm-mc for standard PowerPC; VMX128 through our own encoder later), recompiled, run from
-  its input registers and compared with its expected registers.
+  `REGISTER_IN`/`REGISTER_OUT`/`MEMORY_IN`/`MEMORY_OUT` annotations, BSD-3-Clause), fetched by a script, not
+  committed. Each `test_*` label is assembled (llvm-mc for standard PowerPC; VMX128 through our own encoder
+  later), recompiled as one function, run from its input state and compared with its expected state.
+  Tests using vector registers, or that llvm-mc rejects, are listed as skipped. Run it with:
+
+  ```text
+  tools/xenia-tests/fetch.sh                      # sparse clone into target/xenia-tests (gitignored)
+  cargo test -q -p recomp --test xenia -- --ignored --nocapture
+  ```
+
+  `XENIA_TESTS=<dir>` selects another clone, `XENIA_FILTER=<text>` restricts the run to matching files.
+  Needs `llvm-mc`, `llvm-nm`, `llvm-objcopy` and `clang`. Conventions settled by these tests (Xenia's
+  behaviour, which XenonRecomp shares): CR0 of record forms looks at the low 32 bits (`andis.` giving
+  `0xCAFE0000` sets LT); XER[CA] is the carry out of the low 32 bits even for 64-bit results (`addic` of
+  `0xFFFFFFFF` + 1 gives `0x1_0000_0000` with CA = 1); `mulhw` and `fctiw(z)` results are sign-extended
+  from 32 bits; `fctid(z)` saturates (+max for +inf and overflow, min for -inf and NaN). Xenia has no
+  `dcbz` test: it stays 32 bytes (`dcbz128`: 128). The `frsqrte` tests are disabled upstream.
 - **Function level**: hand-checked leaf functions of dash.xex first (C harness: prepare context and
   memory, call `f_X`, compare).
 - **Module level**: `recomp --report` on dash.xex and xam.xex with zero unknown instructions and the list

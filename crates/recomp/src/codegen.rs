@@ -123,16 +123,193 @@ impl Em<'_> {
         }
     }
 
-    /// Writes `rd = expr` and updates CR0 for record forms. `cmp32` compares
-    /// the low word instead of the whole register.
-    fn set(&mut self, rd: Operand, expr: &str, rc: bool, cmp32: bool) {
+    /// Writes `rd = expr` and updates CR0 for record forms. CR0 looks at the low
+    /// word only, as Xenia and XenonRecomp do (settled by Xenia's `andis.` tests).
+    fn set(&mut self, rd: Operand, expr: &str, rc: bool) {
         let d = Self::reg(rd);
         if rc {
-            let cast = if cmp32 { "int32_t" } else { "int64_t" };
-            w!(self, "    {{ uint64_t t = {expr}; {d} = t; ppc_cr0(c, ({cast})t); }}");
+            w!(self, "    {{ uint64_t t = {expr}; {d} = t; ppc_cr0(c, (int32_t)t); }}");
         } else {
             w!(self, "    {d} = {expr};");
         }
+    }
+
+    /// Full 64-bit effective address expression (needed for the update register) and the
+    /// base register number of a load/store operand list (`ops[1..]`).
+    fn address(ops: &[Operand], idx: bool) -> Option<(String, u8)> {
+        if idx {
+            let (Operand::Gpr0(ra) | Operand::Gpr(ra), Operand::Gpr(rb)) = (ops[1], ops[2]) else { return None };
+            let a = if ra == 0 && matches!(ops[1], Operand::Gpr0(_)) { "0".to_string() } else { gpr(ra) };
+            Some((format!("{a} + {}", gpr(rb)), ra))
+        } else {
+            let Operand::Mem { base, disp, ra0 } = ops[1] else { return None };
+            let a = if ra0 && base == 0 { "0".to_string() } else { gpr(base) };
+            Some((format!("{a} + {}", u64lit(i64::from(disp))), base))
+        }
+    }
+
+    /// Reservation instructions and load/store multiple. Returns false when `insn` is not one.
+    fn atomic(&mut self, insn: &Insn) -> bool {
+        use Opcode::*;
+        let ops = insn.operands();
+        if !matches!(insn.op, Lwarx | Ldarx | Stwcx | Stdcx | Lmw | Stmw) {
+            return false;
+        }
+        let Operand::Gpr(rt) = ops[0] else { return false };
+        match insn.op {
+            Lwarx | Ldarx | Stwcx | Stdcx => {
+                let Some((full, _)) = Self::address(ops, true) else { return false };
+                let ea = format!("(uint32_t)({full})");
+                match insn.op {
+                    Lwarx => w!(self, "    {} = ppc_lwarx(c, {ea});", gpr(rt)),
+                    Ldarx => w!(self, "    {} = ppc_ldarx(c, {ea});", gpr(rt)),
+                    Stwcx => w!(self, "    ppc_stwcx(c, {ea}, (uint32_t){});", gpr(rt)),
+                    _ => w!(self, "    ppc_stdcx(c, {ea}, {});", gpr(rt)),
+                }
+            }
+            Lmw | Stmw => {
+                let Some((full, _)) = Self::address(ops, false) else { return false };
+                w!(self, "    {{ uint32_t ea = (uint32_t)({full});");
+                for n in rt..32 {
+                    let off = 4 * u32::from(n - rt);
+                    if insn.op == Lmw {
+                        w!(self, "      {} = PPC_LOAD_U32(ea + {off}u);", gpr(n));
+                    } else {
+                        w!(self, "      PPC_STORE_U32(ea + {off}u, (uint32_t){});", gpr(n));
+                    }
+                }
+                w!(self, "    }}");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Floating point loads and stores. Returns false when `insn` is not one.
+    fn fmemory(&mut self, insn: &Insn) -> bool {
+        use Opcode::*;
+        let ops = insn.operands();
+        // (is_store, update, indexed, double)
+        let (store, upd, idx, dbl) = match insn.op {
+            Lfs => (false, false, false, false),
+            Lfsu => (false, true, false, false),
+            Lfsx => (false, false, true, false),
+            Lfsux => (false, true, true, false),
+            Lfd => (false, false, false, true),
+            Lfdu => (false, true, false, true),
+            Lfdx => (false, false, true, true),
+            Lfdux => (false, true, true, true),
+            Stfs => (true, false, false, false),
+            Stfsu => (true, true, false, false),
+            Stfsx => (true, false, true, false),
+            Stfsux => (true, true, true, false),
+            Stfd => (true, false, false, true),
+            Stfdu => (true, true, false, true),
+            Stfdx => (true, false, true, true),
+            Stfdux => (true, true, true, true),
+            Stfiwx => (true, false, true, false),
+            _ => return false,
+        };
+        let Operand::Fpr(rt) = ops[0] else { return false };
+        let Some((full, base)) = Self::address(ops, idx) else { return false };
+        let f = format!("c->f[{rt}]");
+        let upd_store = if upd { format!(" {} = ea;", gpr(base)) } else { String::new() };
+        if store {
+            let val = match (insn.op, dbl) {
+                (Stfiwx, _) => format!("PPC_STORE_U32((uint32_t)ea, (uint32_t)ppc_fbits({f}));"),
+                (_, true) => format!("PPC_STORE_U64((uint32_t)ea, ppc_fbits({f}));"),
+                (_, false) => format!("PPC_STORE_U32((uint32_t)ea, ppc_stfs({f}));"),
+            };
+            w!(self, "    {{ uint64_t ea = {full}; {val}{upd_store} }}");
+        } else {
+            let val = if dbl { "ppc_fd(PPC_LOAD_U64((uint32_t)ea))" } else { "ppc_ldfs(PPC_LOAD_U32((uint32_t)ea))" };
+            w!(self, "    {{ uint64_t ea = {full}; {f} = {val};{upd_store} }}");
+        }
+        true
+    }
+
+    /// Floating point arithmetic, conversions, compares and FPSCR access.
+    fn fpu(&mut self, insn: &Insn) -> bool {
+        use Opcode::*;
+        let ops = insn.operands();
+        let fr = |i: usize| match ops[i] {
+            Operand::Fpr(n) => format!("c->f[{n}]"),
+            _ => unreachable!("not a floating point register"),
+        };
+        let rc = insn.rc;
+        let expr = match insn.op {
+            Fadd => format!("{} + {}", fr(1), fr(2)),
+            Fadds => format!("ppc_fs({} + {})", fr(1), fr(2)),
+            Fsub => format!("{} - {}", fr(1), fr(2)),
+            Fsubs => format!("ppc_fs({} - {})", fr(1), fr(2)),
+            Fmul => format!("{} * {}", fr(1), fr(2)),
+            Fmuls => format!("ppc_fs({} * {})", fr(1), fr(2)),
+            Fdiv => format!("{} / {}", fr(1), fr(2)),
+            Fdivs => format!("ppc_fs({} / {})", fr(1), fr(2)),
+            // Fused forms are [frt, fra, frc, frb]: fra * frc +/- frb.
+            Fmadd => format!("__builtin_fma({}, {}, {})", fr(1), fr(2), fr(3)),
+            Fmadds => format!("ppc_fs(__builtin_fma({}, {}, {}))", fr(1), fr(2), fr(3)),
+            Fmsub => format!("__builtin_fma({}, {}, -{})", fr(1), fr(2), fr(3)),
+            Fmsubs => format!("ppc_fs(__builtin_fma({}, {}, -{}))", fr(1), fr(2), fr(3)),
+            Fnmadd => format!("-__builtin_fma({}, {}, {})", fr(1), fr(2), fr(3)),
+            Fnmadds => format!("ppc_fs(-__builtin_fma({}, {}, {}))", fr(1), fr(2), fr(3)),
+            Fnmsub => format!("-__builtin_fma({}, {}, -{})", fr(1), fr(2), fr(3)),
+            Fnmsubs => format!("ppc_fs(-__builtin_fma({}, {}, -{}))", fr(1), fr(2), fr(3)),
+            Fsel => format!("{} >= 0.0 ? {} : {}", fr(1), fr(2), fr(3)),
+            Fmr => fr(1),
+            Fneg => format!("ppc_fd(ppc_fbits({}) ^ 0x8000000000000000ull)", fr(1)),
+            Fabs => format!("ppc_fd(ppc_fbits({}) & 0x7fffffffffffffffull)", fr(1)),
+            Fnabs => format!("ppc_fd(ppc_fbits({}) | 0x8000000000000000ull)", fr(1)),
+            Frsp => format!("ppc_fs({})", fr(1)),
+            Fsqrt => format!("__builtin_sqrt({})", fr(1)),
+            Fsqrts => format!("ppc_fs(__builtin_sqrt({}))", fr(1)),
+            // Estimates are exact for now (section 7).
+            Fres => format!("ppc_fs(1.0 / {})", fr(1)),
+            Frsqrte => format!("1.0 / __builtin_sqrt({})", fr(1)),
+            Fcfid => format!("(double)(int64_t)ppc_fbits({})", fr(1)),
+            Fctiw => format!("ppc_fd(ppc_fctiw_sat(__builtin_nearbyint({})))", fr(1)),
+            Fctiwz => format!("ppc_fd(ppc_fctiw_sat(__builtin_trunc({})))", fr(1)),
+            Fctid => format!("ppc_fd(ppc_fctid_sat(__builtin_nearbyint({})))", fr(1)),
+            Fctidz => format!("ppc_fd(ppc_fctid_sat(__builtin_trunc({})))", fr(1)),
+            Mffs => "ppc_fd((uint64_t)c->fpscr)".to_string(),
+            Fcmpu | Fcmpo => {
+                let Operand::Cr(f) = ops[0] else { return false };
+                w!(self, "    ppc_fcmp(c, {f}, {}, {});", fr(1), fr(2));
+                return true;
+            }
+            Mtfsf => {
+                w!(self, "    ppc_mtfsf(c, 0x{:x}u, ppc_fbits({}));", Self::imm(ops[0]), fr(1));
+                if rc {
+                    w!(self, "    ppc_cr1(c);");
+                }
+                return true;
+            }
+            Mtfsfi => {
+                w!(self, "    ppc_mtfsfi(c, {}, {});", Self::imm(ops[0]), Self::imm(ops[1]));
+                if rc {
+                    w!(self, "    ppc_cr1(c);");
+                }
+                return true;
+            }
+            Mtfsb0 | Mtfsb1 => {
+                w!(self, "    ppc_mtfsb(c, {}, {});", Self::imm(ops[0]), u8::from(insn.op == Mtfsb1));
+                if rc {
+                    w!(self, "    ppc_cr1(c);");
+                }
+                return true;
+            }
+            Mcrfs => {
+                w!(self, "    ppc_mcrfs(c, {}, {});", Self::imm(ops[0]), Self::imm(ops[1]));
+                return true;
+            }
+            _ => return false,
+        };
+        let Operand::Fpr(d) = ops[0] else { return false };
+        w!(self, "    c->f[{d}] = {expr};");
+        if rc {
+            w!(self, "    ppc_cr1(c);");
+        }
+        true
     }
 
     fn load(&mut self, rt: u8, ea: &str, upd: Option<(u8, &str)>, mac: &str, conv: &str) {
@@ -199,16 +376,7 @@ impl Em<'_> {
             _ => return false,
         };
         let Operand::Gpr(rt) = ops[0] else { return false };
-        // Full 64-bit sum (for the update register) and the 32-bit access address.
-        let (full, base_reg) = if idx {
-            let (Operand::Gpr0(ra) | Operand::Gpr(ra), Operand::Gpr(rb)) = (ops[1], ops[2]) else { return false };
-            let a = if ra == 0 && matches!(ops[1], Operand::Gpr0(_)) { "0".to_string() } else { gpr(ra) };
-            (format!("{a} + {}", gpr(rb)), ra)
-        } else {
-            let Operand::Mem { base, disp, ra0 } = ops[1] else { return false };
-            let a = if ra0 && base == 0 { "0".to_string() } else { gpr(base) };
-            (format!("{a} + {}", u64lit(i64::from(disp))), base)
-        };
+        let Some((full, base_reg)) = Self::address(ops, idx) else { return false };
         let width = ty;
         if store {
             let val = match width.trim_end_matches("_LE") {
@@ -308,110 +476,145 @@ impl Em<'_> {
         }
     }
 
+    /// XER[OV] of the `o` form of an arithmetic instruction, from its source registers.
+    /// 64-bit forms use bit 0 of the full result, word forms the 32-bit range.
+    fn overflow(op: Opcode, src: &[String]) -> Option<String> {
+        use Opcode::*;
+        let a = src.first()?;
+        let b = src.get(1);
+        // Signed addition x + y + cin overflows when the operands agree in sign and the sum does not.
+        let add = |x: &str, y: &str, cin: &str| {
+            format!("(uint8_t)((~({x} ^ {y}) & ({x} ^ ({x} + {y} + {cin}))) >> 63)")
+        };
+        Some(match op {
+            Add => add(a, b?, "0"),
+            Addc => add(a, b?, "0"),
+            Adde => add(a, b?, "c->ca"),
+            Addze => add(a, "0", "c->ca"),
+            Addme => add(a, "~0ull", "c->ca"),
+            Subf => add(&format!("~{a}"), b?, "1"),
+            Subfc => add(&format!("~{a}"), b?, "1"),
+            Subfe => add(&format!("~{a}"), b?, "c->ca"),
+            Subfze => add(&format!("~{a}"), "0", "c->ca"),
+            Subfme => add(&format!("~{a}"), "~0ull", "c->ca"),
+            Neg => format!("({a} == 0x8000000000000000ull)"),
+            Mulld => format!("__builtin_mul_overflow((int64_t){a}, (int64_t){}, &(int64_t){{0}})", b?),
+            Mullw => format!(
+                "((int64_t)(int32_t){a} * (int64_t)(int32_t){} != (int64_t)(int32_t)((int64_t)(int32_t){a} * (int64_t)(int32_t){}))",
+                b?, b?
+            ),
+            Divw => format!("((int32_t){0} == 0 || ((int32_t){a} == INT32_MIN && (int32_t){0} == -1))", b?),
+            Divwu => format!("((uint32_t){} == 0)", b?),
+            Divd => format!("({0} == 0 || ((int64_t){a} == INT64_MIN && (int64_t){0} == -1))", b?),
+            Divdu => format!("({} == 0)", b?),
+            _ => return None,
+        })
+    }
+
     /// Translates one instruction; false means "not supported".
     fn insn(&mut self, insn: &Insn, in_body: &dyn Fn(u32) -> bool) -> bool {
         use Opcode::*;
-        if self.branch(insn, in_body) || self.memory(insn) {
+        if self.branch(insn, in_body) || self.memory(insn) || self.atomic(insn) || self.fmemory(insn) || self.fpu(insn) {
             return true;
         }
         let ops = insn.operands();
         let rc = insn.rc;
-        if insn.oe {
-            return false;
-        }
         let r = |i: usize| Self::reg(ops[i]);
         let imm = |i: usize| Self::imm(ops[i]);
+        if insn.oe {
+            // Computed from the operands before the destination is written.
+            let Some(ov) = Self::overflow(insn.op, &ops.iter().skip(1).map(|&o| Self::reg(o)).collect::<Vec<_>>()) else {
+                return false;
+            };
+            w!(self, "    c->ov = {ov}; c->so |= c->ov;");
+        }
         match insn.op {
-            Add => self.set(ops[0], &format!("{} + {}", r(1), r(2)), rc, false),
+            Add => self.set(ops[0], &format!("{} + {}", r(1), r(2)), rc),
             Addi | Addis => {
                 let v = if insn.op == Addi { imm(2) } else { imm(2) << 16 };
                 if matches!(ops[1], Operand::Gpr0(0)) {
-                    self.set(ops[0], &u64lit(v), false, false)
+                    self.set(ops[0], &u64lit(v), false)
                 } else {
-                    self.set(ops[0], &format!("{} + {}", r(1), u64lit(v)), false, false)
+                    self.set(ops[0], &format!("{} + {}", r(1), u64lit(v)), false)
                 }
             }
-            Addc => self.set(ops[0], &format!("ppc_addc(c, {}, {})", r(1), r(2)), rc, false),
-            Adde => self.set(ops[0], &format!("ppc_adde(c, {}, {})", r(1), r(2)), rc, false),
-            Addze => self.set(ops[0], &format!("ppc_adde(c, {}, 0)", r(1)), rc, false),
-            Addme => self.set(ops[0], &format!("ppc_adde(c, {}, ~0ull)", r(1)), rc, false),
+            Addc => self.set(ops[0], &format!("ppc_addc(c, {}, {})", r(1), r(2)), rc),
+            Adde => self.set(ops[0], &format!("ppc_adde(c, {}, {})", r(1), r(2)), rc),
+            Addze => self.set(ops[0], &format!("ppc_adde(c, {}, 0)", r(1)), rc),
+            Addme => self.set(ops[0], &format!("ppc_adde(c, {}, ~0ull)", r(1)), rc),
             Addic | AddicRc => {
-                self.set(ops[0], &format!("ppc_addc(c, {}, {})", r(1), u64lit(imm(2))), rc, false)
+                self.set(ops[0], &format!("ppc_addc(c, {}, {})", r(1), u64lit(imm(2))), rc)
             }
-            Subf => self.set(ops[0], &format!("{} - {}", r(2), r(1)), rc, false),
-            Subfc => self.set(ops[0], &format!("ppc_subfc(c, {}, {})", r(1), r(2)), rc, false),
-            Subfe => self.set(ops[0], &format!("ppc_adde(c, ~{}, {})", r(1), r(2)), rc, false),
-            Subfze => self.set(ops[0], &format!("ppc_adde(c, ~{}, 0)", r(1)), rc, false),
-            Subfme => self.set(ops[0], &format!("ppc_adde(c, ~{}, ~0ull)", r(1)), rc, false),
-            Subfic => self.set(ops[0], &format!("ppc_subfc(c, {}, {})", r(1), u64lit(imm(2))), false, false),
-            Neg => self.set(ops[0], &format!("0 - {}", r(1)), rc, false),
-            Mulli => self.set(ops[0], &format!("(uint64_t)((int64_t){} * {}ll)", r(1), imm(2)), false, false),
+            Subf => self.set(ops[0], &format!("{} - {}", r(2), r(1)), rc),
+            Subfc => self.set(ops[0], &format!("ppc_subfc(c, {}, {})", r(1), r(2)), rc),
+            Subfe => self.set(ops[0], &format!("ppc_adde(c, ~{}, {})", r(1), r(2)), rc),
+            Subfze => self.set(ops[0], &format!("ppc_adde(c, ~{}, 0)", r(1)), rc),
+            Subfme => self.set(ops[0], &format!("ppc_adde(c, ~{}, ~0ull)", r(1)), rc),
+            Subfic => self.set(ops[0], &format!("ppc_subfc(c, {}, {})", r(1), u64lit(imm(2))), false),
+            Neg => self.set(ops[0], &format!("0 - {}", r(1)), rc),
+            Mulli => self.set(ops[0], &format!("(uint64_t)((int64_t){} * {}ll)", r(1), imm(2)), false),
             Mullw => self.set(
                 ops[0],
                 &format!("(uint64_t)((int64_t)(int32_t){} * (int64_t)(int32_t){})", r(1), r(2)),
                 rc,
-                false,
             ),
             Mulhw => self.set(
                 ops[0],
-                &format!("(uint64_t)(uint32_t)((uint64_t)((int64_t)(int32_t){} * (int64_t)(int32_t){}) >> 32)", r(1), r(2)),
+                &format!("(uint64_t)(int64_t)(int32_t)((uint64_t)((int64_t)(int32_t){} * (int64_t)(int32_t){}) >> 32)", r(1), r(2)),
                 rc,
-                true,
             ),
             Mulhwu => self.set(
                 ops[0],
                 &format!("(uint64_t)(uint32_t)(((uint64_t)(uint32_t){} * (uint64_t)(uint32_t){}) >> 32)", r(1), r(2)),
                 rc,
-                true,
             ),
-            Mulld => self.set(ops[0], &format!("{} * {}", r(1), r(2)), rc, false),
-            Mulhd => self.set(ops[0], &format!("(uint64_t)(((__int128)(int64_t){} * (int64_t){}) >> 64)", r(1), r(2)), rc, false),
+            Mulld => self.set(ops[0], &format!("{} * {}", r(1), r(2)), rc),
+            Mulhd => self.set(ops[0], &format!("(uint64_t)(((__int128)(int64_t){} * (int64_t){}) >> 64)", r(1), r(2)), rc),
             Mulhdu => self.set(
                 ops[0],
                 &format!("(uint64_t)(((unsigned __int128){} * {}) >> 64)", r(1), r(2)),
                 rc,
-                false,
             ),
-            Divw => self.set(ops[0], &format!("ppc_divw({}, {})", r(1), r(2)), rc, true),
-            Divwu => self.set(ops[0], &format!("ppc_divwu({}, {})", r(1), r(2)), rc, true),
-            Divd => self.set(ops[0], &format!("ppc_divd({}, {})", r(1), r(2)), rc, false),
-            Divdu => self.set(ops[0], &format!("ppc_divdu({}, {})", r(1), r(2)), rc, false),
-            And => self.set(ops[0], &format!("{} & {}", r(1), r(2)), rc, false),
-            Andc => self.set(ops[0], &format!("{} & ~{}", r(1), r(2)), rc, false),
+            Divw => self.set(ops[0], &format!("ppc_divw({}, {})", r(1), r(2)), rc),
+            Divwu => self.set(ops[0], &format!("ppc_divwu({}, {})", r(1), r(2)), rc),
+            Divd => self.set(ops[0], &format!("ppc_divd({}, {})", r(1), r(2)), rc),
+            Divdu => self.set(ops[0], &format!("ppc_divdu({}, {})", r(1), r(2)), rc),
+            And => self.set(ops[0], &format!("{} & {}", r(1), r(2)), rc),
+            Andc => self.set(ops[0], &format!("{} & ~{}", r(1), r(2)), rc),
             Or => {
                 // `or rN,rN,rN` is a priority hint (nop).
                 if ops[0] == ops[1] && ops[1] == ops[2] && !rc {
                     w!(self, "    // nop hint");
                 } else {
-                    self.set(ops[0], &format!("{} | {}", r(1), r(2)), rc, false)
+                    self.set(ops[0], &format!("{} | {}", r(1), r(2)), rc)
                 }
             }
-            Orc => self.set(ops[0], &format!("{} | ~{}", r(1), r(2)), rc, false),
-            Xor => self.set(ops[0], &format!("{} ^ {}", r(1), r(2)), rc, false),
-            Nor => self.set(ops[0], &format!("~({} | {})", r(1), r(2)), rc, false),
-            Nand => self.set(ops[0], &format!("~({} & {})", r(1), r(2)), rc, false),
-            Eqv => self.set(ops[0], &format!("~({} ^ {})", r(1), r(2)), rc, false),
-            Ori => self.set(ops[0], &format!("{} | 0x{:x}ull", r(1), imm(2)), false, false),
-            Oris => self.set(ops[0], &format!("{} | 0x{:x}ull", r(1), imm(2) << 16), false, false),
-            Xori => self.set(ops[0], &format!("{} ^ 0x{:x}ull", r(1), imm(2)), false, false),
-            Xoris => self.set(ops[0], &format!("{} ^ 0x{:x}ull", r(1), imm(2) << 16), false, false),
-            AndiRc => self.set(ops[0], &format!("{} & 0x{:x}ull", r(1), imm(2)), true, false),
-            AndisRc => self.set(ops[0], &format!("{} & 0x{:x}ull", r(1), imm(2) << 16), true, false),
-            Extsb => self.set(ops[0], &format!("(uint64_t)(int64_t)(int8_t){}", r(1)), rc, false),
-            Extsh => self.set(ops[0], &format!("(uint64_t)(int64_t)(int16_t){}", r(1)), rc, false),
-            Extsw => self.set(ops[0], &format!("(uint64_t)(int64_t)(int32_t){}", r(1)), rc, false),
+            Orc => self.set(ops[0], &format!("{} | ~{}", r(1), r(2)), rc),
+            Xor => self.set(ops[0], &format!("{} ^ {}", r(1), r(2)), rc),
+            Nor => self.set(ops[0], &format!("~({} | {})", r(1), r(2)), rc),
+            Nand => self.set(ops[0], &format!("~({} & {})", r(1), r(2)), rc),
+            Eqv => self.set(ops[0], &format!("~({} ^ {})", r(1), r(2)), rc),
+            Ori => self.set(ops[0], &format!("{} | 0x{:x}ull", r(1), imm(2)), false),
+            Oris => self.set(ops[0], &format!("{} | 0x{:x}ull", r(1), imm(2) << 16), false),
+            Xori => self.set(ops[0], &format!("{} ^ 0x{:x}ull", r(1), imm(2)), false),
+            Xoris => self.set(ops[0], &format!("{} ^ 0x{:x}ull", r(1), imm(2) << 16), false),
+            AndiRc => self.set(ops[0], &format!("{} & 0x{:x}ull", r(1), imm(2)), true),
+            AndisRc => self.set(ops[0], &format!("{} & 0x{:x}ull", r(1), imm(2) << 16), true),
+            Extsb => self.set(ops[0], &format!("(uint64_t)(int64_t)(int8_t){}", r(1)), rc),
+            Extsh => self.set(ops[0], &format!("(uint64_t)(int64_t)(int16_t){}", r(1)), rc),
+            Extsw => self.set(ops[0], &format!("(uint64_t)(int64_t)(int32_t){}", r(1)), rc),
             Cntlzw => {
-                self.set(ops[0], &format!("(uint32_t){0} ? (uint64_t)__builtin_clz((uint32_t){0}) : 32ull", r(1)), rc, false)
+                self.set(ops[0], &format!("(uint32_t){0} ? (uint64_t)__builtin_clz((uint32_t){0}) : 32ull", r(1)), rc)
             }
-            Cntlzd => self.set(ops[0], &format!("{0} ? (uint64_t)__builtin_clzll({0}) : 64ull", r(1)), rc, false),
-            Slw => self.set(ops[0], &format!("ppc_slw({}, {})", r(1), r(2)), rc, false),
-            Srw => self.set(ops[0], &format!("ppc_srw({}, {})", r(1), r(2)), rc, false),
-            Sraw => self.set(ops[0], &format!("ppc_sraw(c, {}, {})", r(1), r(2)), rc, false),
-            Srawi => self.set(ops[0], &format!("ppc_sraw(c, {}, {})", r(1), imm(2)), rc, false),
-            Sld => self.set(ops[0], &format!("ppc_sld({}, {})", r(1), r(2)), rc, false),
-            Srd => self.set(ops[0], &format!("ppc_srd({}, {})", r(1), r(2)), rc, false),
-            Srad => self.set(ops[0], &format!("ppc_srad(c, {}, {})", r(1), r(2)), rc, false),
-            Sradi => self.set(ops[0], &format!("ppc_srad(c, {}, {})", r(1), imm(2)), rc, false),
+            Cntlzd => self.set(ops[0], &format!("{0} ? (uint64_t)__builtin_clzll({0}) : 64ull", r(1)), rc),
+            Slw => self.set(ops[0], &format!("ppc_slw({}, {})", r(1), r(2)), rc),
+            Srw => self.set(ops[0], &format!("ppc_srw({}, {})", r(1), r(2)), rc),
+            Sraw => self.set(ops[0], &format!("ppc_sraw(c, {}, {})", r(1), r(2)), rc),
+            Srawi => self.set(ops[0], &format!("ppc_sraw(c, {}, {})", r(1), imm(2)), rc),
+            Sld => self.set(ops[0], &format!("ppc_sld({}, {})", r(1), r(2)), rc),
+            Srd => self.set(ops[0], &format!("ppc_srd({}, {})", r(1), r(2)), rc),
+            Srad => self.set(ops[0], &format!("ppc_srad(c, {}, {})", r(1), r(2)), rc),
+            Sradi => self.set(ops[0], &format!("ppc_srad(c, {}, {})", r(1), imm(2)), rc),
             Rlwinm | Rlwimi | Rlwnm => {
                 let (mb, me) = (imm(3) as u32, imm(4) as u32);
                 let m = mask64(mb + 32, me + 32);
@@ -419,9 +622,9 @@ impl Em<'_> {
                 let rot = format!("ppc_rotl32({}, {sh})", r(1));
                 if insn.op == Rlwimi {
                     let d = r(0);
-                    self.set(ops[0], &format!("({rot} & 0x{m:x}ull) | ({d} & 0x{:x}ull)", !m), rc, false)
+                    self.set(ops[0], &format!("({rot} & 0x{m:x}ull) | ({d} & 0x{:x}ull)", !m), rc)
                 } else {
-                    self.set(ops[0], &format!("{rot} & 0x{m:x}ull"), rc, false)
+                    self.set(ops[0], &format!("{rot} & 0x{m:x}ull"), rc)
                 }
             }
             Rldicl | Rldicr | Rldic | Rldimi | Rldcl | Rldcr => {
@@ -441,9 +644,9 @@ impl Em<'_> {
                 };
                 if insn.op == Rldimi {
                     let d = r(0);
-                    self.set(ops[0], &format!("({rot} & 0x{m:x}ull) | ({d} & 0x{:x}ull)", !m), rc, false)
+                    self.set(ops[0], &format!("({rot} & 0x{m:x}ull) | ({d} & 0x{:x}ull)", !m), rc)
                 } else {
-                    self.set(ops[0], &format!("{rot} & 0x{m:x}ull"), rc, false)
+                    self.set(ops[0], &format!("{rot} & 0x{m:x}ull"), rc)
                 }
             }
             Cmp | Cmpl | Cmpi | Cmpli => {
@@ -482,6 +685,7 @@ impl Em<'_> {
                 let (d, s) = (imm(0), imm(1));
                 w!(self, "    for (int i = 0; i < 4; i++) c->cr[{}] = c->cr[{}];", format!("{} + i", d * 4), format!("{} + i", s * 4));
             }
+            Mcrxr => w!(self, "    ppc_mcrxr(c, {});", imm(0)),
             Mfcr => w!(self, "    {} = ppc_mfcr(c);", r(0)),
             Mtcrf => w!(self, "    ppc_mtcrf(c, 0x{:x}u, (uint32_t){});", imm(0), r(1)),
             Mfspr => match imm(1) {
@@ -501,7 +705,7 @@ impl Em<'_> {
                 269 => w!(self, "    {} = rt_mftb(c) >> 32;", r(0)),
                 _ => return false,
             },
-            Dcbt | Dcbtst | Dcbf | Dcbst | Icbi | Isync | Eieio => w!(self, "    // no-op"),
+            Dcbt | Dcbtst | Dcbf | Dcbst | Dcbi | Icbi | Isync | Eieio => w!(self, "    // no-op"),
             Sync => {
                 if imm(0) == 1 {
                     w!(self, "    __atomic_signal_fence(__ATOMIC_SEQ_CST); // lwsync");

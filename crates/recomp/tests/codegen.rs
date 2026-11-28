@@ -32,13 +32,14 @@ fn build_and_run(img: &Image, extra_seeds: &[u32], only: &[u32], harness: &str, 
     }
     let exe = dir.join("harness");
     let out = Command::new("clang")
-        .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-fno-strict-aliasing", "-I"])
+        .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-fno-strict-aliasing", "-fno-math-errno", "-I"])
         .arg(manifest_dir().join("../runtime/include"))
         .arg("-I")
         .arg(manifest_dir().join("tests"))
         .args(&sources)
         .arg("-o")
         .arg(&exe)
+        .arg("-lm")
         .output()
         .expect("clang is required for this test");
     // Warnings in generated code are bugs.
@@ -116,6 +117,45 @@ fn synthetic_functions() {
     words.extend(b);
     let img = Image::from_words(A, &words);
     build_and_run(&img, &[B], &[A, B], "harness_synth.c", "synth");
+}
+
+/// Overflow forms, reservations and floating point memory access.
+#[test]
+fn synthetic_oe_atomics_fpu() {
+    const A: u32 = 0x8200_0000;
+    const B: u32 = 0x8200_0100;
+    const C: u32 = 0x8200_0200;
+    const OE: u32 = 512;
+    let f63 = |frt: u32, fra: u32, frb: u32, xo: u32| 63 << 26 | frt << 21 | fra << 16 | frb << 11 | xo << 1;
+    let mut words = vec![
+        x(31, 5, 3, 4, 266 + OE), // addo r5,r3,r4
+        x(31, 6, 3, 4, 40 + OE),  // subfo r6,r3,r4
+        x(31, 7, 3, 0, 104 + OE), // nego r7,r3
+        x(31, 8, 3, 4, 491 + OE), // divwo r8,r3,r4
+        BLR,
+    ];
+    words.resize(64, NOP);
+    let mut b = vec![
+        x(31, 5, 0, 3, 20),      // lwarx r5,0,r3
+        d(14, 5, 5, 1),          // addi r5,r5,1
+        x(31, 5, 0, 3, 150) | 1, // stwcx. r5,0,r3
+        BLR,
+    ];
+    b.resize(64, NOP);
+    words.extend(b);
+    let c = vec![
+        d(50, 1, 3, 0),        // lfd f1,0(r3)
+        f63(2, 1, 1, 21),      // fadd f2,f1,f1
+        d(54, 2, 3, 8),        // stfd f2,8(r3)
+        d(48, 3, 3, 16),       // lfs f3,16(r3)
+        d(52, 3, 3, 20),       // stfs f3,20(r3)
+        f63(4, 0, 2, 15),      // fctiwz f4,f2
+        x(31, 4, 0, 3, 983),   // stfiwx f4,0,r3  (r3 base: overwritten below)
+        BLR,
+    ];
+    words.extend(c);
+    let img = Image::from_words(A, &words);
+    build_and_run(&img, &[B, C], &[A, B, C], "harness_oe.c", "oe");
 }
 
 #[test]

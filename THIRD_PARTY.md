@@ -48,6 +48,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 The opcode tables of `crates/ppc` (`src/table.rs`, `src/lookup.rs`: the set of Xenon instructions, their
 extended-opcode decoding and the VMX128 field layouts) follow `src/xenia/cpu/ppc/ppc_opcode_table_gen.cc`,
 `ppc_opcode_lookup_gen.cc` and `ppc_decode_data.h`; the decoder, operand model and disassembly text are written by us.
+`tools/xenia-tests/fetch.sh` downloads Xenia's `src/xenia/cpu/ppc/testing` (instruction tests used as an oracle by
+`crates/recomp/tests/xenia.rs`) into the ignored `target/`; none of those files are committed.
 
 ```
 Copyright (c) 2015, Ben Vanik.
