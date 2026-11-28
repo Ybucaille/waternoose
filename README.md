@@ -32,7 +32,8 @@ x86-64 code and added to the library. At run time nothing is emulated.
 |---|---|
 | `crates/xex` | ISO, GOD and XEX loading and decryption |
 | `crates/ppc` | PowerPC and VMX128 decoder |
-| `crates/recomp` | Static recompiler to x86-64 |
+| `crates/recomp` | Static recompiler: PowerPC to C, compiled by clang (design in `docs/recomp.md`) |
+| `crates/runtime` | Guest memory, context and calls shared by recompiled code |
 | `crates/sigs` | Signature matching for XDK and engine functions |
 | `crates/kernel` | Native `xboxkrnl` and `xam` layer on Linux |
 | `crates/gpu` | Direct3D to Vulkan |

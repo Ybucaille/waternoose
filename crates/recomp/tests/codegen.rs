@@ -1,0 +1,129 @@
+//! Compiles recompiled functions with clang and runs them against C harnesses.
+//!
+//! `synthetic_functions` needs only clang. `dash_leaf_functions` needs the
+//! dump (`dumps/extracted/17559/$flash_dash.xex`) and is ignored by default:
+//! `cargo test -p recomp -- --ignored`.
+
+use recomp::{analyse, codegen, Image, Stats};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Emits `funcs` (all functions when empty) of `img`, compiles them with the
+/// harness and runs it. Returns the harness output.
+fn build_and_run(img: &Image, extra_seeds: &[u32], only: &[u32], harness: &str, name: &str) -> String {
+    let an = analyse(img, extra_seeds);
+    let funcs: Vec<_> = only.iter().map(|a| an.functions.get(a).unwrap_or_else(|| panic!("no function at {a:#x}"))).collect();
+    let mut stats = Stats::default();
+    let files = codegen::emit_files(img, &funcs, &mut stats);
+    assert!(stats.unimplemented.is_empty(), "unimplemented instructions: {:?}", stats.unimplemented);
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut sources = vec![manifest_dir().join("tests").join(harness)];
+    for (file, text) in &files {
+        if file != "function_table.c" {
+            std::fs::write(dir.join(file), text).unwrap();
+            sources.push(dir.join(file));
+        }
+    }
+    let exe = dir.join("harness");
+    let out = Command::new("clang")
+        .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-fno-strict-aliasing", "-I"])
+        .arg(manifest_dir().join("../runtime/include"))
+        .arg("-I")
+        .arg(manifest_dir().join("tests"))
+        .args(&sources)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("clang is required for this test");
+    // Warnings in generated code are bugs.
+    assert!(out.status.success() && out.stderr.is_empty(), "clang:\n{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(run.status.success() && stdout.trim() == "OK", "harness failed:\n{stdout}");
+    stdout
+}
+
+// Hand encoders for the synthetic functions.
+fn d(op: u32, rt: u32, ra: u32, imm: i32) -> u32 {
+    op << 26 | rt << 21 | ra << 16 | (imm as u32 & 0xffff)
+}
+fn x(op: u32, rt: u32, ra: u32, rb: u32, xo: u32) -> u32 {
+    op << 26 | rt << 21 | ra << 16 | rb << 11 | xo << 1
+}
+fn m(rs: u32, ra: u32, sh: u32, mb: u32, me: u32) -> u32 {
+    21 << 26 | rs << 21 | ra << 16 | sh << 11 | mb << 6 | me << 1
+}
+/// rldicl ra,rs,sh,mb
+fn rldicl(rs: u32, ra: u32, sh: u32, mb: u32) -> u32 {
+    30 << 26 | rs << 21 | ra << 16 | (sh & 31) << 11 | (mb & 31) << 6 | (mb >> 5) << 5 | (sh >> 5) << 1
+}
+fn bc(bo: u32, bi: u32, from: u32, to: u32) -> u32 {
+    16 << 26 | bo << 21 | bi << 16 | (to.wrapping_sub(from) & 0xfffc)
+}
+const BLR: u32 = 0x4e80_0020;
+const NOP: u32 = 24 << 26;
+
+#[test]
+fn synthetic_functions() {
+    const A: u32 = 0x8200_0000;
+    const B: u32 = 0x8200_0100;
+    let stw = |rs, off, ra| d(36, rs, ra, off);
+    let mut words = vec![
+        // A: r3 = sum of the r4 bytes at r3.
+        d(14, 5, 0, 0),                // li r5,0
+        d(34, 6, 3, 0),                // loop: lbz r6,0(r3)
+        x(31, 5, 5, 6, 266),           // add r5,r5,r6
+        d(14, 3, 3, 1),                // addi r3,r3,1
+        d(13, 4, 4, -1),               // addic. r4,r4,-1
+        bc(4, 2, A + 20, A + 4),       // bne loop
+        x(31, 5, 3, 5, 444),           // mr r3,r5
+        BLR,
+    ];
+    words.resize(64, NOP);
+    let b = vec![
+        m(4, 6, 4, 0, 27),               // rlwinm r6,r4,4,0,27
+        stw(6, 0, 3),
+        x(31, 4, 7, 1, 824),             // srawi r7,r4,1
+        stw(7, 4, 3),
+        x(31, 8, 5, 0, 202),             // addze r8,r5
+        stw(8, 8, 3),
+        x(31, 9, 4, 5, 235),             // mullw r9,r4,r5
+        stw(9, 12, 3),
+        x(31, 10, 4, 5, 11),             // mulhwu r10,r4,r5
+        stw(10, 16, 3),
+        x(31, 11, 4, 5, 459),            // divwu r11,r4,r5
+        stw(11, 20, 3),
+        x(31, 5, 12, 0, 26),             // cntlzw r12,r5
+        stw(12, 24, 3),
+        x(31, 4, 14, 5, 124),            // nor r14,r4,r5
+        stw(14, 28, 3),
+        x(31, 7 << 2, 4, 5, 0),          // cmpw cr7,r4,r5
+        x(31, 6 << 2, 4, 5, 32),         // cmplw cr6,r4,r5
+        x(31, 15, 0, 0, 19),             // mfcr r15
+        stw(15, 32, 3),
+        d(14, 13, 0, 36),                // li r13,36
+        x(31, 4, 3, 13, 662),            // stwbrx r4,r3,r13
+        rldicl(4, 17, 36, 60),           // rldicl r17,r4,36,60
+        stw(17, 40, 3),
+        BLR,
+    ];
+    words.extend(b);
+    let img = Image::from_words(A, &words);
+    build_and_run(&img, &[B], &[A, B], "harness_synth.c", "synth");
+}
+
+#[test]
+#[ignore = "needs the dash.xex dump"]
+fn dash_leaf_functions() {
+    let path = manifest_dir().join("../../dumps/extracted/17559/$flash_dash.xex");
+    let bytes = std::fs::read(Path::new(&path)).expect("dash.xex dump");
+    let img = Image::from_xex(&bytes).unwrap();
+    let out = build_and_run(&img, &[], &[0x9219_96f8, 0x922b_62e0], "harness_dash.c", "dash");
+    assert_eq!(out.trim(), "OK");
+}

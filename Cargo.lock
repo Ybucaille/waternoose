@@ -329,6 +329,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "recomp"
+version = "0.1.0"
+dependencies = [
+ "ppc",
+ "xex",
+]
+
+[[package]]
+name = "recomp-cli"
+version = "0.1.0"
+dependencies = [
+ "recomp",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

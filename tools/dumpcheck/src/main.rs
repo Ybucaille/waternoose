@@ -364,22 +364,9 @@ impl Code<'_> {
         }
     }
 
-    /// Function ranges (start, end) in absolute addresses from `.pdata`: each
-    /// 8-byte entry is the begin address and a word packing the prologue
-    /// length (8 bits), the function length in instructions (22 bits), and
-    /// two flags.
+    /// Function ranges (start, end) in absolute addresses from `.pdata`.
     fn pdata_ranges(&self) -> Vec<(u32, u32)> {
-        let Some(sec) = self.pe.sections.iter().find(|s| s.name == ".pdata") else { return vec![] };
-        let start = sec.virtual_address as usize;
-        let len = sec.virtual_size as usize;
-        (0..len / 8)
-            .filter_map(|i| {
-                let begin = self.word_at(start + i * 8)?;
-                let packed = self.word_at(start + i * 8 + 4)?;
-                let words = (packed >> 8) & 0x3f_ffff;
-                (begin != 0 && words != 0).then(|| (begin, begin.wrapping_add(words * 4)))
-            })
-            .collect()
+        xex2::pdata_ranges(self.img, self.pe)
     }
 
     fn decode_stats(&self) {

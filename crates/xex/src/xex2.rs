@@ -683,6 +683,24 @@ pub fn parse_pe(img: &[u8]) -> Result<PeInfo> {
     })
 }
 
+/// Function ranges `(begin, end)` in absolute addresses from the `.pdata`
+/// section of a reconstructed image: each 8-byte entry is the begin address
+/// and a word packing the prologue length (8 bits), the function length in
+/// instructions (22 bits) and two flags. Empty when there is no `.pdata`.
+pub fn pdata_ranges(img: &[u8], pe: &PeInfo) -> Vec<(u32, u32)> {
+    let Some(sec) = pe.sections.iter().find(|s| s.name == ".pdata") else { return vec![] };
+    let start = sec.virtual_address as usize;
+    let len = (sec.virtual_size as usize).min(img.len().saturating_sub(start));
+    (0..len / 8)
+        .filter_map(|i| {
+            let o = start + i * 8;
+            let begin = be32(img, o);
+            let words = (be32(img, o + 4) >> 8) & 0x3f_ffff;
+            (begin != 0 && words != 0).then(|| (begin, begin.wrapping_add(words * 4)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,12 @@
+[package]
+name = "recomp"
+description = "Static recompiler: Xbox 360 PowerPC functions to C"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ppc = { path = "../ppc" }
+xex = { path = "../xex" }
