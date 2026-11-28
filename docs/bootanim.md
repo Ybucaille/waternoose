@@ -81,19 +81,97 @@ in `r3`, guest pointers through the runtime's memory helpers.
 ## 4. Direct3D replacement (`crates/gpu`)
 
 The animation calls 57 D3D entry points (appendix, named and typed by the step 5.2 trace). D3D on the 360 is close to D3D9
-(device-less creators, `BeginTiling`/`EndTiling`, dirty masks).
-- Replace at the **public API boundary** the animation calls (the 57 of the appendix): device create/release,
-  render state, shaders, textures and buffers, draws, `Resolve` (`0x9802E190`, body `0x9802D038`), `Swap`, `PersistDisplay`.
-- **Inlined D3D (checked, see "Inlined D3D")**: the animation writes shader constants and sampler fields straight
-  into the device struct and sets dirty bits; it never writes to the command buffer. The replacement keeps a guest
-  device struct with those few offsets and reads them at each draw.
-- EDRAM and resolve: render targets are Vulkan images; a resolve is a copy (or a no-op when the target is
-  already the texture that is sampled next).
-- Shaders: `crates/gpu` gets a Xenos microcode → SPIR-V recompiler run at recompile time; its output is
-  cached next to the module. The CTAB names the constants and samplers. Oracle: each of the 17 shaders
-  disassembled and checked by hand against its constant names, then the frames.
-- Geometry and textures are built at start-up by the animation (`0x98016B48`, procedural textures in
-  `0x980200D8..`); their formats are learnt from the trace.
+(device-less creators, `BeginTiling`/`EndTiling`, dirty masks). Design of step 5.4, decided 2026-11-28.
+
+### 4.1 What is replaced, what stays guest code
+
+D3D splits into code that only keeps state in guest memory and code that talks to the GPU (command buffer, ring, fences,
+EDRAM). Only the second kind is replaced; the first stays recompiled guest code, so the guest objects keep exactly the
+layout the animation and the rest of D3D expect, and nothing of it has to be rewritten per XDK build.
+- **Stays guest code**: creators of textures, surfaces, buffers, declarations and shaders (they allocate physical memory and
+  fill headers and fetch constants), `Lock`/`Unlock`, `GetLevelAddress`, every `Set*` (they write shadows and dirty bits in the
+  device struct, like the 130 inlined stores of "Inlined D3D"), `Get*`, `Release`.
+- **Native (replaces the guest body)**: the consumers. `Clear`, `DrawVertices`, `DrawIndexedVertices`, `DrawVerticesUP`,
+  `Resolve`, `BeginTiling`, `EndTiling`, `Device_SyncPresent`, `Swap`, `PersistDisplay`, `Device_FinishFrame`, and the waits
+  `BlockUntilFence` `0x98030058` and `BlockUntilIdle` `0x980316E8` (return at once: native work is complete when a native call
+  returns). `Direct3D_CreateDevice` stays guest code (it builds the device struct) but is wrapped: after it returns, the
+  native device is created.
+- **Wrapped (guest body runs, then a native hook records)**: `CreateVertexShader`/`CreatePixelShader` (shader object →
+  container address → `S<n>`), `CreateVertexDeclaration` (object → its elements, copied), the internal render-target setter
+  `0x98024948` and `SetDepthStencilSurface` (current colour and depth surfaces, logged: settles the open point of "Frame
+  anatomy"), `SetStreamSource`, `SetIndices`, `SetVertexDeclaration`, `SetVertexShader`/`SetPixelShader`, `SetTexture`
+  (bindings by object, so the native side needs no struct offset for them).
+- **Read from the device struct at each draw**: VS/PS float constants (`dev+0x780`, `dev+0x1780`, 256 big-endian float4 each),
+  fetch constants (`dev+0x480 + 24*slot`: textures, with the sampler bits the animation pokes), render-state shadows. Those
+  shadows are Xenos register values (formats in Xenia's `register_file`/`xenos.h`, read only): `RB_DEPTHCONTROL` `dev+0x2934`,
+  `RB_COLORCONTROL` (alpha test) `dev+0x293C`, `PA_SU_SC_MODE_CNTL` (cull) `dev+0x2948`, `RB_BLENDCONTROL` `dev+0x2FF8`/`+0x2FFC`,
+  colour mask, and the viewport/window-offset/scissor shadows (`PA_CL_VPORT_*`, `PA_SC_WINDOW_*`: offsets to find from D3D's
+  `SetViewport` and from the draw-time flush, logged at the first draws; no viewport call runs, yet passes of 320x180 and
+  128x128 exist, so the default viewport D3D derives must be learnt, not guessed).
+- **No PM4 is written any more** (all writers replaced). The native layer keeps D3D's fence bookkeeping coherent itself: after
+  each native call that would have inserted a fence it stores the next fence number (`*(dev+0x2B1C)`) in the mailbox
+  (`*(dev+0x2B10)`), and clears the in-flight count (`dev+0x2B90`). `crates/kernel/src/gpu.rs` (ring follower, idle GPU) is
+  deleted; the `Vd*` ring functions become stubs; the vblank callback thread stays (harmless). At `Swap` the native side checks
+  that `CP_RB_WPTR` has not moved and reports it once if guest code still submitted something.
+
+All offsets and addresses above belong to D3D build 17559; they live in one table (`crates/gpu/src/d3d17559.rs`), the only
+per-build part. Another build (dash, FC3) gets its own table, found by signature later.
+
+### 4.2 Mechanism
+
+- One shim table in `tools/run` defines every `f_<addr>` of the 57 entry points and of the internals above (symbol
+  interposition, as `probes.rs`): per entry, `Guest` (forward to the module body), `Wrap(hook)` or `Native(fn)`. The step 5.2
+  trace is folded into it (trace before and after whatever runs), so the two never define the same symbol twice.
+- `crates/gpu` (Rust, `ash` 0.38, `winit` 0.30, `png`): no knowledge of the module; functions take the `PPCContext` and the
+  build table. All Vulkan work runs on the guest thread that calls D3D (one thread here). The window and its event loop live on
+  the launcher's main thread; the surface is created from its raw handle and handed over. `--headless` renders without a
+  window or swapchain (tests, frame dumps).
+- Shaders: `run` writes `cache/<xex sha1>/shaders/` with the step 5.3 tool (same cache rule as the `.so`), and `crates/gpu`
+  loads `S<n>.spv` and `S<n>.meta` at device creation. A shader object maps to `S<n>` through its container address.
+
+### 4.3 Rendering model
+
+- **Surfaces and textures** are Vulkan images keyed by guest object address, created on first use from the header (size,
+  format from fetch-constant dword 1). The "EDRAM" is the image of the current colour surface (and depth surface).
+- **Draw**: vertex data read from guest memory (VB address from its header, or the `DrawVerticesUP` pointer) for the range the
+  draw uses, byte-swapped by element type (32-bit words for float and `D3DCOLOR` elements, 16-bit for 16-bit indices), copied
+  into a per-frame host-visible ring buffer. Vertex input: one binding per stream (stride from `SetStreamSource`), one attribute
+  per `vfetch` location of the `.meta`, its format from the declaration element with the same usage/usage index. Primitive
+  types: list, strip, fan as in Vulkan; quad list and rect list rewritten to an indexed triangle list.
+- **Pipelines** cached by (VS, PS, vertex layout, topology, blend, depth, cull, colour mask, target formats, samples).
+  Dynamic viewport and scissor. Viewport: from the shadow registers; Y flipped with a negative height (Vulkan core), D3D depth
+  range kept; the half-pixel offset question (Xenos pixel centres) is settled on the blur passes, against the video.
+- **Constants**: the two 4 KiB blocks byte-swapped into a per-draw slice of a uniform ring (bindings of `shaders.md` §5).
+  **Textures**: resolve outputs are already images; CPU-filled textures (linear, from `GetLevelAddress`) are uploaded from guest
+  memory on first bind and again when a hash of their bytes changes; samplers from fetch-constant dwords 0 and 3 (filters,
+  address modes), cached.
+- **Clear**: colour/depth/stencil by flags, on the current surfaces (or rects). **Resolve**: copy of the source rectangle (NULL:
+  the destination's extent) of the current colour surface into the destination texture's image, MSAA resolved, optional clear
+  afterwards by flags. **Tiling**: tiles are a hardware limit, not a semantic. Between `BeginTiling` and `EndTiling` the native
+  side renders once into a 1280x720 colour+depth pair (cleared as `BeginTiling` asks), and `EndTiling` resolves it into the
+  destination texture.
+- **Swap**: blit the front-buffer texture to the swapchain image, present with FIFO (the vertical blank paces the animation;
+  today it runs at 950 fps). `PersistDisplay`: keep the last image (nothing reads it before the dashboard).
+- MSAA: 1x first; the surfaces' 2x after the first correct frame (resolve becomes `vkCmdResolveImage`).
+- Validation layers on in debug builds (`WN_VK_VALIDATION=1` forces them).
+
+### 4.4 Validation
+
+- `--dump-frames <dir> --dump-at <ms,...>` (or frame numbers) writes the front buffer as PNG at those swaps; headless works.
+- Oracle: a public recording of the real boot animation (fetched with `yt-dlp` into `cache/`, never committed), frames
+  extracted with `ffmpeg` at the same times from the first frame (4.5 s and 10 s landmarks), compared by eye side by side.
+  Done when the sequence matches in shapes, colours and timing; differences are listed in §6.
+
+### 4.5 Batches (Sonnet agents, Opus review after each)
+
+1. Shim table (trace folded in), `crates/gpu` skeleton: instance, device, window or headless, `Swap` presenting the
+   front-buffer image cleared to a colour, fence bookkeeping, waits replaced, `gpu.rs` deleted, frame dump. `Start` still
+   returns, the animation paced at 60 Hz.
+2. Wrappers and resources: shaders loaded, declarations, bindings, surfaces and textures as images, uploads; logs of the RT
+   setter and the viewport shadows at the first draws.
+3. Draws and state: pipelines, vertex and constant upload, `Clear`. First geometry on screen.
+4. `Resolve`, tiling, `Swap` of the real front buffer, `PersistDisplay`. Whole animation; comparison with the video.
+5. MSAA 2x, half-pixel and remaining differences.
 
 ## 5. Audio
 
