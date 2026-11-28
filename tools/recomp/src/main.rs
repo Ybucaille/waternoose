@@ -1,7 +1,9 @@
-//! `recomp <module.xex> [--report] [--out <dir>] [--module <name>] [--only <hexaddr>...]`
+//! `recomp <module.xex> [--report] [--out <dir>] [--module <name>] [--only <hexaddr>...] [--shaders <dir>]`
 //!
 //! `--report` prints analysis statistics. `--out` writes C files for the
-//! whole module, or only for the functions listed after `--only`.
+//! whole module, or only for the functions listed after `--only`. `--shaders`
+//! writes one `S<n>.txt` (container, constant table, disassembly) per Xenos
+//! shader container found in the image.
 
 use recomp::analyse::{SEED_CODE, SEED_DATA, SEED_ENTRY, SEED_EXPORT, SEED_EXTRA, SEED_PDATA, SEED_SWEEP, SEED_TAIL};
 use recomp::{analyse, codegen, Image, Stats};
@@ -9,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: recomp <module.xex> [--report] [--out <dir>] [--module <name>] [--only <hexaddr>...]");
+    eprintln!("usage: recomp <module.xex> [--report] [--out <dir>] [--module <name>] [--only <hexaddr>...] [--shaders <dir>]");
     ExitCode::from(2)
 }
 
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
     let Some(path) = args.next() else { return usage() };
     let (mut report, mut out, mut only) = (false, None::<PathBuf>, Vec::<u32>::new());
     let mut module = None::<String>;
+    let mut shaders = None::<PathBuf>;
     let mut in_only = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -34,6 +37,10 @@ fn main() -> ExitCode {
                 let Some(m) = args.next() else { return usage() };
                 (module, in_only) = (Some(m), false);
             }
+            "--shaders" => {
+                let Some(d) = args.next() else { return usage() };
+                (shaders, in_only) = (Some(d.into()), false);
+            }
             "--only" => in_only = true,
             s if in_only => match parse_hex(s) {
                 Some(v) => only.push(v),
@@ -42,7 +49,7 @@ fn main() -> ExitCode {
             _ => return usage(),
         }
     }
-    if !report && out.is_none() {
+    if !report && out.is_none() && shaders.is_none() {
         return usage();
     }
     let bytes = match std::fs::read(&path) {
@@ -64,6 +71,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(dir) = &shaders {
+        if let Err(e) = write_shaders(&img, dir) {
+            eprintln!("shaders: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if !report && out.is_none() {
+        return ExitCode::SUCCESS;
+    }
     let an = analyse(&img, &only);
     if report {
         print_report(&img, &an);
@@ -99,6 +115,68 @@ fn main() -> ExitCode {
         println!("wrote {} files, {} functions, {} instructions to {}", files.len(), funcs.len(), stats.insns, dir.display());
     }
     ExitCode::SUCCESS
+}
+
+/// Writes `S<n>.txt` for every shader container of the image (n = index by
+/// address) and prints a one-line summary of each. Fails if any of them does not parse or decode.
+fn write_shaders(img: &Image, dir: &std::path::Path) -> Result<(), String> {
+    use std::fmt::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut failed = 0;
+    for (n, addr) in xenos::container::find(&img.data, img.base).into_iter().enumerate() {
+        let bytes = &img.data[(addr - img.base) as usize..];
+        let parsed = xenos::container::parse(bytes).map_err(|e| e.to_string()).and_then(|c| {
+            let p = xenos::ucode::Program::decode(&c.ucode, c.kind).map_err(|e| e.to_string())?;
+            Ok((c, p))
+        });
+        let (c, p) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("S{n} {addr:#010x}: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let mut t = String::new();
+        let _ = writeln!(t, "// S{n}: {} container at {addr:#010x}, {:#x} bytes", c.kind.name(), c.size());
+        let _ = writeln!(t, "// header: {:x?}", c.header);
+        let _ = writeln!(t, "// ctab: creator {:?}, target {}, version {:#x}, flags {:#x}", c.ctab.creator, c.ctab.target, c.ctab.version, c.ctab.flags);
+        for k in &c.ctab.constants {
+            let _ = writeln!(
+                t,
+                "//   {}{}..{} {} ({} {}x{}, {} element(s))",
+                k.set.prefix(),
+                k.index,
+                u32::from(k.index) + u32::from(k.count.max(1)) - 1,
+                k.name,
+                k.ty.class_name(),
+                k.ty.rows,
+                k.ty.columns,
+                k.ty.elements
+            );
+        }
+        if let Some(s) = &c.state {
+            let _ = writeln!(t, "// state block: mask {:#x}, flags {:#x}, data {:x?}", s.mask, s.flags, s.data);
+        }
+        let _ = writeln!(t, "// info block: {:x?}", c.info);
+        for (i, v) in c.literals.chunks(4).enumerate() {
+            let f: Vec<f32> = v.iter().map(|&w| f32::from_bits(w)).collect();
+            let _ = writeln!(t, "// literal {i}: {f:?}");
+        }
+        let _ = writeln!(t, "// microcode: {} words, {} instructions, {} control-flow instructions", c.ucode.len(), p.instruction_count(), p.cf.len());
+        let _ = writeln!(t);
+        t.push_str(&xenos::disasm::disassemble(&p, Some(&c.ctab)));
+        let path = dir.join(format!("S{n}.txt"));
+        std::fs::write(&path, t).map_err(|e| format!("{}: {e}", path.display()))?;
+        let f = p.features();
+        let kinds: Vec<String> = f.cf_kinds.iter().map(|(k, v)| format!("{k}x{v}")).collect();
+        let special: Vec<&str> = f.special.iter().map(String::as_str).collect();
+        println!("S{n} {addr:#010x} {} {} instr, cf [{}], special [{}]", c.kind.name(), p.instruction_count(), kinds.join(" "), special.join(" "));
+    }
+    if failed > 0 {
+        return Err(format!("{failed} container(s) failed"));
+    }
+    Ok(())
 }
 
 fn print_report(img: &Image, an: &recomp::Analysis) {

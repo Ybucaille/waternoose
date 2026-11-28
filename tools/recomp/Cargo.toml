@@ -13,3 +13,4 @@ path = "src/main.rs"
 
 [dependencies]
 recomp = { path = "../../crates/recomp" }
+xenos = { path = "../../crates/xenos" }

@@ -1,0 +1,11 @@
+[package]
+name = "xenos"
+description = "Xenos (Xbox 360 GPU) shader container, constant table, microcode decoder and disassembler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+recomp = { path = "../recomp" }
