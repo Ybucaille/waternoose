@@ -1,0 +1,7 @@
+/target
+# Never commit console or game files
+/dumps
+/cache
+*.iso
+*.xex
+*.bin
