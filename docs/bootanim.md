@@ -177,7 +177,8 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    D3D-internal calls are counted apart. Frame = span between two `Swap` calls. The first 3 frames plus the frames named by
    `--trace-frame` go to `cache/trace-d3d.log` (gitignored, about 0.7 MB for 4 frames); the per-entry totals print at exit.
    Result: appendix, "Frame anatomy", "Inlined D3D".
-3. Shader recompiler for the 17 shaders.
+3. Shader recompiler for the 17 shaders. **Done (2026-11-28)**, see `shaders.md`: `crates/xenos`,
+   `recomp-cli <xex> --shaders <dir>` writes disassembly, GLSL, SPIR-V and `.meta` per shader; all 17 pass `spirv-val`.
 4. Native D3D on Vulkan, window; first frame on screen. Validation: frames compared with a public
    recording of the real boot animation (timings 4.5 s / 10 s as landmarks).
 5. Audio (§5); sound in sync with the picture.
