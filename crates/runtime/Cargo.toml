@@ -1,0 +1,11 @@
+[package]
+name = "runtime"
+description = "Runtime of recompiled Xbox 360 modules: guest memory, threads, rt_* entry points"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"

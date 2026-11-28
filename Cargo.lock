@@ -164,6 +164,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "runtime",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,6 +369,25 @@ dependencies = [
  "spki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "run"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "libc",
+ "recomp",
+ "runtime",
+ "sha1",
+ "xex",
+]
+
+[[package]]
+name = "runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

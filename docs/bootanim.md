@@ -108,6 +108,70 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
 
 1. Runtime, loader, `.so` build, kernel surface of §3 with `Vd*` stubs; D3D left in guest form with its
    ring buffer pointed at plain memory. Done when the main loop runs and `Start` returns after ~8 s.
+   **Done (2026-11-28).** Run: `cargo run -p run -- 'dumps/extracted/17559/$flash_bootanim.xex' bootanim`
+   (a direct XEX path; update packages come later). The first run recompiles and builds
+   `cache/<xex sha1>/bootanim.so` (about 15 s with two clang jobs; `--rebuild` forces it, a change of
+   `ppc.h` invalidates it). Result: `Start` returns `r3 = 0` after 10.6 s of wall time, about 10 600 `Update` and
+   `Render` calls, the sum of the `dt` passed to `Update` is 10.50 s (the animation runs unthrottled,
+   about 950 frames per second: nothing paces `Swap` to the vertical blank yet, only the timeline is
+   in real time). 71 exports are called (about 500 000 calls, mostly `KeGetCurrentProcessType`, spin locks,
+   IRQL raises and critical sections), no `rt_import_missing`, no `rt_unimplemented`.
+   Debug aids: `WN_KTRACE=1` logs every kernel call with its arguments, `WN_GPUDEBUG=1` the PM4 packets,
+   `WN_TIMEOUT=<s>` (default 120) prints every guest thread's recompiled call chain when `Start` does
+   not return, `WN_READY_AFTER_MS` (default 500) delays the XAM "ready" call below.
+   - **Code.** `crates/runtime` (memory with the 360 physical views, range allocators, indirect tables,
+     guest threads, `rt_*`, fault handler that reports the guest address), `crates/kernel` (the 104
+     imports and 10 variables, one `xboxkrnl_<ordinal>` per import through the `exports!` / `stubs!`
+     macros, call counters and `WN_KTRACE`; ordinal names for messages are generated at build time from the
+     fetched Xenia table, never committed), `tools/run` (module build, loader, XAM role, probes on the main
+     loop). The launcher is linked with `-rdynamic`; the module is built with default symbol
+     interposition, so `tools/run/src/probes.rs` can count `Update`/`Render` by defining the same
+     `f_<addr>` symbols (default interposition also costs a PLT call per guest call: to be revisited
+     with `-fno-semantic-interposition` once the probes go away). `xex` gained the resource table
+     (header `0x2FF`) for `XexGetModuleSection`.
+   - **XAM role.** `Start(r3 = module handle block, r4 = 0)` on a guest thread. Export #2 takes one
+     argument: `#2(0)` sets `0x98077761` ("the dashboard is ready, you may end"), `#2(non-zero)` sets
+     `0x98077760` (stop now). `Update` returns false (after `0x9800E6F0` shutdown, `VdPersistDisplay`)
+     only when the timeline has passed its end mark (10 s) **and** `0x98077761` or `0x98077760` is set,
+     so the launcher plays XAM and calls `#2(0)` 500 ms after `Start`; without it the animation loops
+     (replaying the sound) for ever. The `Start` return value is 0. Export #3 is not used yet.
+   - **Findings, in the order they bit.** (a) The audio engine indexes per-CPU tables with
+     `PCR + 0x10C` (current CPU, 0..5): `KeSetAffinityThread` must change it (`0x20` = CPU 5) and
+     `ExCreateThread` takes it from `flags >> 24`, else the render-driver thread dereferences null.
+     (b) The 4 KiB physical view at `0xE0000000` starts at physical `0x1000`:
+     `MmGetPhysicalAddress(0xE0012000)` is `0x13000`, which is also what D3D computes inline for GPU
+     addresses (`(addr >> 20 + 512) & 0x1000`), so the memfd is mapped at that offset for that view.
+     (c) D3D reads `KTHREAD + 0x58` (of the thread behind `r13 + 0x100`) as a millisecond clock for its
+     5 s GPU-hang timeout; it is refreshed every millisecond for every guest thread.
+     (d) D3D needs the vertical blank: `VdSetGraphicsInterruptCallback`'s callback must be called as
+     `cb(0, context)` at 60 Hz with `D1MODE_VBLANK_STATUS` (`0x7FC86544`) bit 0 set; its handler performs
+     the queued swaps. A kernel thread does that.
+     (e) **What D3D waited on.** The GPU register window `0x7FC80000` and the XMA window `0x7FEA0000` are
+     plain memory (D3D writes `CP_RB_WPTR` at `+0x714`, the swap scanout address at `+0x6110`, and reads
+     the vblank status at `+0x6544`; nothing faulted). D3D (`Swap`, `0x980291F0`) then spins in
+     `BlockUntilFence` (`0x98030058` / spin loop `0x98021200`) for a fence the GPU "never wrote". The
+     primary ring is only a list of indirect-buffer packets (`0xC0013F00 addr size`) pointing into a 2 MiB
+     command buffer; fences are `EVENT_WRITE_SHD` writes to a mailbox at `*(dev + 0x2B10)` (word 0: fence,
+     word 1: command buffer position). `crates/kernel/src/gpu.rs` is therefore a small command
+     processor: a thread follows the ring from the read pointer to `CP_RB_WPTR`, executes only
+     `EVENT_WRITE_SHD` / `MEM_WRITE` (also inside indirect buffers), skips every other packet, and writes
+     the read pointer back through `VdEnableRingBufferRPtrWriteBack`'s address. No draw is interpreted
+     (about 2.8 million packets skipped over the run). That is not enough: D3D also waits for fences that
+     are in segments it never submits (the flush at the end of `Swap` finds nothing to kick, then waits
+     for the next fence number) and, at shutdown, `BlockUntilIdle` (`0x980316E8`) spins until
+     `*(dev + 0x2B90)` (an in-flight submission count that is only ever incremented) is zero. Both are
+     satisfied by playing an idle GPU: every millisecond the follower stores the device's next fence
+     number (`*(dev + 0x2B1C)`) in the mailbox and clears the counter (`dev` = `VdGlobalDevice`). D3D's
+     own recovery (a 5 s timeout, then a "GPU is hung" report and software fences) does the same, but too late; the
+     offsets belong to D3D build 17559 and disappear with the D3D replacement (step 4).
+     (f) The audio engine needs its render-driver client callback (`XAudioRegisterRenderDriverClient`)
+     called every 256 samples at 48 kHz (5.33 ms) from a kernel thread; the callback hands the engine
+     frames to produce and blocks until `XAudioSubmitRenderDriverFrame`. The XMA context is a small
+     physical block. No sound is produced yet (step 5).
+     (g) `ExTerminateThread` cannot unwind the recompiled call chain: the thread parks for good.
+   - **Open.** `XexGetProcedureAddress(0, 0x369)` is called once (the module handle is 0: probably a
+     kernel-module lookup); it fails and the animation does not care. The wall time is 10.6 s, not 8 s:
+     the 8 s of the plan is the sound, the timeline is 10 s. Frame pacing to the vertical blank is for step 4.
 2. Trace: temporary replacements that log arguments and call the guest body, for the 57 entry points,
    over the first frames. Name each entry point here; check for inlined D3D (§4).
 3. Shader recompiler for the 17 shaders.

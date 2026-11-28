@@ -1,0 +1,193 @@
+//! The `rt_*` entry points declared in `ppc.h`, called by recompiled code.
+
+use crate::ctx::PPCContext;
+use crate::{mem, module, thread};
+use std::ffi::{c_char, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Time base frequency of the Xenon (49.875 MHz).
+pub const TIMEBASE_HZ: u64 = 49_875_000;
+
+type Hook = fn();
+type Namer = fn(&str, u32) -> Option<String>;
+static FATAL_HOOK: OnceLock<Hook> = OnceLock::new();
+static IMPORT_NAMER: OnceLock<Namer> = OnceLock::new();
+static ABORTING: AtomicBool = AtomicBool::new(false);
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Sets the function run before the process exits on a fatal guest error (e.g. prints a summary).
+pub fn set_fatal_hook(h: Hook) {
+    let _ = FATAL_HOOK.set(h);
+}
+
+/// Sets the function that turns `(library, ordinal)` into an export name for messages.
+pub fn set_import_namer(n: Namer) {
+    let _ = IMPORT_NAMER.set(n);
+}
+
+/// Reports a fatal guest-side error and ends the process (exit status 70).
+pub fn fatal(msg: &str) -> ! {
+    if !ABORTING.swap(true, Ordering::SeqCst) {
+        let who = std::thread::current();
+        eprintln!("[waternoose] FATAL ({}): {msg}", who.name().unwrap_or("?"));
+        if let Some(h) = FATAL_HOOK.get() {
+            h();
+        }
+    }
+    // SAFETY: terminates the process without running destructors of other threads.
+    unsafe { libc::_exit(70) }
+}
+
+/// Elapsed time since the first call, in time base ticks.
+pub fn timebase() -> u64 {
+    let ns = START.get_or_init(Instant::now).elapsed().as_nanos();
+    (ns * u128::from(TIMEBASE_HZ) / 1_000_000_000) as u64
+}
+
+/// Calls the guest function at `addr` through the indirect tables.
+pub fn guest_call(c: &mut PPCContext, addr: u32) {
+    match module::lookup(addr) {
+        // SAFETY: registered functions are recompiled code or natives with the PPCFunc ABI.
+        Some(f) => unsafe { f(c) },
+        None => fatal(&format!("call to unknown guest address {addr:#010x} (not in any indirect table); lr={:#x}", c.lr)),
+    }
+}
+
+/// Calls `addr` with up to four arguments and returns `r3`.
+pub fn guest_call_args(c: &mut PPCContext, addr: u32, args: &[u32]) -> u32 {
+    for (i, a) in args.iter().enumerate() {
+        c.r[3 + i] = u64::from(*a);
+    }
+    guest_call(c, addr);
+    c.r[3] as u32
+}
+
+/// # Safety
+/// `c` is the calling thread's context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_call_indirect(c: *mut PPCContext, addr: u32) {
+    // SAFETY: recompiled code passes its live context.
+    guest_call(unsafe { &mut *c }, addr)
+}
+
+/// # Safety
+/// `library` is a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn rt_import_missing(c: *mut PPCContext, library: *const c_char, ordinal: u32) -> ! {
+    // SAFETY: generated thunks pass a string literal.
+    let lib = unsafe { CStr::from_ptr(library) }.to_string_lossy().into_owned();
+    let name = IMPORT_NAMER.get().and_then(|f| f(&lib, ordinal)).unwrap_or_else(|| "?".into());
+    // SAFETY: live context.
+    let lr = unsafe { (*c).lr };
+    fatal(&format!("rt_import_missing: {lib} ordinal {ordinal:#x} ({name}) is not implemented; called from lr={lr:#010x}"))
+}
+
+/// # Safety
+/// Live context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_unimplemented(_c: *mut PPCContext, addr: u32, word: u32) -> ! {
+    fatal(&format!("rt_unimplemented: instruction {word:#010x} at {addr:#010x}"))
+}
+
+/// # Safety
+/// Live context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_trap(_c: *mut PPCContext, addr: u32, kind: u32) {
+    fatal(&format!("rt_trap: trap instruction {kind:#010x} at {addr:#010x}"))
+}
+
+/// # Safety
+/// Live context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_syscall(_c: *mut PPCContext, addr: u32) {
+    fatal(&format!("rt_syscall: sc at {addr:#010x}"))
+}
+
+/// `mfmsr` reads the machine state; `mtmsr(d)` is ignored (guest code only uses it to mask interrupts
+/// around `lwarx`/`stwcx.` loops, and there are no interrupts here).
+///
+/// # Safety
+/// Live context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_privileged(c: *mut PPCContext, addr: u32, insn: u32) {
+    let xo = (insn >> 1) & 0x3ff;
+    let reg = ((insn >> 21) & 31) as usize;
+    if insn >> 26 == 31 && xo == 83 {
+        // SAFETY: live context.
+        unsafe { (*c).r[reg] = crate::ctx::MSR_DEFAULT };
+    } else if insn >> 26 == 31 && (xo == 146 || xo == 178) {
+        // nothing to do
+    } else {
+        fatal(&format!("rt_privileged: instruction {insn:#010x} at {addr:#010x}"))
+    }
+}
+
+/// # Safety
+/// Live context.
+#[no_mangle]
+pub unsafe extern "C" fn rt_mftb(_c: *mut PPCContext) -> u64 {
+    timebase()
+}
+
+extern "C" fn on_segv(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+    // SAFETY: called by the kernel with a valid siginfo.
+    let addr = unsafe { (*info).si_addr() } as usize;
+    let guest = addr.wrapping_sub(mem::GUEST_BASE);
+    let cur = thread::current();
+    backtrace();
+    if guest < mem::RESERVATION {
+        fatal(&format!("access fault at guest address {guest:#010x} (host {addr:#x}); thread blocks {cur:x?}"));
+    }
+    fatal(&format!("segmentation fault at host address {addr:#x}"));
+}
+
+/// Prints the host call chain with the recompiled function names (`f_<guest address>`).
+pub fn backtrace() {
+    let mut frames = [std::ptr::null_mut::<libc::c_void>(); 48];
+    // SAFETY: plain libc calls on a local buffer.
+    unsafe {
+        let n = libc::backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int);
+        for &f in &frames[..n as usize] {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            if libc::dladdr(f, &mut info) != 0 && !info.dli_sname.is_null() {
+                let name = CStr::from_ptr(info.dli_sname).to_string_lossy();
+                if name.starts_with("f_") || name.starts_with("xboxkrnl_") || name.starts_with("export_") {
+                    eprintln!("    at {name}");
+                }
+            }
+        }
+    }
+}
+
+/// Installs the SIGSEGV/SIGBUS handler that reports guest addresses.
+pub fn install_fault_handler() {
+    // SAFETY: standard sigaction with SA_SIGINFO.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_segv as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn on_dump(_sig: libc::c_int) {
+    eprintln!("--- stack of {} ---", std::thread::current().name().unwrap_or("?"));
+    backtrace();
+}
+
+/// Prints the recompiled call chain of every guest thread (used when a run stalls).
+pub fn dump_all_threads() {
+    // SAFETY: installs a handler, then signals each guest thread in turn.
+    unsafe {
+        libc::signal(libc::SIGUSR2, on_dump as *const () as usize);
+        let pid = libc::getpid();
+        for (tid, _) in thread::thread_ids() {
+            libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGUSR2);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+}

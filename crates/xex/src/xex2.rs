@@ -30,6 +30,7 @@ pub const RETAIL_KEY: [u8; 16] = [
 /// Development kit master key (all zero, `xe_xex2_devkit_key` in Xenia).
 pub const DEVKIT_KEY: [u8; 16] = [0; 16];
 
+const KEY_RESOURCE_INFO: u32 = 0x0000_02FF;
 const KEY_FILE_FORMAT: u32 = 0x0000_03FF;
 const KEY_ORIGINAL_BASE: u32 = 0x0001_0001;
 const KEY_ENTRY_POINT: u32 = 0x0001_0100;
@@ -121,6 +122,14 @@ pub struct ImportLibrary {
     pub records: Vec<u32>,
 }
 
+/// One named resource of the image (resource info header `0x2FF`): a guest address range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resource {
+    pub name: String,
+    pub address: u32,
+    pub size: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsInfo {
     pub slot_count: u32,
@@ -199,6 +208,7 @@ pub struct Xex<'a> {
     pub original_base_address: Option<u32>,
     pub image_base_address: Option<u32>,
     pub import_libraries: Vec<ImportLibrary>,
+    pub resources: Vec<Resource>,
     pub tls_info: Option<TlsInfo>,
     pub system_flags: Option<u32>,
     pub default_stack_size: Option<u32>,
@@ -262,6 +272,7 @@ impl<'a> Xex<'a> {
             original_base_address: None,
             image_base_address: None,
             import_libraries: Vec::new(),
+            resources: Vec::new(),
             tls_info: None,
             system_flags: None,
             default_stack_size: None,
@@ -358,6 +369,12 @@ impl<'a> Xex<'a> {
         }
         if let Some(b) = self.opt_sized(KEY_FILE_FORMAT, "file format info")? {
             self.file_format = Some(Self::parse_file_format(b)?);
+        }
+        if let Some(b) = self.opt_sized(KEY_RESOURCE_INFO, "resource info")? {
+            self.resources = b[4..]
+                .chunks_exact(16)
+                .map(|e| Resource { name: c_string(&e[..8]), address: be32(e, 8), size: be32(e, 12) })
+                .collect();
         }
         if let Some(b) = self.opt_sized(KEY_IMPORT_LIBRARIES, "import libraries")? {
             self.import_libraries = Self::parse_imports(b)?;

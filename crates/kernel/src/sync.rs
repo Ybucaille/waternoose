@@ -1,0 +1,478 @@
+//! Dispatcher objects, waits, critical sections, spin locks, IRQL and DPCs.
+//!
+//! Guest objects keep their state in guest memory (the guest initialises the headers itself); one
+//! kernel mutex plus one condition variable serialise every change, which keeps multi-object waits
+//! simple and correct. The `DISPATCHER_HEADER` type byte selects the behaviour: 0 notification
+//! event, 1 synchronisation event, 5 semaphore, 6 thread.
+
+use runtime::mem;
+use runtime::{rt, thread};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const STATUS_SUCCESS: u32 = 0;
+pub const STATUS_TIMEOUT: u32 = 0x102;
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+pub const STATUS_NOT_FOUND: u32 = 0xC000_0225;
+pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
+
+pub const T_NOTIFICATION_EVENT: u8 = 0;
+pub const T_SYNCHRONIZATION_EVENT: u8 = 1;
+pub const T_SEMAPHORE: u8 = 5;
+pub const T_THREAD: u8 = 6;
+
+/// Pseudo handle of the calling thread.
+pub const CURRENT_THREAD_HANDLE: u32 = 0xFFFF_FFFE;
+
+#[derive(Default)]
+pub struct State {
+    /// Handle -> guest address of the kernel object.
+    pub handles: HashMap<u32, u32>,
+    pub next_handle: u32,
+    /// Suspend counts of threads created suspended, keyed by KTHREAD address.
+    pub suspend: HashMap<u32, u32>,
+    /// DPCs waiting for the worker (guest address, arg1, arg2).
+    pub dpc_queue: VecDeque<(u32, u32, u32)>,
+    pub dpc_pending: std::collections::HashSet<u32>,
+    pub dpc_worker_started: bool,
+}
+
+static K: Mutex<Option<State>> = Mutex::new(None);
+pub static CV: Condvar = Condvar::new();
+
+pub struct Guard(MutexGuard<'static, Option<State>>);
+
+impl std::ops::Deref for Guard {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for Guard {
+    fn deref_mut(&mut self) -> &mut State {
+        self.0.as_mut().unwrap()
+    }
+}
+
+/// Takes the kernel lock.
+pub fn lock() -> Guard {
+    let mut g = K.lock().unwrap();
+    if g.is_none() {
+        *g = Some(State { next_handle: 0xF800_0100, ..Default::default() });
+    }
+    Guard(g)
+}
+
+pub fn notify() {
+    CV.notify_all();
+}
+
+/// Waits on the kernel condition variable.
+pub fn wait_cv(g: Guard, timeout: Option<Duration>) -> Guard {
+    match timeout {
+        None => Guard(CV.wait(g.0).unwrap()),
+        Some(d) => Guard(CV.wait_timeout(g.0, d).unwrap().0),
+    }
+}
+
+/// Registers an object and returns its handle.
+pub fn new_handle(g: &mut State, obj: u32) -> u32 {
+    let h = g.next_handle;
+    g.next_handle += 4;
+    g.handles.insert(h, obj);
+    h
+}
+
+/// Object behind a handle (or the current thread's pseudo handle).
+pub fn resolve(g: &State, handle: u32) -> Option<u32> {
+    if handle == CURRENT_THREAD_HANDLE {
+        return thread::current().map(|b| b.kthread);
+    }
+    g.handles.get(&handle).copied()
+}
+
+fn state_of(a: u32) -> i32 {
+    mem::r32(a + 4) as i32
+}
+
+fn set_state(a: u32, v: i32) {
+    mem::w32(a + 4, v as u32);
+}
+
+/// Initialises a dispatcher header at `a`.
+pub fn init_header(a: u32, kind: u8, state: i32) {
+    mem::w8(a, kind);
+    mem::w8(a + 2, 4);
+    set_state(a, state);
+    mem::w32(a + 8, a + 8);
+    mem::w32(a + 0xC, a + 8);
+}
+
+fn ready(a: u32) -> bool {
+    match mem::r8(a) & 0x7f {
+        T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
+        t => rt::fatal(&format!("wait on unsupported dispatcher object type {t} at {a:#010x}")),
+    }
+}
+
+fn consume(a: u32) {
+    match mem::r8(a) & 0x7f {
+        T_SYNCHRONIZATION_EVENT => set_state(a, 0),
+        T_SEMAPHORE => set_state(a, state_of(a) - 1),
+        _ => {}
+    }
+}
+
+/// Reads a guest `LARGE_INTEGER` timeout: null = infinite, negative = relative (100 ns units).
+pub fn read_timeout(ptr: u32) -> Option<Duration> {
+    if ptr == 0 {
+        return None;
+    }
+    let v = mem::r64(ptr) as i64;
+    if v < 0 {
+        Some(Duration::from_nanos(v.unsigned_abs().saturating_mul(100)))
+    } else {
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let now_ft = unix.as_nanos() as i64 / 100 + 116_444_736_000_000_000;
+        Some(Duration::from_nanos((v - now_ft).max(0) as u64 * 100))
+    }
+}
+
+/// Waits for `objs` (guest addresses); returns the NT status (`WAIT_0 + index` or timeout).
+pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let mut g = lock();
+    loop {
+        if all {
+            if objs.iter().all(|&o| ready(o)) {
+                objs.iter().for_each(|&o| consume(o));
+                return 0;
+            }
+        } else if let Some(i) = objs.iter().position(|&o| ready(o)) {
+            consume(objs[i]);
+            return i as u32;
+        }
+        match deadline {
+            None => g = wait_cv(g, None),
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    return STATUS_TIMEOUT;
+                }
+                g = wait_cv(g, Some(d - now));
+            }
+        }
+    }
+}
+
+fn current_kthread() -> u32 {
+    thread::current().map(|b| b.kthread).unwrap_or(1)
+}
+
+fn event_set(ev: u32) -> u32 {
+    let _g = lock();
+    let prev = state_of(ev);
+    set_state(ev, 1);
+    notify();
+    prev as u32
+}
+
+fn wait_single_handle(handle: u32, timeout_ptr: u32) -> u32 {
+    let obj = resolve(&lock(), handle);
+    match obj {
+        Some(o) => wait_objects(&[o], false, read_timeout(timeout_ptr)),
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+// ---- critical sections (X_RTL_CRITICAL_SECTION: header, lock_count +0x10, recursion +0x14, owner +0x18)
+
+fn cs_enter(cs: u32) {
+    let me = current_kthread();
+    let mut g = lock();
+    loop {
+        let owner = mem::r32(cs + 0x18);
+        if owner == 0 || owner == me {
+            mem::w32(cs + 0x18, me);
+            mem::w32(cs + 0x14, mem::r32(cs + 0x14) + 1);
+            mem::w32(cs + 0x10, mem::r32(cs + 0x10).wrapping_add(1));
+            return;
+        }
+        g = wait_cv(g, Some(Duration::from_millis(50)));
+    }
+}
+
+fn cs_leave(cs: u32) {
+    let _g = lock();
+    let rec = mem::r32(cs + 0x14).wrapping_sub(1);
+    mem::w32(cs + 0x14, rec);
+    mem::w32(cs + 0x10, mem::r32(cs + 0x10).wrapping_sub(1));
+    if rec == 0 {
+        mem::w32(cs + 0x18, 0);
+        notify();
+    }
+}
+
+// ---- spin locks: a guest word, 0 = free, otherwise the owner's KTHREAD
+
+fn spin_acquire(lock_addr: u32) {
+    let a = mem::atomic32(lock_addr);
+    let me = current_kthread().to_be();
+    let mut spins = 0u32;
+    while a.compare_exchange(0, me, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed).is_err() {
+        spins += 1;
+        if spins > 100 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn spin_release(lock_addr: u32) {
+    mem::atomic32(lock_addr).store(0, std::sync::atomic::Ordering::Release);
+}
+
+// ---- DPCs (KDPC: type +0, routine +0xC, context +0x10), run on a kernel worker thread
+
+fn dpc_worker_start() {
+    let blocks = thread::new_blocks(0x10000, 0);
+    thread::spawn("kernel-dpc", blocks, |ctx| loop {
+        let job = {
+            let mut g = lock();
+            loop {
+                if let Some(j) = g.dpc_queue.pop_front() {
+                    g.dpc_pending.remove(&j.0);
+                    break j;
+                }
+                g = wait_cv(g, None);
+            }
+        };
+        let (dpc, a1, a2) = job;
+        let (routine, context) = (mem::r32(dpc + 0xC), mem::r32(dpc + 0x10));
+        rt::guest_call_args(ctx, routine, &[dpc, context, a1, a2]);
+    })
+    .expect("dpc worker");
+}
+
+fn dpc_insert(dpc: u32, a1: u32, a2: u32) -> u32 {
+    let mut g = lock();
+    if !g.dpc_pending.insert(dpc) {
+        return 0;
+    }
+    g.dpc_queue.push_back((dpc, a1, a2));
+    let start = !g.dpc_worker_started;
+    g.dpc_worker_started = true;
+    drop(g);
+    if start {
+        dpc_worker_start();
+    }
+    notify();
+    1
+}
+
+crate::exports! { EXPORTS;
+    0x004d, xboxkrnl_004d, "KeAcquireSpinLockAtRaisedIrql", |c| spin_acquire(c.arg(3));
+    0x0089, xboxkrnl_0089, "KeReleaseSpinLockFromRaisedIrql", |c| spin_release(c.arg(3));
+    0x00b1, xboxkrnl_00b1, "KfAcquireSpinLock", |c| { spin_acquire(c.arg(3)); c.ret(0) };
+    0x00b4, xboxkrnl_00b4, "KfReleaseSpinLock", |c| spin_release(c.arg(3));
+    0x00b3, xboxkrnl_00b3, "KfLowerIrql", |_c| ();
+    0x0085, xboxkrnl_0085, "KeRaiseIrqlToDpcLevel", |c| c.ret(0);
+    0x005f, xboxkrnl_005f, "KeEnterCriticalRegion", |_c| ();
+    0x007d, xboxkrnl_007d, "KeLeaveCriticalRegion", |_c| ();
+    0x006f, xboxkrnl_006f, "KeInitializeDpc", |c| {
+        let d = c.arg(3);
+        mem::fill(d, 0, 0x28);
+        mem::w8(d, 19);
+        mem::w32(d + 0xC, c.arg(4));
+        mem::w32(d + 0x10, c.arg(5));
+    };
+    0x007b, xboxkrnl_007b, "KeInsertQueueDpc", |c| { let r = dpc_insert(c.arg(3), c.arg(4), c.arg(5)); c.ret(r) };
+    0x0074, xboxkrnl_0074, "KeInitializeSemaphore", |c| {
+        let s = c.arg(3);
+        init_header(s, T_SEMAPHORE, c.arg(4) as i32);
+        mem::w32(s + 0x10, c.arg(5));
+    };
+    0x0088, xboxkrnl_0088, "KeReleaseSemaphore", |c| {
+        let s = c.arg(3);
+        let _g = lock();
+        let prev = state_of(s);
+        let limit = mem::r32(s + 0x10) as i32;
+        let new = prev.saturating_add(c.arg(5) as i32);
+        if new > limit {
+            c.ret(STATUS_SEMAPHORE_LIMIT_EXCEEDED);
+        } else {
+            set_state(s, new);
+            notify();
+            c.ret(prev as u32);
+        }
+    };
+    0x008f, xboxkrnl_008f, "KeResetEvent", |c| {
+        let _g = lock();
+        let prev = state_of(c.arg(3));
+        set_state(c.arg(3), 0);
+        c.ret(prev as u32);
+    };
+    0x009d, xboxkrnl_009d, "KeSetEvent", |c| { let r = event_set(c.arg(3)); c.ret(r) };
+    0x00d1, xboxkrnl_00d1, "NtCreateEvent", |c| {
+        let kind = if c.arg(5) == 0 { T_NOTIFICATION_EVENT } else { T_SYNCHRONIZATION_EVENT };
+        let ev = mem::sys_alloc(0x10, 16);
+        init_header(ev, kind, (c.arg(6) != 0) as i32);
+        let mut g = lock();
+        let h = new_handle(&mut g, ev);
+        if c.arg(3) != 0 {
+            mem::w32(c.arg(3), h);
+        }
+        c.ret(STATUS_SUCCESS);
+    };
+    0x00b0, xboxkrnl_00b0, "KeWaitForSingleObject", |c| {
+        let r = wait_objects(&[c.arg(3)], false, read_timeout(c.arg(7)));
+        c.ret(r);
+    };
+    0x00fd, xboxkrnl_00fd, "NtWaitForSingleObjectEx", |c| {
+        let r = wait_single_handle(c.arg(3), c.arg(6));
+        c.ret(r);
+    };
+    0x00af, xboxkrnl_00af, "KeWaitForMultipleObjects", |c| {
+        let n = c.arg(3) as usize;
+        let objs: Vec<u32> = (0..n).map(|i| mem::r32(c.arg(4) + 4 * i as u32)).collect();
+        let r = wait_objects(&objs, c.arg(5) == 0, read_timeout(c.arg(9)));
+        c.ret(r);
+    };
+    0x005a, xboxkrnl_005a, "KeDelayExecutionThread", |c| {
+        if let Some(d) = read_timeout(c.arg(5)) {
+            std::thread::sleep(d);
+        }
+        c.ret(STATUS_SUCCESS);
+    };
+    0x0125, xboxkrnl_0125, "RtlEnterCriticalSection", |c| cs_enter(c.arg(3));
+    0x0130, xboxkrnl_0130, "RtlLeaveCriticalSection", |c| cs_leave(c.arg(3));
+    0x012e, xboxkrnl_012e, "RtlInitializeCriticalSection", |c| {
+        let cs = c.arg(3);
+        mem::fill(cs, 0, 0x1C);
+        mem::w8(cs, 1);
+        mem::w32(cs + 0x10, 0xFFFF_FFFF);
+        c.ret(STATUS_SUCCESS);
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtime::PPCContext;
+
+    fn setup() {
+        mem::init().unwrap();
+    }
+
+    #[test]
+    fn event_wait_and_timeout() {
+        setup();
+        let ev = mem::sys_alloc(0x10, 16);
+        init_header(ev, T_SYNCHRONIZATION_EVENT, 0);
+        assert_eq!(wait_objects(&[ev], false, Some(Duration::from_millis(5))), STATUS_TIMEOUT);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            event_set(ev);
+        });
+        assert_eq!(wait_objects(&[ev], false, Some(Duration::from_secs(5))), 0);
+        t.join().unwrap();
+        // a synchronisation event is consumed by the wait
+        assert_eq!(wait_objects(&[ev], false, Some(Duration::ZERO)), STATUS_TIMEOUT);
+    }
+
+    #[test]
+    fn notification_event_stays_signaled_and_wait_all() {
+        setup();
+        let a = mem::sys_alloc(0x10, 16);
+        let b = mem::sys_alloc(0x10, 16);
+        init_header(a, T_NOTIFICATION_EVENT, 1);
+        init_header(b, T_SYNCHRONIZATION_EVENT, 0);
+        assert_eq!(wait_objects(&[a], false, Some(Duration::ZERO)), 0);
+        assert_eq!(wait_objects(&[a], false, Some(Duration::ZERO)), 0);
+        assert_eq!(wait_objects(&[a, b], true, Some(Duration::ZERO)), STATUS_TIMEOUT);
+        event_set(b);
+        assert_eq!(wait_objects(&[b, a], false, Some(Duration::ZERO)), 0);
+    }
+
+    #[test]
+    fn semaphore_counts() {
+        setup();
+        let s = mem::sys_alloc(0x20, 16);
+        let mut c = PPCContext::new();
+        c.r[3] = s as u64;
+        c.r[4] = 1;
+        c.r[5] = 2;
+        xboxkrnl_0074(&mut *c);
+        assert_eq!(wait_objects(&[s], false, Some(Duration::ZERO)), 0);
+        assert_eq!(wait_objects(&[s], false, Some(Duration::ZERO)), STATUS_TIMEOUT);
+        c.r[3] = s as u64;
+        c.r[4] = 0;
+        c.r[5] = 3;
+        xboxkrnl_0088(&mut *c);
+        assert_eq!(c.r[3] as u32, STATUS_SEMAPHORE_LIMIT_EXCEEDED);
+        c.r[3] = s as u64;
+        c.r[5] = 2;
+        xboxkrnl_0088(&mut *c);
+        assert_eq!(c.r[3], 0);
+        assert_eq!(wait_objects(&[s], false, Some(Duration::ZERO)), 0);
+    }
+
+    #[test]
+    fn critical_section_excludes_threads() {
+        setup();
+        let cs = mem::sys_alloc(0x20, 16);
+        let mut c = PPCContext::new();
+        c.r[3] = cs as u64;
+        xboxkrnl_012e(&mut *c);
+        let blocks = thread::new_blocks(0x10000, 0);
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut hs = vec![];
+        for _ in 0..3 {
+            let counter = counter.clone();
+            let b = thread::new_blocks(0x10000, 0);
+            hs.push(
+                thread::spawn("t", b, move |_| {
+                    for _ in 0..200 {
+                        cs_enter(cs);
+                        cs_enter(cs);
+                        let v = counter.load(std::sync::atomic::Ordering::Relaxed);
+                        std::hint::black_box(());
+                        counter.store(v + 1, std::sync::atomic::Ordering::Relaxed);
+                        cs_leave(cs);
+                        cs_leave(cs);
+                    }
+                })
+                .unwrap(),
+            );
+        }
+        let _ = blocks;
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 600);
+        assert_eq!(mem::r32(cs + 0x18), 0);
+        assert_eq!(mem::r32(cs + 0x10), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn spin_lock_roundtrip() {
+        setup();
+        let l = mem::sys_alloc(4, 4);
+        spin_acquire(l);
+        assert_ne!(mem::r32(l), 0);
+        spin_release(l);
+        assert_eq!(mem::r32(l), 0);
+    }
+
+    #[test]
+    fn timeouts() {
+        setup();
+        let p = mem::sys_alloc(8, 8);
+        mem::w64(p, (-10_000i64) as u64); // 1 ms
+        assert_eq!(read_timeout(p), Some(Duration::from_millis(1)));
+        assert_eq!(read_timeout(0), None);
+    }
+}

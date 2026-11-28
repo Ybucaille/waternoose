@@ -1,0 +1,165 @@
+//! `run <module.xex> [bootanim] [--rebuild]`: recompiles the module (cached), loads it and plays
+//! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread.
+
+mod modbuild;
+mod probes;
+
+use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
+use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use xex::xex2::Xex;
+
+fn usage() -> std::process::ExitCode {
+    eprintln!("usage: run <module.xex> [bootanim] [--rebuild]");
+    std::process::ExitCode::from(2)
+}
+
+fn fail(msg: &str) -> std::process::ExitCode {
+    eprintln!("run: {msg}");
+    std::process::ExitCode::FAILURE
+}
+
+fn main() -> std::process::ExitCode {
+    let mut path = None;
+    let mut role = String::from("bootanim");
+    let mut rebuild = false;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--rebuild" => rebuild = true,
+            s if path.is_none() => path = Some(s.to_string()),
+            s => role = s.to_string(),
+        }
+    }
+    let Some(path) = path else { return usage() };
+    if role != "bootanim" {
+        return fail("only the `bootanim` role exists");
+    }
+    // Keep the kernel exports linked into the executable.
+    if kernel::link_anchor() == 0 {
+        return fail("no kernel exports");
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("{path}: {e}")),
+    };
+    let x = match Xex::parse(&bytes) {
+        Ok(x) => x,
+        Err(e) => return fail(&format!("{path}: {e}")),
+    };
+    let img = match recomp::Image::from_xex(&bytes) {
+        Ok(i) => i,
+        Err(e) => return fail(&e),
+    };
+    let module_name = img.module.clone();
+    let so = match modbuild::ensure(&bytes, &module_name, rebuild) {
+        Ok(p) => p,
+        Err(e) => return fail(&e),
+    };
+
+    if let Err(e) = kernel::init() {
+        return fail(&e);
+    }
+    let size = x.security.image_size.max(img.data.len() as u32);
+    mem::map_image(img.base, size, &img.data);
+    if let Some(t) = x.tls_info {
+        thread::set_tls_template(thread::TlsTemplate {
+            raw_address: t.raw_data_address,
+            raw_size: t.raw_data_size,
+            data_size: t.data_size,
+            slot_count: t.slot_count,
+        });
+    }
+
+    // SAFETY: loading the module we just built; its constructors are trivial.
+    let lib = unsafe {
+        let p = CString::new(so.to_str().unwrap()).unwrap();
+        libc::dlopen(p.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
+    };
+    if lib.is_null() {
+        // SAFETY: dlerror returns a valid string after a failure.
+        let e = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+        return fail(&format!("dlopen {}: {e}", so.display()));
+    }
+    probes::MODULE.store(lib as usize, Ordering::Relaxed);
+    let sym = |name: String| -> *const c_void {
+        let c = CString::new(name).unwrap();
+        // SAFETY: valid handle and symbol name.
+        unsafe { libc::dlsym(lib, c.as_ptr()) }
+    };
+    let table = sym(format!("{module_name}_function_table")).cast::<PPCFuncEntry>();
+    let slots = sym(format!("{module_name}_import_slots")).cast::<PPCImportSlot>();
+    if table.is_null() || slots.is_null() {
+        return fail("module tables not found in the shared object");
+    }
+    // SAFETY: tables emitted by the recompiler, zero-terminated.
+    let n = unsafe { module::register_functions(img.base, img.base + size, table) };
+    eprintln!("[run] {n} functions registered");
+    let (mut fns, mut vars) = (0, 0);
+    // SAFETY: as above.
+    unsafe {
+        let mut p = slots;
+        while (*p).slot != 0 {
+            let s = &*p;
+            let lib_name = CStr::from_ptr(s.library).to_string_lossy();
+            if s.thunk != 0 {
+                mem::w32(s.slot, s.thunk);
+                fns += 1;
+            } else {
+                match kernel::variable_address(&lib_name, s.ordinal) {
+                    Some(a) => mem::w32(s.slot, a),
+                    None => return fail(&format!("kernel variable {lib_name} ordinal {:#x} is not provided", s.ordinal)),
+                }
+                vars += 1;
+            }
+            p = p.add(1);
+        }
+    }
+    eprintln!("[run] import slots: {fns} functions, {vars} variables");
+
+    let resources = x.resources.iter().map(|r| (r.name.clone(), r.address, r.size)).collect();
+    let handle = kernel::modules::register(&module_name, img.base, resources, img.exports.iter().map(|&(o, a)| (o, a)).collect());
+    let Some(&(_, start)) = img.exports.iter().find(|e| e.0 == 1) else { return fail("module has no export #1") };
+    eprintln!("[run] calling export #1 Start({handle:#x}, 0) at {start:#010x}");
+
+    let blocks = thread::new_blocks(x.default_stack_size.unwrap_or(0x100000).max(0x100000), start);
+    let (tx, rx) = mpsc::channel();
+    let t0 = Instant::now();
+    thread::spawn("xam-start", blocks, move |ctx| {
+        ctx.r[3] = u64::from(handle);
+        ctx.r[4] = 0;
+        rt::guest_call(ctx, start);
+        let _ = tx.send(ctx.r[3] as u32);
+    })
+    .expect("spawn");
+    // XAM role, second half: once the dashboard is ready XAM calls export #2 with 0, which lets the
+    // animation end at the end of its timeline (a non-zero argument stops it immediately).
+    if let Some(&(_, ready)) = img.exports.iter().find(|e| e.0 == 2) {
+        let after_ms = std::env::var("WN_READY_AFTER_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(500u64);
+        let b = thread::new_blocks(0x10000, ready);
+        thread::spawn("xam-ready", b, move |ctx| {
+            std::thread::sleep(Duration::from_millis(after_ms));
+            eprintln!("[run] XAM: dashboard ready, calling export #2(0) at {ready:#010x}");
+            ctx.r[3] = 0;
+            rt::guest_call(ctx, ready);
+        })
+        .expect("spawn");
+    }
+    let limit = std::env::var("WN_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(120u64);
+    let code = match rx.recv_timeout(Duration::from_secs(limit)) {
+        Ok(r3) => {
+            eprintln!("[run] Start returned r3={r3:#x} after {:.3} s of wall time", t0.elapsed().as_secs_f64());
+            0
+        }
+        Err(_) => {
+            eprintln!("[run] Start did not return within {limit} s");
+            rt::dump_all_threads();
+            1
+        }
+    };
+    eprintln!("[run] {}", probes::report());
+    eprint!("{}", kernel::summary());
+    // SAFETY: ends the process without waiting for guest threads.
+    unsafe { libc::_exit(code) }
+}

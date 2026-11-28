@@ -1,0 +1,12 @@
+[package]
+name = "kernel"
+description = "Native xboxkrnl surface for recompiled Xbox 360 modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+runtime = { path = "../runtime" }
+libc = "0.2"

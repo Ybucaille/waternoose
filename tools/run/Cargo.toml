@@ -1,0 +1,16 @@
+[package]
+name = "run"
+description = "Launcher: recompiles a module, loads it, plays the XAM role"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+runtime = { path = "../../crates/runtime" }
+kernel = { path = "../../crates/kernel" }
+recomp = { path = "../../crates/recomp" }
+xex = { path = "../../crates/xex" }
+libc = "0.2"
+sha1 = "0.10"
