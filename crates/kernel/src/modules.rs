@@ -43,6 +43,12 @@ pub fn get_section(handle: u32, name: &str, data_ptr: u32, size_ptr: u32) -> u32
     }
 }
 
+/// The named resource of any loaded module: `(address, size)`.
+pub fn find_section(name: &str) -> Option<(u32, u32)> {
+    let mods = MODULES.lock().unwrap();
+    mods.iter().flat_map(|m| m.resources.iter()).find(|r| r.0 == name).map(|r| (r.1, r.2))
+}
+
 /// XexGetProcedureAddress(handle, ordinal, out*): exports of loaded modules only.
 pub fn get_procedure(handle: u32, ordinal: u32, out: u32) -> u32 {
     let Some(m) = find(handle) else { return STATUS_NOT_FOUND };

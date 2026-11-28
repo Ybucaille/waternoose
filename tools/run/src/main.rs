@@ -1,8 +1,9 @@
-//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless]
+//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--mute]
 //! [--dump-frames <dir> --dump-at <n,...>]`: recompiles the module (cached), loads it and plays
 //! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread. Unless `--headless`,
 //! the launcher's main thread owns a window and its event loop, and the module runs on another thread.
 
+mod sound;
 mod d3d;
 mod modbuild;
 mod probes;
@@ -22,7 +23,7 @@ use winit::window::{Window, WindowId};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 fn usage() -> i32 {
-    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--fixed-dt] [--dump-frames <dir> --dump-at <n,...>]");
+    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--mute] [--fixed-dt] [--dump-frames <dir> --dump-at <n,...>]");
     2
 }
 
@@ -98,6 +99,8 @@ fn main() -> std::process::ExitCode {
             },
             "--headless" => headless = true,
             // SAFETY: single-threaded argument parsing, before the module threads start.
+            // SAFETY: as above.
+            "--mute" => unsafe { std::env::set_var("WN_MUTE", "1") },
             "--fixed-dt" => unsafe { std::env::set_var("WN_FIXED_DT", "1") },
             "--dump-frames" => match args.next() {
                 Some(d) => dump_dir = Some(std::path::PathBuf::from(d)),
@@ -159,6 +162,7 @@ fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
     if let Err(e) = shaders::ensure(&img, &shader_dir, rebuild) {
         return fail(&e);
     }
+    sound::configure(false);
     gpu::configure(gpu::Config { headless, window, dump_dir, dump_at, shader_dir: Some(shader_dir) });
     let so = match modbuild::ensure(&bytes, &module_name, rebuild) {
         Ok(p) => p,

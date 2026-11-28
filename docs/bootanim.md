@@ -321,6 +321,18 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    video at 3.5 s; the sphere textures' noise; the 1280x720 large-layer images fail with out-of-device-memory when another
    program fills the 6 GB GPU (seen once, nothing to do with this code); `PersistDisplay` still re-presents nothing.
 5. Audio (§5); sound in sync with the picture.
+   **Done (2026-11-28).** `crates/audio` (decode and playback) and `tools/run/src/sound.rs` (the shims for `0x9800E448`
+   Setup, `0x9800E550` Play, `0x9800E5F0` Wait, whose semantics are in that file's header). Setup decodes the `"audio"`
+   resource once (8.108 s, 48 kHz stereo, about 30 ms), Play starts it through PulseAudio/PipeWire (`pa_simple`, loaded with
+   dlopen), Wait blocks until it has ended; the animation calls Setup then Play before its first `Update` (frame 0) and again
+   at the end of the timeline when it loops. The XAudio engine is never reached: no `XAudioRegisterRenderDriverClient`,
+   no render-driver thread, no `XAudioSubmitRenderDriverFrame`. Decoding is FFmpeg's `xma1` through a small C shim
+   (`crates/audio/src/xma.c`, built by `cc`; links `libavformat`/`libavcodec`/`libavutil`). Options: `--mute` / `WN_MUTE=1`
+   (silent, still takes the sound's duration; `--headless` plays unless muted; no sound server is a soft failure),
+   `WN_AUDIO_WAV=<path>` (decoded PCM), `WN_AUDIO_RAW=<path>` (the RIFF resource). Validation: our WAV equals
+   `ffmpeg -i res.wav -f wav` sample for sample (778 378 samples, 0 differing); the video's audio starts 6.2 frames after
+   ours (envelope cross-correlation, 103 ms; `silencedetect` at -50 dB: 0.295 s against 0.198 s, 5.8 frames) where play is
+   at our frame 0 = video frame 7: within one frame. A windowed run plays the 8.1 s stream to the end without error.
 
 Open: what XAM really passes to `Start` (`r3`, `r4`) and whether it uses exports #2 and #3 (to settle
 when xam is recompiled; `r4 = 0` until then).
