@@ -1,10 +1,53 @@
-//! `Vd*`: the video driver surface. Direct3D stays in guest form on top of it: the ring buffer is plain
-//! memory whose contents nobody processes, and mode queries report 1280x720.
+//! `Vd*`: the video driver surface. Direct3D's guest code that talks to the GPU is replaced natively
+//! (`crates/gpu`), so the ring buffer is plain memory nobody reads; mode queries report 1280x720. The
+//! 60 Hz vertical blank callback thread lives here.
 
 use runtime::mem;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
-/// What the guest's D3D told the driver (read by the host side, e.g. to satisfy fences).
+static VBLANK_STARTED: AtomicBool = AtomicBool::new(false);
+/// `D1MODE_VBLANK_STATUS` (register 0x1951): bit 0 set while a vertical blank is being signalled.
+pub const VBLANK_STATUS_REGISTER: u32 = 0x7FC8_0000 + 25924;
+/// Vertical blanks delivered to the guest.
+pub static VBLANKS: AtomicU64 = AtomicU64::new(0);
+
+pub fn report() -> String {
+    format!("[video] {} vertical blanks", VBLANKS.load(Ordering::Relaxed))
+}
+
+/// Starts the 60 Hz vertical blank: sets the status bit and calls the graphics interrupt callback
+/// registered with `VdSetGraphicsInterruptCallback` as `callback(0, context)` on a kernel thread.
+/// D3D's handler advances its vsync counter (and would perform queued swaps).
+pub fn start_vblank() {
+    if VBLANK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let blocks = runtime::thread::new_blocks(0x10000, 0);
+    runtime::thread::spawn("gpu-vblank", blocks, |ctx| {
+        let period = Duration::from_nanos(16_666_667);
+        let mut next = std::time::Instant::now() + period;
+        loop {
+            let now = std::time::Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            }
+            next += period;
+            let st = gpu_state();
+            if st.callback == 0 {
+                continue;
+            }
+            mem::w32(VBLANK_STATUS_REGISTER, 1);
+            VBLANKS.fetch_add(1, Ordering::Relaxed);
+            runtime::rt::guest_call_args(ctx, st.callback, &[0, st.callback_context]);
+            mem::w32(VBLANK_STATUS_REGISTER, 0);
+        }
+    })
+    .expect("vblank thread");
+}
+
+/// What the guest's D3D told the driver.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GpuState {
     /// Physical address and log2 size of the primary ring buffer.
@@ -94,8 +137,6 @@ crate::exports! { EXPORTS;
         let mut g = GPU.lock().unwrap();
         g.ring_phys = c.arg(3);
         g.ring_log2 = c.arg(4);
-        drop(g);
-        crate::gpu::start();
     };
     0x01c5, xboxkrnl_01c5, "VdInitializeScalerCommandBuffer", |c| {
         // Arguments 11 and 12 (dest, count in words) come from the stack: r11, r12 are not used
@@ -123,7 +164,7 @@ crate::exports! { EXPORTS;
         g.callback = c.arg(3);
         g.callback_context = c.arg(4);
         drop(g);
-        crate::gpu::start_vblank();
+        start_vblank();
     };
     0x025b, xboxkrnl_025b, "VdSwap", |c| swap(c.arg(3));
 }

@@ -14,3 +14,6 @@ recomp = { path = "../../crates/recomp" }
 xex = { path = "../../crates/xex" }
 libc = "0.2"
 sha1 = "0.10"
+gpu = { path = "../../crates/gpu" }
+winit = "0.30"
+raw-window-handle = "0.6"

@@ -6,7 +6,6 @@
 
 pub mod exports;
 pub mod fmt;
-pub mod gpu;
 pub mod memory;
 pub mod misc;
 pub mod modules;

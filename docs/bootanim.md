@@ -248,7 +248,7 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    - **Open.** `XexGetProcedureAddress(0, 0x369)` is called once (the module handle is 0: probably a
      kernel-module lookup); it fails and the animation does not care. The wall time is 10.6 s, not 8 s:
      the 8 s of the plan is the sound, the timeline is 10 s. Frame pacing to the vertical blank is for step 4.
-2. Trace. **Done (2026-11-28).** `run <xex> bootanim --trace-d3d [--trace-frame N]...` (`tools/run/src/trace.rs`, same symbol
+2. Trace. **Done (2026-11-28).** `run <xex> bootanim --trace-d3d [--trace-frame N]...` (`tools/run/src/d3d.rs`, same symbol
    interposition as the probes; off by default). Each of the 57 entry points logs call number, address, name, `lr`, `r3..r10`,
    `f1..f4` and a 56-byte dump of every pointer-looking argument; the return line gives `r3` (and a dump of the returned
    object for creators). Only calls whose `lr` lies in the animation (`0x9800E000-0x98020EF0`) are traced and counted, the
@@ -259,6 +259,14 @@ link, LGPL), play it through PipeWire. The ~338 functions of the audio engine an
    `recomp-cli <xex> --shaders <dir>` writes disassembly, GLSL, SPIR-V and `.meta` per shader; all 17 pass `spirv-val`.
 4. Native D3D on Vulkan, window; first frame on screen. Validation: frames compared with a public
    recording of the real boot animation (timings 4.5 s / 10 s as landmarks).
+   **Batch 1 done (2026-11-28).** `tools/run/src/d3d.rs` is the shim table (`Guest` / `Wrap` / `Native` per `f_<addr>`, the
+   `--trace-d3d` trace folded in); `crates/gpu` holds the Vulkan instance/device (discrete GPU first, validation in debug
+   builds or `WN_VK_VALIDATION=1`), the winit window (main thread) or `--headless`, and `Swap`, which presents a 1280x720
+   image cleared to a colour that follows the frame number, paced at 60 Hz. Natives: Swap, SyncPresent, FinishFrame,
+   PersistDisplay, the two waits; Clear, draws, Resolve, tiling are no-ops. `crates/kernel/src/gpu.rs` is gone (the vblank
+   thread moved to `video.rs`); the 17559 offsets are in `crates/gpu/src/d3d17559.rs`. `Start` returns after ~11 s (release).
+   Run: `cargo run --release -p run -- '$flash_bootanim.xex' bootanim [--headless] [--dump-frames <dir> --dump-at 0,100]`
+   (frame numbers count `Swap` calls from 0; PNGs are `frame-<n>.png`).
 5. Audio (§5); sound in sync with the picture.
 
 Open: what XAM really passes to `Start` (`r3`, `r4`) and whether it uses exports #2 and #3 (to settle

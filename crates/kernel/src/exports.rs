@@ -127,7 +127,7 @@ pub fn summary() -> String {
     for (o, n, c) in &counts {
         s.push_str(&format!("  {o:04x} {n:<44} {c}\n"));
     }
-    s.push_str(&crate::gpu::report());
+    s.push_str(&crate::video::report());
     s.push('\n');
     s
 }

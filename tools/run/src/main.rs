@@ -1,9 +1,11 @@
-//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...]`: recompiles the module (cached), loads it and plays
-//! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread.
+//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless]
+//! [--dump-frames <dir> --dump-at <n,...>]`: recompiles the module (cached), loads it and plays
+//! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread. Unless `--headless`,
+//! the launcher's main thread owns a window and its event loop, and the module runs on another thread.
 
+mod d3d;
 mod modbuild;
 mod probes;
-mod trace;
 
 use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
 use std::ffi::{c_void, CStr, CString};
@@ -11,15 +13,68 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use xex::xex2::Xex;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-fn usage() -> std::process::ExitCode {
-    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...]");
-    std::process::ExitCode::from(2)
+fn usage() -> i32 {
+    eprintln!("usage: run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--dump-frames <dir> --dump-at <n,...>]");
+    2
 }
 
-fn fail(msg: &str) -> std::process::ExitCode {
+fn fail(msg: &str) -> i32 {
     eprintln!("run: {msg}");
-    std::process::ExitCode::FAILURE
+    1
+}
+
+struct Args {
+    path: String,
+    role: String,
+    rebuild: bool,
+    trace_d3d: bool,
+    extra_frames: Vec<u64>,
+    headless: bool,
+    dump_dir: Option<std::path::PathBuf>,
+    dump_at: Vec<u64>,
+}
+
+/// The window lives on the main thread; the module runs on a thread started once the window exists.
+struct App {
+    start: Option<Box<dyn FnOnce(Option<gpu::WindowHandles>) + Send>>,
+    window: Option<Window>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("waternoose")
+            .with_inner_size(LogicalSize::new(1280, 720));
+        let w = el.create_window(attrs).expect("window");
+        let handles = gpu::WindowHandles {
+            display: w.display_handle().expect("display handle").as_raw(),
+            window: w.window_handle().expect("window handle").as_raw(),
+        };
+        self.window = Some(w);
+        if let Some(f) = self.start.take() {
+            std::thread::Builder::new()
+                .name("run".into())
+                .spawn(move || f(Some(handles)))
+                .expect("run thread");
+        }
+    }
+
+    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        if matches!(ev, WindowEvent::CloseRequested) {
+            // SAFETY: ends the process, guest threads included.
+            unsafe { libc::_exit(0) }
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -28,6 +83,9 @@ fn main() -> std::process::ExitCode {
     let mut rebuild = false;
     let mut trace_d3d = false;
     let mut extra_frames = Vec::new();
+    let mut headless = false;
+    let mut dump_dir = None;
+    let mut dump_at = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -35,13 +93,46 @@ fn main() -> std::process::ExitCode {
             "--trace-d3d" => trace_d3d = true,
             "--trace-frame" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(n) => extra_frames.push(n),
-                None => return usage(),
+                None => return std::process::ExitCode::from(usage() as u8),
+            },
+            "--headless" => headless = true,
+            "--dump-frames" => match args.next() {
+                Some(d) => dump_dir = Some(std::path::PathBuf::from(d)),
+                None => return std::process::ExitCode::from(usage() as u8),
+            },
+            "--dump-at" => match args.next().map(|v| v.split(',').map(|n| n.trim().parse()).collect::<Result<Vec<u64>, _>>()) {
+                Some(Ok(v)) => dump_at = v,
+                _ => return std::process::ExitCode::from(usage() as u8),
             },
             s if path.is_none() => path = Some(s.to_string()),
             s => role = s.to_string(),
         }
     }
-    let Some(path) = path else { return usage() };
+    let Some(path) = path else { return std::process::ExitCode::from(usage() as u8) };
+    let a = Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at };
+    if a.headless {
+        return std::process::ExitCode::from(run_module(a, None) as u8);
+    }
+    let start: Box<dyn FnOnce(Option<gpu::WindowHandles>) + Send> = Box::new(move |h| {
+        let code = run_module(a, h);
+        // SAFETY: failure path of the module thread: end the process.
+        unsafe { libc::_exit(code) }
+    });
+    let el = match EventLoop::new() {
+        Ok(e) => e,
+        Err(e) => return std::process::ExitCode::from(fail(&format!("no window system ({e}); try --headless")) as u8),
+    };
+    el.set_control_flow(ControlFlow::Wait);
+    let mut app = App { start: Some(start), window: None };
+    if let Err(e) = el.run_app(&mut app) {
+        return std::process::ExitCode::from(fail(&format!("event loop: {e}")) as u8);
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
+    let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at } = a;
+    gpu::configure(gpu::Config { headless, window, dump_dir, dump_at });
     if role != "bootanim" {
         return fail("only the `bootanim` role exists");
     }
@@ -95,7 +186,7 @@ fn main() -> std::process::ExitCode {
     }
     probes::MODULE.store(lib as usize, Ordering::Relaxed);
     if trace_d3d {
-        if let Err(e) = trace::enable(3, extra_frames.clone()) {
+        if let Err(e) = d3d::enable(3, extra_frames.clone()) {
             return fail(&format!("cannot open cache/trace-d3d.log: {e}"));
         }
     }
@@ -204,9 +295,10 @@ fn main() -> std::process::ExitCode {
     };
     eprintln!("[run] {}", probes::report());
     if trace_d3d {
-        eprint!("{}", trace::report());
+        eprint!("{}", d3d::report());
     }
     eprint!("{}", kernel::summary());
+    eprintln!("{}", gpu::native::report());
     // SAFETY: ends the process without waiting for guest threads.
     unsafe { libc::_exit(code) }
 }
