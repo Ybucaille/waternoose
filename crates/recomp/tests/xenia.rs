@@ -11,14 +11,18 @@
 //! `XENIA_FILTER=<text>` restricts the run to the matching `instr_*.s` files.
 //! Each `test_*` label of each file is assembled with `llvm-mc`, recompiled as one
 //! function, run from its `REGISTER_IN`/`MEMORY_IN` state and compared with its
-//! `REGISTER_OUT`/`MEMORY_OUT`. Tests using vector registers, or that `llvm-mc`
-//! cannot assemble (VMX128), are skipped. The Xenia files are never committed.
+//! `REGISTER_OUT`/`MEMORY_OUT` (vector registers are four big-endian words `[w0, w1, w2, w3]`).
+//! Instructions `llvm-mc` does not know (the VMX128 forms and `lvlx`/`lvrx`/`stvlx`/`stvrx`) are
+//! encoded by a small encoder built on the decoder's tables and substituted as `.long` before
+//! assembling. Tests that still cannot be assembled are skipped. The Xenia files are never committed.
 
+use ppc::{decode, Opcode, Operand};
 use recomp::{analyse, codegen, Image, Stats};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// Guest address of the assembled code. Below 2 GiB so that `lis rX, label@h` relocations fit.
 const BASE: u32 = 0x7FFF_0000;
@@ -122,16 +126,104 @@ fn parse_tests(src: &str) -> Vec<Test> {
     if let Some(t) = tests.last_mut() {
         t.lines.1 = lines.len() - 1;
     }
-    for t in &mut tests {
-        if t.reg_in
-            .iter()
-            .chain(&t.reg_out)
-            .any(|(r, _)| r.starts_with('v'))
-        {
-            t.skip = Some("vector registers".into());
+    tests
+}
+
+
+/// Base words (all operand fields zero) of the opcodes the encoder handles, found by asking the
+/// decoder: the smallest word of each primary opcode whose decoding gives the opcode.
+fn base_words() -> &'static BTreeMap<Opcode, u32> {
+    static MAP: OnceLock<BTreeMap<Opcode, u32>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = BTreeMap::new();
+        for primary in [4u32, 5, 6, 31] {
+            for low in 0..0x800u32 {
+                let w = primary << 26 | low;
+                let op = decode(w, 0).op;
+                if op != Opcode::Invalid {
+                    m.entry(op).or_insert(w);
+                }
+            }
+        }
+        m
+    })
+}
+
+/// Parses `v12`, `r4`, `0x1f`, `-1`.
+fn encoder_number(t: &str) -> i64 {
+    let t = t.trim();
+    let t = t.strip_prefix(['v', 'r']).unwrap_or(t);
+    if let Some(h) = t.strip_prefix("0x") {
+        i64::from_str_radix(h, 16).unwrap()
+    } else {
+        t.parse().unwrap_or_else(|_| panic!("bad operand {t}"))
+    }
+}
+
+/// Encodes one instruction `llvm-mc` does not know: the VMX128 mnemonics and the Xenon `lvlx`,
+/// `lvrx`, `stvlx`, `stvrx` families. Fields follow the form the decoder gives the opcode; the
+/// result is checked by decoding it again.
+fn encode_unknown(code: &str) -> Option<u32> {
+    let code = code.trim();
+    let (mn, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+    let rc = mn.ends_with('.');
+    let mn = mn.trim_end_matches('.');
+    let known = mn.ends_with("128") || ["lvlx", "lvlxl", "lvrx", "lvrxl", "stvlx", "stvlxl", "stvrx", "stvrxl"].contains(&mn);
+    if !known {
+        return None;
+    }
+    let op = Opcode::ALL.iter().copied().find(|o| o.mnemonic() == mn)?;
+    let base = *base_words().get(&op)?;
+    let args: Vec<u32> = rest.split(',').filter(|a| !a.trim().is_empty()).map(|a| encoder_number(a) as u32).collect();
+    let shape = decode(base, 0);
+    let kinds = shape.operands();
+    let is_vr = |i: usize| matches!(kinds.get(i), Some(Operand::Vr(_)));
+    let v = |i: usize| args[i];
+    // VMX128 register fields: vD (5 + 2 bits), vA (5 + 1 + 1 bits), vB (5 + 2 bits).
+    let vd = |x: u32| (x & 31) << 21 | (x >> 5) << 2;
+    let va = |x: u32| (x & 31) << 16 | ((x >> 5) & 1) << 5 | ((x >> 6) & 1) << 10;
+    let vb = |x: u32| (x & 31) << 11 | (x >> 5) & 3;
+    let mut w = base | u32::from(rc) << 6;
+    if base >> 26 == 31 {
+        // lvlx vD, rA, rB: plain VMX register fields.
+        w |= (v(0) & 31) << 21 | (v(1) & 31) << 16 | (v(2) & 31) << 11;
+    } else {
+        match (mn, kinds.len()) {
+            (m, 3) if m.starts_with("lv") || m.starts_with("stv") => w |= vd(v(0)) | (v(1) & 31) << 16 | (v(2) & 31) << 11,
+            ("vpermwi128", 3) => w |= vd(v(0)) | vb(v(1)) | (v(2) & 31) << 16 | (v(2) >> 5) << 6,
+            (_, 3) if is_vr(2) => w |= vd(v(0)) | va(v(1)) | vb(v(2)),
+            (_, 3) => w |= vd(v(0)) | vb(v(1)) | (v(2) & 31) << 16, // vspltw128, vcfpsxws128, vupkd3d128
+            (_, 2) if matches!(kinds[1], Operand::Simm(_)) => w |= vd(v(0)) | (v(1) & 31) << 16,
+            (_, 2) => w |= vd(v(0)) | vb(v(1)),
+            (m, 4) if m.starts_with("vsldoi") => w |= vd(v(0)) | va(v(1)) | vb(v(2)) | (v(3) & 15) << 6,
+            (_, 4) if is_vr(3) => w |= vd(v(0)) | va(v(1)) | vb(v(2)) | (v(3) & 7) << 6, // vperm128
+            (_, 4) => w |= vd(v(0)) | vb(v(1)) | (v(2) & 31) << 16 | (v(3) & 3) << 6, // vrlimi128, vpkd3d128
+            _ => panic!("cannot encode {code}"),
         }
     }
-    tests
+    let back = decode(w, 0);
+    assert_eq!(back.op, op, "encoder: {code} gave {w:#010x} = {back}");
+    Some(w)
+}
+
+/// Replaces the instructions `llvm-mc` does not know by `.long` words (line numbers are kept).
+fn substitute_encoded(src: &str) -> String {
+    let mut out = String::new();
+    for line in src.lines() {
+        let (code, comment) = line.split_once('#').map_or((line, None), |(c, m)| (c, Some(m)));
+        match encode_unknown(code) {
+            Some(w) => {
+                let _ = write!(out, "  .long {w:#010x}");
+            }
+            None => out.push_str(code),
+        }
+        if let Some(c) = comment {
+            out.push('#');
+            out.push_str(c);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// `llvm-mc` wants bare register numbers: `r3`, `f1`, `v2`, `cr7` become `3`, `1`, `2`, `7`.
@@ -188,7 +280,7 @@ fn run(cmd: &mut Command) -> (bool, String) {
 /// Assembles the file, dropping tests llvm-mc rejects. Returns the code words, or an
 /// error when the file as a whole cannot be assembled.
 fn assemble(src: &str, tests: &mut [Test], dir: &Path) -> Result<Vec<u32>, String> {
-    let mut lines: Vec<String> = bare_registers(src).lines().map(String::from).collect();
+    let mut lines: Vec<String> = bare_registers(&substitute_encoded(src)).lines().map(String::from).collect();
     let first = tests.first().map_or(lines.len(), |t| t.lines.0);
     for t in tests.iter().filter(|t| t.skip.is_some()) {
         lines[t.lines.0..=t.lines.1]
@@ -277,6 +369,17 @@ fn is_vector(mnemonic: &str) -> bool {
     mnemonic.starts_with('v') || mnemonic.starts_with("lv") || mnemonic.starts_with("stv")
 }
 
+/// `[00010203, 04050607, 08090A0B, 0C0D0E0F]` as four C hex literals.
+fn vector_words(v: &str) -> String {
+    let words: Vec<String> = v
+        .trim_matches(['[', ']'])
+        .split(',')
+        .map(|w| format!("0x{}u", w.trim().trim_start_matches("0x")))
+        .collect();
+    assert_eq!(words.len(), 4, "bad vector {v}");
+    words.join(", ")
+}
+
 fn c_double(v: &str) -> (String, bool) {
     if v.starts_with("0x") {
         (format!("0x{:x}ull", parse_u64(v)), true)
@@ -324,6 +427,17 @@ __attribute__((unused)) static void chk_mem(const char *t, uint32_t a, const uin
             bad = 1;
         }
 }
+/* A vector is four big-endian words w0..w3; word k lives in host lane 3 - k (spec section 5). */
+__attribute__((unused)) static void set_v(int n, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    ctx.v[n].u32[3] = w0; ctx.v[n].u32[2] = w1; ctx.v[n].u32[1] = w2; ctx.v[n].u32[0] = w3;
+}
+__attribute__((unused)) static void chk_v(const char *t, const char *r, int n, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    const uint32_t *g = ctx.v[n].u32;
+    if (g[3] != w0 || g[2] != w1 || g[1] != w2 || g[0] != w3) {
+        printf("FAIL %s: %s = [%08x, %08x, %08x, %08x], expected [%08x, %08x, %08x, %08x]\n", t, r, g[3], g[2], g[1], g[0], w0, w1, w2, w3);
+        bad = 1;
+    }
+}
 static void begin(void) {
     memset(&ctx, 0, sizeof ctx);
     memset(PPC_MEM(0x10000000), 0, 0x10000);
@@ -359,6 +473,8 @@ fn harness(tests: &[&Test], image: Option<&[u32]>) -> String {
         for (r, v) in &t.reg_in {
             if let Some(n) = r.strip_prefix('r') {
                 let _ = writeln!(c, "    ctx.r[{n}] = 0x{:x}ull;", parse_u64(v));
+            } else if let Some(n) = r.strip_prefix('v') {
+                let _ = writeln!(c, "    set_v({n}, {});", vector_words(v));
             } else if let Some(n) = r.strip_prefix('f') {
                 let _ = writeln!(c, "    ctx.f[{n}] = bits_d({});", c_double(v).0);
             } else if r == "cr" {
@@ -380,6 +496,8 @@ fn harness(tests: &[&Test], image: Option<&[u32]>) -> String {
                     "    chk_u(\"{name}\", \"{r}\", ctx.r[{n}], 0x{:x}ull);",
                     parse_u64(v)
                 );
+            } else if let Some(n) = r.strip_prefix('v') {
+                let _ = writeln!(c, "    chk_v(\"{name}\", \"{r}\", {n}, {});", vector_words(v));
             } else if let Some(n) = r.strip_prefix('f') {
                 let (lit, raw) = c_double(v);
                 if raw {
@@ -480,7 +598,7 @@ fn run_file(path: &Path, work: &Path) -> FileResult {
             s.starts_with("vector") || s.starts_with("llvm-mc") || s.starts_with("label")
         })
     }) {
-        *res.skip.entry(t.skip.clone().unwrap()).or_default() += 1;
+        *res.skip.entry(format!("{} ({})", t.skip.clone().unwrap(), t.name)).or_default() += 1;
     }
     let runnable: Vec<&Test> = tests.iter().filter(|t| t.skip.is_none()).collect();
     if runnable.is_empty() {
@@ -512,6 +630,7 @@ fn run_file(path: &Path, work: &Path) -> FileResult {
             "-Wextra",
             "-fno-strict-aliasing",
             "-fno-math-errno",
+            "-march=x86-64-v2",
             "-I",
         ])
         .arg(workspace().join("crates/runtime/include"))

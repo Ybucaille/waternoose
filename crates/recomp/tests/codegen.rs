@@ -32,7 +32,7 @@ fn build_and_run(img: &Image, extra_seeds: &[u32], only: &[u32], harness: &str, 
     }
     let exe = dir.join("harness");
     let out = Command::new("clang")
-        .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-fno-strict-aliasing", "-fno-math-errno", "-I"])
+        .args(["-std=c17", "-O2", "-Wall", "-Wextra", "-fno-strict-aliasing", "-fno-math-errno", "-march=x86-64-v2", "-I"])
         .arg(manifest_dir().join("../runtime/include"))
         .arg("-I")
         .arg(manifest_dir().join("tests"))

@@ -10,6 +10,8 @@ use ppc::{decode, Insn, Opcode, Operand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod vmx;
+
 /// Counters filled while emitting.
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -43,11 +45,23 @@ fn mask64(mb: u32, me: u32) -> u64 {
     }
 }
 
+/// MXCSR mode the generated code knows to be live (spec section 7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mx {
+    /// Function entry, a label (other paths may arrive in another mode), after a call.
+    Unknown,
+    /// Denormals kept, rounding from FPSCR[RN]: scalar FPU instructions.
+    Fpu,
+    /// Denormals flushed, round to nearest: VMX floating point.
+    Vmx,
+}
+
 struct Em<'a> {
     out: &'a mut String,
     f: &'a Function,
     labels: BTreeSet<u32>,
     callees: &'a mut BTreeSet<u32>,
+    mx: Mx,
 }
 
 macro_rules! w {
@@ -66,13 +80,14 @@ pub fn emit_function(img: &Image, f: &Function, out: &mut String, stats: &mut St
         .chain(f.tables.values().flatten().copied())
         .filter(|&t| in_body(t))
         .collect();
-    let mut em = Em { out, f, labels, callees };
+    let mut em = Em { out, f, labels, callees, mx: Mx::Unknown };
     w!(em, "void {}(PPCContext *restrict c) {{", func_name(f.begin));
     w!(em, "    (void)c;");
     for (k, insn) in insns.iter().enumerate() {
         let a = insn.addr;
         if em.labels.contains(&a) {
             w!(em, "L_{a:08X}:;");
+            em.mx = Mx::Unknown;
         }
         w!(em, "    // {a:08x}: {insn}");
         stats.insns += 1;
@@ -213,6 +228,10 @@ impl Em<'_> {
         };
         let Operand::Fpr(rt) = ops[0] else { return false };
         let Some((full, base)) = Self::address(ops, idx) else { return false };
+        if matches!(insn.op, Lfs | Lfsu | Lfsx | Lfsux | Stfs | Stfsu | Stfsx | Stfsux) {
+            // Single <-> double conversions flush denormals under FTZ/DAZ.
+            self.need(Mx::Fpu);
+        }
         let f = format!("c->f[{rt}]");
         let upd_store = if upd { format!(" {} = ea;", gpr(base)) } else { String::new() };
         if store {
@@ -231,6 +250,24 @@ impl Em<'_> {
 
     /// Floating point arithmetic, conversions, compares and FPSCR access.
     fn fpu(&mut self, insn: &Insn) -> bool {
+        use Opcode::*;
+        if matches!(
+            insn.op,
+            Fadd | Fadds | Fsub | Fsubs | Fmul | Fmuls | Fdiv | Fdivs | Fmadd | Fmadds | Fmsub | Fmsubs | Fnmadd | Fnmadds
+                | Fnmsub | Fnmsubs | Fsel | Frsp | Fsqrt | Fsqrts | Fres | Frsqrte | Fcfid | Fctiw | Fctiwz | Fctid | Fctidz
+                | Fcmpu | Fcmpo
+        ) {
+            self.need(Mx::Fpu);
+        }
+        let ok = self.fpu_inner(insn);
+        if matches!(insn.op, Mtfsf | Mtfsfi | Mtfsb0 | Mtfsb1) {
+            // The rounding mode changed under whatever MXCSR mode was live.
+            self.mx = Mx::Unknown;
+        }
+        ok
+    }
+
+    fn fpu_inner(&mut self, insn: &Insn) -> bool {
         use Opcode::*;
         let ops = insn.operands();
         let fr = |i: usize| match ops[i] {
@@ -529,10 +566,38 @@ impl Em<'_> {
         })
     }
 
-    /// Translates one instruction; false means "not supported".
+    /// Switches MXCSR to `m` unless the generated code knows it is already there.
+    fn need(&mut self, m: Mx) {
+        if self.mx != m {
+            match m {
+                Mx::Vmx => w!(self, "    ppc_mxcsr_vmx();"),
+                _ => w!(self, "    ppc_mxcsr_fpu(c);"),
+            }
+            self.mx = m;
+        }
+    }
+
+    /// Translates one instruction; false means "not supported". A call (or anything that enters the
+    /// runtime) leaves MXCSR unknown.
     fn insn(&mut self, insn: &Insn, in_body: &dyn Fn(u32) -> bool) -> bool {
         use Opcode::*;
-        if self.branch(insn, in_body) || self.memory(insn) || self.atomic(insn) || self.fmemory(insn) || self.fpu(insn) {
+        let ok = self.insn_inner(insn, in_body);
+        let call = matches!(insn.op, B | Bc | Bclr | Bcctr) && insn.lk;
+        if call || matches!(insn.op, Sc | Tw | Twi | Td | Tdi | Mfmsr | Mtmsr | Mtmsrd) || !ok {
+            self.mx = Mx::Unknown;
+        }
+        ok
+    }
+
+    fn insn_inner(&mut self, insn: &Insn, in_body: &dyn Fn(u32) -> bool) -> bool {
+        use Opcode::*;
+        if self.branch(insn, in_body)
+            || self.memory(insn)
+            || self.atomic(insn)
+            || self.fmemory(insn)
+            || self.fpu(insn)
+            || self.vmx(insn)
+        {
             return true;
         }
         let ops = insn.operands();

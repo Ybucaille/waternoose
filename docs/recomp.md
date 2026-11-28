@@ -90,7 +90,35 @@ byte `i`). A load is one `pshufb` of the 16 bytes, whatever the element width, a
 `lvsr`, `lvlx`, `lvrx`) translate their byte indices with `15 - i`. This is XenonRecomp's choice; it
 beats per-element swapping, which breaks byte and halfword element order.
 
-Baseline host ISA: `x86-64-v2` (SSE4.2); `-march` is a build option.
+Baseline host ISA: `x86-64-v2` (SSE4.2); `-march` is a build option (`ppc.h` needs at least v2, so a
+build without `-march=x86-64-v2` fails on the first vector helper; `-fsyntax-only` does not notice).
+
+Implemented (`crates/recomp/src/codegen/vmx.rs`; helpers `ppc_v*` in `ppc.h`, `PPCVec` gained an `__m128i i`
+member next to `m`). Every instruction is one statement `c->v[d].i = ppc_vxxx(c->v[a].i, ...)` (`.m` for
+floats), all VMX and VMX128 opcodes of the decoder are covered (dash, xam, bootanim and Far Cry 3 report
+zero `rt_unimplemented`).
+
+- Lane-wise operations (add, sub, min, max, compare, shifts and rotates by element, multiply-add) use
+  clang vector extensions and do not care about the layout. A host `unsigned __int128` is the guest value
+  read as a big-endian number, which makes `vsl`, `vsr`, `vslo`, `vsro` plain shifts; `vsldoi` is `palignr`.
+- Cross-lane operations translate indices: `vmrgh*(a, b)` is `unpackhi(b, a)`, the packs are
+  `pack(b, a)` (a's elements come first in guest order, last in host order), the unpacks take the upper
+  host half for "high", the even multiplies read the host *odd* elements, `vperm` is two `pshufb` with
+  the control xor 15, splats and `vpermwi128` use `3 - k`, `vrlimi128` is a rotate then `blendps`.
+- `lvx` family loads the 16 aligned bytes and `pshufb`s them; `lvebx`/`lvehx`/`lvewx` load the whole
+  quadword (the element lands in its lane, the rest is unspecified); `stvebx`/`stvehx`/`stvewx` store the
+  element selected by `ea & 15`. `lvlx`/`lvrx` are one `pshufb` whose mask comes from `ea & 15`; `lvrx` at
+  an aligned address returns zero and does not touch memory (Xenia's test relies on it); `stvlx`/`stvrx`
+  are byte loops.
+- VMX128 forms whose destination is also a source: `vsel128` (selector `vD`), `vmaddfp128`
+  (`vA*vB + vD`), `vmaddcfp128` (`vA*vD + vB`), `vnmsubfp128` (`-(vA*vB - vD)`), as in Xenia.
+  `vupkhsb128`/`vupklsb128` with `0x60` in the unused vA field are the halfword unpacks (as in XenonRecomp).
+- `vpkd3d128`/`vupkd3d128`: D3DCOLOR, SHORT_2, 2_10_10_10, FLOAT16_2, SHORT_4, FLOAT16_4 (the Xenia
+  tests) and 4_20_20_20 (written from Xenia's x64 emitter, untested). Components are floats biased by 3.0
+  (`0x40400000 + n`); packing clamps with `maxps`/`minps` (NaN gives the lower bound), halves are
+  rounded toward zero, unpacking the most negative value gives a quiet NaN.
+- `mfvscr`/`mtvscr` keep NJ and SAT in the context; the saturating instructions do not set SAT, and
+  NJ = 0 is stored but not acted on (the host always flushes).
 
 ## 6. Control flow
 
@@ -129,14 +157,35 @@ the argument registers and calls through the table.
 
 - FPU: denormals kept (MXCSR FTZ/DAZ off); rounding mode follows FPSCR[RN] (updated on
   `mtfsf`/`mtfsfi`/`mtfsb*`).
-- VMX: Xenon always flushes denormals (NJ=1): FTZ+DAZ on. Generated code tracks the current MXCSR mode
-  per function (unknown after any call) and switches only on FPU↔VMX transitions, as XenonRecomp does.
+- VMX: Xenon always flushes denormals (NJ=1): FTZ+DAZ on, and VMX floating point always rounds to nearest.
+  Generated code tracks the current MXCSR mode per function and switches only on FPU↔VMX transitions
+  (`ppc_mxcsr_vmx()` writes `0x9FC0`: FTZ, DAZ, round to nearest, exceptions masked; `ppc_mxcsr_fpu(c)`
+  writes `0x1F80` with the rounding mode of FPSCR[RN]). The emitter state is Unknown / Fpu / Vmx. It is
+  Unknown at function entry, at every label (any predecessor may have left another mode: no dataflow),
+  after any call (`bl`, `bctrl`, `blrl`, conditional or not), after `sc`, traps and the MSR instructions,
+  and after `mtfsf`/`mtfsfi`/`mtfsb*` (the rounding mode changed). A switch is emitted only when an
+  instruction needs a mode the state does not already guarantee: VMX floating point (arithmetic,
+  compares, `vrfi*`, estimates, int/float conversions, `vmsum*`) needs Vmx; FPU arithmetic, compares,
+  conversions, `frsp`, `lfs*` and `stfs*` (single/double conversion) need Fpu; integer VMX, `fmr`, `fneg`,
+  `fabs`, `lfd`, `stfd` need nothing. So an FPU-only function costs one `ldmxcsr` at its first FPU
+  instruction and one after each call. Cheaper alternative if it ever shows in profiles: make "FPU mode at
+  function entry and return" a convention, so that only VMX regions pay.
+  Doubt: LLVM does not model MXCSR as a dependency of pure vector arithmetic; the oracle passes at
+  `-O1`/`-O2`, but nothing prevents a future pass from moving an add across `ldmxcsr`
+  (`#pragma STDC FENV_ACCESS ON` would, at a cost).
 - Single-precision ops compute in double and round to float: exact for add/sub/mul/div/sqrt (double has
   more than 2p+2 bits); `fmadds` may double-round in rare cases (accepted, noted).
 - Conversions (`fctiw`, `fctiwz`, `fctid`, `vctsxs`…) saturate as PowerPC does (NaN → `0x80000000`),
   not as `cvttsd2si`.
 - Estimates (`fres`, `frsqrte`, `vrefp`, `vrsqrtefp`): exact results at first; bit-exact Xenon tables
-  only if a title depends on them.
+  only if a title depends on them. `vexptefp`/`vlogefp` call `exp2f`/`log2f`.
+- VMX specifics: `vmaddfp`/`vnmsubfp` round twice (product to single, then the sum): Xenia's test
+  (`1.1 * 1.1 + 1.1` expects `0x4013D70A`) rules out a fused operation. `vctsxs`/`vctuxs` scale, round
+  toward zero and saturate; NaN gives 0 (AltiVec; the scalar `fctiw` gives `0x80000000`). `vmaxfp`/`vminfp`
+  are `maxps`/`minps`: with a NaN the second operand wins and `max(+0, -0)` depends on the order, where
+  AltiVec returns the NaN and `+0` (not exercised by any test). `vcmpbfp` follows the architecture (a NaN sets
+  both bits). `vmsum3fp128`/`vmsum4fp128` use `dpps`: the order of the additions is the host's, which may
+  differ from the Xenon's in the last bit (the Xenia tests use exact values).
 - FPSCR: only RN is acted on (`fesetround` on `mtfsf`/`mtfsfi`/`mtfsb*`); FPRF and the exception bits
   are not computed, so `mffs` and the CR1 copy of record forms read what was written. Generated code
   relies on `-fno-math-errno`; `-frounding-math` is needed for the guest rounding mode to reach constant
@@ -279,9 +328,12 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
 
 - **Instruction oracle**: Xenia's PPC instruction tests (`src/xenia/cpu/ppc/testing/instr_*.s`, with
   `REGISTER_IN`/`REGISTER_OUT`/`MEMORY_IN`/`MEMORY_OUT` annotations, BSD-3-Clause), fetched by a script, not
-  committed. Each `test_*` label is assembled (llvm-mc for standard PowerPC; VMX128 through our own encoder
-  later), recompiled as one function, run from its input state and compared with its expected state.
-  Tests using vector registers, or that llvm-mc rejects, are listed as skipped. Run it with:
+  committed. Each `test_*` label is assembled (llvm-mc for standard PowerPC and VMX; the VMX128 mnemonics
+  and `lvlx`/`lvrx`/`stvlx`/`stvrx`, which llvm-mc does not know, through our own encoder),
+  recompiled as one function, run from its input state and compared with its expected state. Vector
+  registers (`REGISTER_IN`/`OUT v3 [w0, w1, w2, w3]`, four big-endian words) are supported. Tests that
+  llvm-mc rejects are listed as skipped (one remains: `test_addic_3_constant`, whose source has
+  `li r4, 0xFFFFFFFF`, out of range for llvm-mc). Current result: 1480 pass, 0 fail, 1 skip. Run it with:
 
   ```text
   tools/xenia-tests/fetch.sh                      # sparse clone into target/xenia-tests (gitignored)
@@ -297,6 +349,19 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
   `0xFFFFFFFF` + 1 gives `0x1_0000_0000` with CA = 1); `mulhw` and `fctiw(z)` results are sign-extended
   from 32 bits; `fctid(z)` saturates (+max for +inf and overflow, min for -inf and NaN). Xenia has no
   `dcbz` test: it stays 32 bytes (`dcbz128`: 128). The `frsqrte` tests are disabled upstream.
+- **VMX128 encoder** (`encode_unknown` in `crates/recomp/tests/xenia.rs`): the base word of each opcode is
+  found by asking the decoder (the smallest word of primary opcode 4, 5, 6 or 31 that decodes to it), the
+  operand fields are placed according to the operand shape the decoder gives it (vD/vA/vB with their extra
+  high bits, `vperm128` vC, `vsldoi128` sh, the `vpermwi128` split immediate, `vrlimi128`/`vpkd3d128`
+  imm + z, the Rc bit 6 of the compares), and every word is decoded again and compared with the
+  requested opcode. The source line is replaced by `.long 0x...` before llvm-mc.
+- **Vector model** (`crates/recomp/tests/vmx.rs`, `vmx_ref.c`): Xenia only tests a part of the VMX set
+  (no multiply even/odd, `vmsum*`, `vsum*`, most compares, `vsl`/`vsr`/`vsldoi` beyond a few cases...). The
+  helpers of `ppc.h` are therefore also compared, on random and edge-case inputs, with a scalar model
+  written in guest terms (big-endian element numbering): merges, packs, unpacks, multiplies, sums,
+  averages, saturating arithmetic, shifts, `vperm`, `vsldoi`, splats, `vpermwi128`, `vrlimi128`, `lvlx`,
+  `lvrx`, `lvsl`, `lvsr` and the stores. Not covered by either: float-lane operations other than Xenia's
+  cases, 4_20_20_20 packing and `vupkhsh128`/`vupklsh128`.
 - **Function level**: hand-checked leaf functions of dash.xex first (C harness: prepare context and
   memory, call `f_X`, compare).
 - **Module level**: `recomp --report` on dash.xex and xam.xex with zero unknown instructions and the list
@@ -309,7 +374,7 @@ Each guest thread is a host thread with its own `PPCContext`, guest stack and PC
    C harness.
 2. Xenia instruction tests as the oracle; full integer + FPU coverage.
 3. Jump tables, data-pointer seeds, imports and indirect table; whole of dash.xex compiles (done: sections 9-11).
-4. VMX/VMX128; MXCSR tracking.
+4. VMX/VMX128; MXCSR tracking (done: sections 5, 7 and 15).
 5. Runtime: memory, threads, guest calls; then the kernel layer (`crates/kernel`).
 
 ## Kernel
