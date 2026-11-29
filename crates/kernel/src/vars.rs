@@ -18,7 +18,26 @@ pub const VD_GPU_CLOCK_IN_MHZ: u32 = 0x1c0;
 pub const VD_HSIO_CALIBRATION_LOCK: u32 = 0x1c1;
 pub const KE_CERT_MONITOR_DATA: u32 = 0x266;
 
-const ALL: [(u32, &str, u32); 10] = [
+const EX_CONSOLE_GAME_REGION: u32 = 0xc;
+const EX_EVENT_OBJECT_TYPE: u32 = 0xe;
+const EX_MUTANT_OBJECT_TYPE: u32 = 0x12;
+const IO_DEVICE_OBJECT_TYPE: u32 = 0x3a;
+const IO_FILE_OBJECT_TYPE: u32 = 0x3e;
+const XBOX_KRNL_BASE_VERSION: u32 = 0x157;
+pub const XEX_EXECUTABLE_MODULE_HANDLE: u32 = 0x193;
+
+const ALL: [(u32, &str, u32); 21] = [
+    (0x1ae, "ExLoadedCommandLine", 0x200),
+    (EX_CONSOLE_GAME_REGION, "ExConsoleGameRegion", 0x10),
+    (EX_EVENT_OBJECT_TYPE, "ExEventObjectType", 0x40),
+    (EX_MUTANT_OBJECT_TYPE, "ExMutantObjectType", 0x40),
+    (IO_DEVICE_OBJECT_TYPE, "IoDeviceObjectType", 0x40),
+    (IO_FILE_OBJECT_TYPE, "IoFileObjectType", 0x40),
+    (XBOX_KRNL_BASE_VERSION, "XboxKrnlBaseVersion", 0x10),
+    (XEX_EXECUTABLE_MODULE_HANDLE, "XexExecutableModuleHandle", 0x10),
+    (0x2db, "UsbdBootEnumerationDoneEvent", 0x20),
+    (0x2dc, "StfsDeviceErrorEvent", 0x20),
+    (0x2f1, "UsbdDriverLoadRequiredEvent", 0x20),
     (EX_THREAD_OBJECT_TYPE, "ExThreadObjectType", 0x40),
     (KE_DEBUG_MONITOR_DATA, "KeDebugMonitorData", 0x10),
     (KE_TIME_STAMP_BUNDLE, "KeTimeStampBundle", 0x18),
@@ -50,6 +69,8 @@ pub fn uptime_ms() -> u32 {
 
 /// Allocates and initialises the variables; starts the 1 ms updater of `KeTimeStampBundle`.
 pub fn init() {
+    // xam reads the kernel's private data page (hardware flags at 0x8E03860A) by absolute address.
+    mem::commit(0x8E03_8000, 0x4000);
     ADDRS.get_or_init(|| {
         START.get_or_init(Instant::now);
         let m: HashMap<u32, u32> = ALL.iter().map(|&(o, _, size)| (o, mem::sys_alloc(size, 16))).collect();
@@ -62,6 +83,11 @@ pub fn init() {
         mem::w16(v + 2, 0xFFFF);
         mem::w16(v + 4, 0xFFFF);
         mem::w8(v + 6, 0x80);
+        let bv = m[&XBOX_KRNL_BASE_VERSION];
+        mem::w16(bv, 2);
+        mem::w16(bv + 4, 17559);
+        mem::w8(bv + 6, 0x80);
+        mem::w32(m[&EX_CONSOLE_GAME_REGION], 0xFFFF_FFFF);
         let ts = m[&KE_TIME_STAMP_BUNDLE];
         update_time(ts);
         std::thread::Builder::new()

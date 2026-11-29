@@ -20,7 +20,10 @@ pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
 
 pub const T_NOTIFICATION_EVENT: u8 = 0;
 pub const T_SYNCHRONIZATION_EVENT: u8 = 1;
+pub const T_MUTANT: u8 = 2;
 pub const T_SEMAPHORE: u8 = 5;
+pub const T_NOTIFICATION_TIMER: u8 = 8;
+pub const T_SYNCHRONIZATION_TIMER: u8 = 9;
 pub const T_THREAD: u8 = 6;
 
 /// Pseudo handle of the calling thread.
@@ -93,11 +96,11 @@ pub fn resolve(g: &State, handle: u32) -> Option<u32> {
     g.handles.get(&handle).copied()
 }
 
-fn state_of(a: u32) -> i32 {
+pub fn state_of(a: u32) -> i32 {
     mem::r32(a + 4) as i32
 }
 
-fn set_state(a: u32, v: i32) {
+pub fn set_state(a: u32, v: i32) {
     mem::w32(a + 4, v as u32);
 }
 
@@ -112,14 +115,14 @@ pub fn init_header(a: u32, kind: u8, state: i32) {
 
 fn ready(a: u32) -> bool {
     match mem::r8(a) & 0x7f {
-        T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
+        T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_MUTANT | T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
         t => rt::fatal(&format!("wait on unsupported dispatcher object type {t} at {a:#010x}")),
     }
 }
 
 fn consume(a: u32) {
     match mem::r8(a) & 0x7f {
-        T_SYNCHRONIZATION_EVENT => set_state(a, 0),
+        T_SYNCHRONIZATION_EVENT | T_SYNCHRONIZATION_TIMER | T_MUTANT => set_state(a, 0),
         T_SEMAPHORE => set_state(a, state_of(a) - 1),
         _ => {}
     }
@@ -167,11 +170,11 @@ pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
     }
 }
 
-fn current_kthread() -> u32 {
+pub fn current_kthread() -> u32 {
     thread::current().map(|b| b.kthread).unwrap_or(1)
 }
 
-fn event_set(ev: u32) -> u32 {
+pub fn event_set(ev: u32) -> u32 {
     let _g = lock();
     let prev = state_of(ev);
     set_state(ev, 1);
@@ -257,7 +260,7 @@ fn dpc_worker_start() {
     .expect("dpc worker");
 }
 
-fn dpc_insert(dpc: u32, a1: u32, a2: u32) -> u32 {
+pub fn dpc_insert(dpc: u32, a1: u32, a2: u32) -> u32 {
     let mut g = lock();
     if !g.dpc_pending.insert(dpc) {
         return 0;

@@ -82,7 +82,11 @@ crate::exports! { EXPORTS;
         c.ret(prev);
     };
     0x0097, xboxkrnl_0097, "KeSetAffinityThread", |c| {
-        let (t, mask, prev) = (c.arg(3), c.arg(4), c.arg(5));
+        let (mut t, mask, prev) = (c.arg(3), c.arg(4), c.arg(5));
+        if t >= 0xF800_0000 {
+            // xam passes the handle it got from ExCreateThread.
+            t = sync::resolve(&lock(), t).unwrap_or(0);
+        }
         if mask == 0 {
             c.ret(STATUS_INVALID_PARAMETER);
         } else {

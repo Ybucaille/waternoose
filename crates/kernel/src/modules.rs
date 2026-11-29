@@ -26,6 +26,13 @@ pub fn register(name: &str, base: u32, resources: Vec<(String, u32, u32)>, expor
     handle
 }
 
+/// Handle of a loaded module by file name (`xam.xex`, `dash.xex`, `xboxkrnl.exe`) or bare name; the
+/// kernel itself has no recompiled image.
+pub fn handle_by_name(name: &str) -> Option<u32> {
+    let stem = name.rsplit(['\\', '/']).next()?.split('.').next()?.to_ascii_lowercase();
+    MODULES.lock().unwrap().iter().find(|m| m.name.eq_ignore_ascii_case(&stem)).map(|m| m.handle)
+}
+
 fn find(handle: u32) -> Option<ModuleInfo> {
     MODULES.lock().unwrap().iter().find(|m| m.handle == handle).cloned()
 }

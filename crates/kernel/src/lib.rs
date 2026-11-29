@@ -13,6 +13,8 @@ pub mod sync;
 pub mod threads;
 pub mod vars;
 pub mod video;
+pub mod xam_stubs;
+pub mod xam_support;
 
 include!(concat!(env!("OUT_DIR"), "/names.rs"));
 
