@@ -863,6 +863,7 @@ fn export_name(module: &str, ordinal: u32) -> String {
 /// * `exports.c` (when the module exports code): `export_<module>_<ordinal>` entry points.
 pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(String, String)> {
     let mut files = Vec::new();
+    let mut all_callees = BTreeSet::new();
     for (n, chunk) in funcs.chunks(FUNCS_PER_FILE).enumerate() {
         let mut body = String::new();
         let mut callees = BTreeSet::new();
@@ -876,6 +877,7 @@ pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(S
         }
         text.push('\n');
         text.push_str(&body);
+        all_callees.extend(callees);
         files.push((format!("recomp_{n:04}.c"), text));
     }
     let module = &img.module;
@@ -910,6 +912,18 @@ pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(S
         files.push(("imports.c".into(), t));
     }
     let known: BTreeSet<u32> = funcs.iter().map(|f| f.begin).collect();
+    // A function that falls through a call that never returns ends at padding, not at a function: the
+    // tail call to that address needs a target, which reports the address if it is ever reached.
+    let dead_ends: Vec<u32> =
+        all_callees.iter().copied().filter(|a| !known.contains(a) && !thunks.iter().any(|i| i.addr == *a)).collect();
+    if !dead_ends.is_empty() {
+        let mut t = String::from("#include \"ppc.h\"\n\n");
+        for a in &dead_ends {
+            let word = img.word(*a).unwrap_or(0);
+            let _ = writeln!(t, "void {}(PPCContext *restrict c) {{ rt_unimplemented(c, 0x{a:08X}u, 0x{word:08X}u); }}", func_name(*a));
+        }
+        files.push(("dead_ends.c".into(), t));
+    }
     let exports: Vec<_> = img.exports.iter().filter(|(_, a)| known.contains(a)).collect();
     if !exports.is_empty() {
         let mut t = String::from("#include \"ppc.h\"\n\n");

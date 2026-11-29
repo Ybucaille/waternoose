@@ -6,7 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CFLAGS: &[&str] = &["-O2", "-march=x86-64-v2", "-fPIC", "-w", "-fno-strict-aliasing"];
-const JOBS: usize = 2;
+/// Two clang jobs, one when less than 6 GB of memory is available (recompiled xam and dash are large).
+fn jobs() -> usize {
+    let avail_kb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()))
+        .unwrap_or(0);
+    if avail_kb < 6 * 1024 * 1024 { 1 } else { 2 }
+}
 
 pub fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -39,7 +46,8 @@ pub fn ensure(xex: &[u8], module: &str, force: bool) -> Result<PathBuf, String> 
     let src = dir.join("c");
     let _ = std::fs::remove_dir_all(&src);
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    let img = Image::from_xex(xex)?;
+    let mut img = Image::from_xex(xex)?;
+    img.module = module.to_string();
     let an = analyse(&img, &[]);
     let funcs: Vec<_> = an.functions.values().collect();
     let mut stats = Stats::default();
@@ -56,9 +64,10 @@ pub fn ensure(xex: &[u8], module: &str, force: bool) -> Result<PathBuf, String> 
         objs.push(o.clone());
         pending.push((c, o));
     }
+    let jobs = jobs();
     let mut running: Vec<(std::process::Child, PathBuf)> = Vec::new();
     while !pending.is_empty() || !running.is_empty() {
-        while running.len() < JOBS && !pending.is_empty() {
+        while running.len() < jobs && !pending.is_empty() {
             let (c, o) = pending.pop().unwrap();
             let child = Command::new("clang")
                 .args(CFLAGS)
