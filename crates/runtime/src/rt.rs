@@ -105,20 +105,23 @@ pub unsafe extern "C" fn rt_syscall(_c: *mut PPCContext, addr: u32) {
     fatal(&format!("rt_syscall: sc at {addr:#010x}"))
 }
 
-/// `mfmsr` reads the machine state; `mtmsr(d)` is ignored (guest code only uses it to mask interrupts
-/// around `lwarx`/`stwcx.` loops, and there are no interrupts here).
+/// `mfmsr` reads the thread's machine state; `mtmsr(d)` writes its external-interrupt-enable bit (the only
+/// bit guest code changes: it masks interrupts around `lwarx`/`stwcx.` loops). There are no interrupts here,
+/// so the bit is bookkeeping only; the spin locks it guards are real host locks.
 ///
 /// # Safety
 /// Live context.
 #[no_mangle]
 pub unsafe extern "C" fn rt_privileged(c: *mut PPCContext, addr: u32, insn: u32) {
+    const MSR_EE: u64 = 0x8000;
     let xo = (insn >> 1) & 0x3ff;
     let reg = ((insn >> 21) & 31) as usize;
+    // SAFETY: live context.
+    let c = unsafe { &mut *c };
     if insn >> 26 == 31 && xo == 83 {
-        // SAFETY: live context.
-        unsafe { (*c).r[reg] = crate::ctx::MSR_DEFAULT };
+        c.r[reg] = c.msr;
     } else if insn >> 26 == 31 && (xo == 146 || xo == 178) {
-        // nothing to do
+        c.msr = (c.msr & !MSR_EE) | (c.r[reg] & MSR_EE);
     } else {
         fatal(&format!("rt_privileged: instruction {insn:#010x} at {addr:#010x}"))
     }
