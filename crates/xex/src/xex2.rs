@@ -425,8 +425,11 @@ impl<'a> Xex<'a> {
         if b.len() < 12 {
             return Err(Error::Truncated { what: "import libraries" });
         }
+        // Header: total size, size of the name table, number of names. The libraries follow the name
+        // table up to the total size; their count is not stored (dash.xex 17559: 2 names, 3 libraries,
+        // two of them `xam.xex`).
+        let total = (be32(b, 0) as usize).min(b.len());
         let strings_size = be32(b, 4) as usize;
-        let count = be32(b, 8) as usize;
         need(b, 12, strings_size, "import library names")?;
         let names: Vec<String> = b[12..12 + strings_size]
             .split(|&c| c == 0)
@@ -435,8 +438,7 @@ impl<'a> Xex<'a> {
             .collect();
         let mut off = 12 + strings_size;
         let mut libs = Vec::new();
-        for _ in 0..count {
-            need(b, off, 0x28, "import library")?;
+        while off + 0x28 <= total {
             let size = be32(b, off) as usize;
             if size < 0x28 {
                 return Err(Error::Invalid(format!("import library size {size:#x}")));
@@ -744,6 +746,35 @@ mod tests {
 
     fn put32(d: &mut [u8], o: usize, v: u32) {
         d[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+
+    /// The header stores the number of names, not of libraries: three libraries, two of them on name 0.
+    #[test]
+    fn import_libraries_run_to_the_header_end() {
+        let names = b"xam.xex\0xboxkrnl.exe\0\0\0\0";
+        let lib = |name: u16, recs: &[u32]| {
+            let mut e = vec![0u8; 0x28 + 4 * recs.len()];
+            let n = e.len() as u32;
+            put32(&mut e, 0, n);
+            e[0x24..0x26].copy_from_slice(&name.to_be_bytes());
+            e[0x26..0x28].copy_from_slice(&(recs.len() as u16).to_be_bytes());
+            for (i, r) in recs.iter().enumerate() {
+                put32(&mut e, 0x28 + 4 * i, *r);
+            }
+            e
+        };
+        let mut b = vec![0u8; 12];
+        put32(&mut b, 4, names.len() as u32);
+        put32(&mut b, 8, 2);
+        b.extend_from_slice(names);
+        for l in [lib(0, &[1, 2]), lib(0, &[3]), lib(1, &[4, 5, 6])] {
+            b.extend_from_slice(&l);
+        }
+        let total = b.len() as u32;
+        put32(&mut b, 0, total);
+        let libs = Xex::parse_imports(&b).unwrap();
+        let got: Vec<(&str, usize)> = libs.iter().map(|l| (l.name.as_str(), l.records.len())).collect();
+        assert_eq!(got, [("xam.xex", 2), ("xam.xex", 1), ("xboxkrnl.exe", 3)]);
     }
 
     /// Synthetic big-endian PE: one `.text` section.

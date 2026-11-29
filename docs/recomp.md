@@ -265,11 +265,12 @@ Each import record address points to a word `type << 24 | library << 16 | ordina
 import is a slot only. The import blocks of a library list slots and thunks alternately; pairs are matched by
 (library, ordinal).
 
-Checked on dash.xex 17559: both import blocks have `name_index` 0 and the same id because both are
-`xam.xex` (623 + 421 records): every record word carries library byte 0, and ordinals such as `0x885` and
-`0xaf3` are far beyond `xboxkrnl` (≈ 0x340 ordinals). dash.xex imports nothing directly from the kernel;
-the name table merely lists `xboxkrnl.exe` too. (Far Cry 3 imports both `xam.xex` and `xboxkrnl.exe`.)
-dash has 522 thunks and 522 slots; xam.xex 443 and 463 (the 20 extra slots are variable imports).
+Checked on dash.xex 17559: the header's third word counts the *names*, not the libraries; the libraries
+follow the name table up to the header's total size. dash.xex has 2 names and 3 libraries: two `xam.xex`
+blocks (`name_index` 0, same id, 623 + 421 records: 522 functions, slot in one block and thunk in the other)
+and one `xboxkrnl.exe` block (584 records: 284 functions, 16 variables). Every record word carries the
+library byte of its block's name. (Far Cry 3 imports both `xam.xex` and `xboxkrnl.exe`.) dash has 806 thunks
+and 822 slots; xam.xex 443 and 463 (the 20 extra slots are variable imports).
 
 Thunk addresses are not code of the module: discovery rejects every seed inside a 16-byte thunk record
 (otherwise its `mtctr`/`bctr` tail became a fake function).
