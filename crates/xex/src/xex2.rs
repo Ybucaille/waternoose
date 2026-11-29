@@ -729,7 +729,7 @@ pub fn parse_exports(img: &[u8], image_base: u32, table: u32) -> Vec<(u32, u32)>
     if o == 0 || o.checked_add(0x2c).is_none_or(|e| e > img.len()) || be32(img, o + 4) != 0x0048_5645 {
         return vec![];
     }
-    let base = be32(img, o + 0x20) << 16;
+    let base = image_base; // the table repeats the linked address, which is not the load address of the DLLs
     let count = (be32(img, o + 0x24) as usize).min((img.len() - o - 0x2c) / 4);
     let first = be32(img, o + 0x28);
     (0..count)

@@ -48,7 +48,9 @@ impl Image {
         if pe.machine != xex2::MACHINE_POWERPC_BE {
             return Err(format!("unexpected PE machine {:#x}", pe.machine));
         }
-        let base = pe.image_base;
+        // The PE header keeps the address the module was linked for; the image itself is already relocated to the
+        // load address of the security info (the DLLs of the update), where the entry point and imports are too.
+        let base = x.image_base_address.unwrap_or(pe.image_base);
         let exec = pe
             .sections
             .iter()
