@@ -143,10 +143,107 @@ pub fn read_timeout(ptr: u32) -> Option<Duration> {
     }
 }
 
+/// Who created a dispatcher object: `(kind, creator's thread, guest return address)`.
+static OBJ_INFO: Mutex<Vec<(u32, String, String, u32)>> = Mutex::new(Vec::new());
+
+/// Remembers the creator of the dispatcher object at `a` (the guest address that called the kernel).
+pub fn note_object(a: u32, kind: &str, lr: u32) {
+    let t = std::thread::current();
+    let mut v = OBJ_INFO.lock().unwrap();
+    v.retain(|o| o.0 != a);
+    v.push((a, kind.to_string(), t.name().unwrap_or("?").to_string(), lr));
+}
+
+fn describe(a: u32) -> String {
+    let kind = match mem::r8(a) & 0x7f {
+        T_NOTIFICATION_EVENT => "notification event",
+        T_SYNCHRONIZATION_EVENT => "synchronization event",
+        T_MUTANT => "mutant",
+        T_SEMAPHORE => "semaphore",
+        T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER => "timer",
+        T_THREAD => "thread",
+        _ => "?",
+    };
+    match OBJ_INFO.lock().unwrap().iter().find(|o| o.0 == a) {
+        Some(o) => format!("{kind} {a:#010x} (created by {} at {} as {})", o.2, crate::modules::describe_address(o.3), o.1),
+        None => format!("{kind} {a:#010x} (header set up by the guest, in {})", crate::modules::describe_address(a)),
+    }
+}
+
+/// Threads blocked in a kernel wait: `(thread name, objects, since)`.
+type Waiter = (String, Vec<u32>, Instant, u32);
+
+static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Guest return address of the kernel wait the thread is entering (for the wait report).
+    static WAIT_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Records the guest call site of the wait the current thread is about to start.
+pub fn set_wait_site(lr: u32) {
+    WAIT_SITE.set(lr);
+}
+
+/// Number of threads blocked in a kernel wait or sleeping (guest threads at rest).
+pub fn blocked_threads() -> usize {
+    WAITERS.lock().unwrap().len()
+}
+
+/// Waits until every other guest thread is at rest (blocked or sleeping) for `calm`, at most `limit`; returns whether
+/// that happened. The calling thread counts as at rest.
+pub fn wait_for_quiet(calm: Duration, limit: Duration) -> bool {
+    let t0 = Instant::now();
+    let mut since = Instant::now();
+    while t0.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+        if blocked_threads() + 1 < thread::thread_ids().len() {
+            since = Instant::now();
+        } else if since.elapsed() >= calm {
+            return true;
+        }
+    }
+    false
+}
+
+/// Human-readable list of the threads currently blocked in a wait, with what they wait on.
+pub fn wait_report() -> String {
+    let w = WAITERS.lock().unwrap();
+    let mut s = format!("[kernel] {} thread(s) blocked in a kernel wait\n", w.len());
+    for (name, objs, since, site) in w.iter() {
+        let list: Vec<String> = objs.iter().map(|&o| describe(o)).collect();
+        let on = if list.is_empty() { "a sleep".to_string() } else { list.join(" | ") };
+        s.push_str(&format!("  {name} for {:.1} s at {} on {on}\n", since.elapsed().as_secs_f64(), crate::modules::describe_address(*site)));
+    }
+    s
+}
+
+pub struct WaitMark;
+impl WaitMark {
+    pub fn new(objs: &[u32]) -> WaitMark {
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        WAITERS.lock().unwrap().push((name, objs.to_vec(), Instant::now(), WAIT_SITE.get()));
+        WaitMark
+    }
+}
+impl Drop for WaitMark {
+    fn drop(&mut self) {
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let mut w = WAITERS.lock().unwrap();
+        if let Some(i) = w.iter().position(|x| x.0 == name) {
+            w.remove(i);
+        }
+    }
+}
+
 /// Waits for `objs` (guest addresses); returns the NT status (`WAIT_0 + index` or timeout).
 pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
     let deadline = timeout.map(|d| Instant::now() + d);
     let mut g = lock();
+    // xam hands kernel handles to the `Ke` waits: those resolve to their objects.
+    let mapped: Vec<u32> = objs.iter().map(|&o| if o >= 0xF800_0000 { resolve(&g, o).unwrap_or(o) } else { o }).collect();
+    let objs = &mapped[..];
+    let mut mark = None;
     loop {
         if all {
             if objs.iter().all(|&o| ready(o)) {
@@ -157,11 +254,19 @@ pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
             consume(objs[i]);
             return i as u32;
         }
+        if mark.is_none() {
+            mark = Some(WaitMark::new(objs));
+        }
         match deadline {
             None => g = wait_cv(g, None),
             Some(d) => {
                 let now = Instant::now();
                 if now >= d {
+                    if timeout == Some(Duration::ZERO) {
+                        // A poll: guests that spin on one would otherwise pin a core.
+                        drop(g);
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
                     return STATUS_TIMEOUT;
                 }
                 g = wait_cv(g, Some(d - now));
@@ -297,6 +402,7 @@ crate::exports! { EXPORTS;
         let s = c.arg(3);
         init_header(s, T_SEMAPHORE, c.arg(4) as i32);
         mem::w32(s + 0x10, c.arg(5));
+        note_object(s, "KeInitializeSemaphore", c.lr as u32);
     };
     0x0088, xboxkrnl_0088, "KeReleaseSemaphore", |c| {
         let s = c.arg(3);
@@ -323,6 +429,7 @@ crate::exports! { EXPORTS;
         let kind = if c.arg(5) == 0 { T_NOTIFICATION_EVENT } else { T_SYNCHRONIZATION_EVENT };
         let ev = mem::sys_alloc(0x10, 16);
         init_header(ev, kind, (c.arg(6) != 0) as i32);
+        note_object(ev, "NtCreateEvent", c.lr as u32);
         let mut g = lock();
         let h = new_handle(&mut g, ev);
         if c.arg(3) != 0 {
@@ -331,14 +438,17 @@ crate::exports! { EXPORTS;
         c.ret(STATUS_SUCCESS);
     };
     0x00b0, xboxkrnl_00b0, "KeWaitForSingleObject", |c| {
+        set_wait_site(c.lr as u32);
         let r = wait_objects(&[c.arg(3)], false, read_timeout(c.arg(7)));
         c.ret(r);
     };
     0x00fd, xboxkrnl_00fd, "NtWaitForSingleObjectEx", |c| {
+        set_wait_site(c.lr as u32);
         let r = wait_single_handle(c.arg(3), c.arg(6));
         c.ret(r);
     };
     0x00af, xboxkrnl_00af, "KeWaitForMultipleObjects", |c| {
+        set_wait_site(c.lr as u32);
         let n = c.arg(3) as usize;
         let objs: Vec<u32> = (0..n).map(|i| mem::r32(c.arg(4) + 4 * i as u32)).collect();
         let r = wait_objects(&objs, c.arg(5) == 0, read_timeout(c.arg(9)));
@@ -346,6 +456,7 @@ crate::exports! { EXPORTS;
     };
     0x005a, xboxkrnl_005a, "KeDelayExecutionThread", |c| {
         if let Some(d) = read_timeout(c.arg(5)) {
+            let _mark = WaitMark::new(&[]);
             std::thread::sleep(d);
         }
         c.ret(STATUS_SUCCESS);

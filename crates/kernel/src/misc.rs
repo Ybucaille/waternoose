@@ -10,7 +10,6 @@ const STATUS_INVALID_PARAMETER_1: u32 = 0xC000_00EF;
 const STATUS_INVALID_PARAMETER_2: u32 = 0xC000_00F0;
 const STATUS_INVALID_PARAMETER_3: u32 = 0xC000_00F1;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
-const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
 const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 
 /// ExGetXConfigSetting(category, setting, buffer, size, required*): 720p 16:9 defaults.
@@ -97,11 +96,17 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
     };
     mem::w32(driver_out, 0x4155_0000 | index);
     let b = thread::new_blocks(0x10000, cb);
-    thread::spawn("kernel-audio", b, move |ctx| loop {
+    thread::spawn("kernel-audio", b, move |ctx| {
+        // The client builds the object its callback reads after this call returns: the driver waits for the
+        // other threads to be at rest (the client's init is over) before its first request, 3 s at most.
+        std::thread::sleep(Duration::from_millis(50));
+        crate::sync::wait_for_quiet(Duration::from_millis(50), Duration::from_secs(3));
+        loop {
         std::thread::sleep(Duration::from_micros(5333));
         let live = AUDIO_CLIENTS.lock().unwrap().get(index as usize).is_some_and(|c| c.0 != 0);
         if live {
             rt::guest_call_args(ctx, cb, &[arg]);
+        }
         }
     })
     .expect("audio thread");
@@ -148,15 +153,7 @@ crate::exports! { EXPORTS;
         c.ret(r as u32);
     };
     0x018a, xboxkrnl_018a, "XeCryptRandom", |c| { xe_crypt_random(c.arg(3), c.arg(4)); c.ret(0) };
-    0x00d2, xboxkrnl_00d2, "NtCreateFile", |c| c.ret(STATUS_NO_SUCH_FILE);
-    0x00df, xboxkrnl_00df, "NtOpenFile", |c| c.ret(STATUS_NO_SUCH_FILE);
-    0x00e4, xboxkrnl_00e4, "NtQueryDirectoryFile", |c| c.ret(STATUS_NO_SUCH_FILE);
-    0x00e7, xboxkrnl_00e7, "NtQueryFullAttributesFile", |c| c.ret(STATUS_NO_SUCH_FILE);
-    0x00e8, xboxkrnl_00e8, "NtQueryInformationFile", |c| c.ret(STATUS_INVALID_PARAMETER);
-    0x00ef, xboxkrnl_00ef, "NtQueryVolumeInformationFile", |c| c.ret(STATUS_INVALID_PARAMETER);
-    0x00f0, xboxkrnl_00f0, "NtReadFile", |c| c.ret(STATUS_INVALID_PARAMETER);
     0x00f1, xboxkrnl_00f1, "NtReadFileScatter", |c| c.ret(STATUS_INVALID_PARAMETER);
-    0x00f7, xboxkrnl_00f7, "NtSetInformationFile", |c| c.ret(STATUS_INVALID_PARAMETER);
     0x00ff, xboxkrnl_00ff, "NtWriteFile", |c| c.ret(STATUS_INVALID_PARAMETER);
     0x01f3, xboxkrnl_01f3, "XAudioRegisterRenderDriverClient", |c| { let r = audio_register(c.arg(3), c.arg(4)); c.ret(r) };
     0x01f4, xboxkrnl_01f4, "XAudioUnregisterRenderDriverClient", |c| { audio_unregister(c.arg(3)); c.ret(0) };
@@ -182,9 +179,6 @@ crate::stubs! { STUBS;
     0x006b, xboxkrnl_006b, "KeLockL2", 0;
     0x006c, xboxkrnl_006c, "KeUnlockL2", 0;
     0x0099, xboxkrnl_0099, "KeSetBasePriorityThread", 0;
-    0x009a, xboxkrnl_009a, "KeSetCurrentProcessType", 0;
-    0x0103, xboxkrnl_0103, "ObCreateSymbolicLink", 0;
-    0x0104, xboxkrnl_0104, "ObDeleteSymbolicLink", 0;
 }
 
 #[cfg(test)]

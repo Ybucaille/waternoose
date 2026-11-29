@@ -5,6 +5,20 @@ use runtime::mem;
 use runtime::{rt, thread, PPCContext};
 
 const CREATE_SUSPENDED: u32 = 1;
+
+thread_local! {
+    /// Process type of the calling thread: 1 title (the default), 2 system (xam and its threads).
+    static PROCESS_TYPE: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// Sets the process type of the calling thread (`KeSetCurrentProcessType`); threads it creates inherit it.
+pub fn set_process_type(t: u32) {
+    PROCESS_TYPE.set(t);
+}
+
+pub fn process_type() -> u32 {
+    PROCESS_TYPE.get()
+}
 /// Offset in the KTHREAD where the exit status is kept.
 const KTHREAD_EXIT_STATUS: u32 = 0x1D0;
 
@@ -39,8 +53,11 @@ fn create_thread(c: &mut PPCContext) -> u32 {
         mem::w32(id_ptr, b.thread_id);
     }
     let name = format!("guest-{:x}", b.thread_id);
+    sync::note_object(b.kthread, &format!("ExCreateThread, start {}", crate::modules::describe_address(start)), c.lr as u32);
     let kthread = b.kthread;
+    let ptype = process_type();
     thread::spawn(&name, b, move |cx| {
+        set_process_type(ptype);
         {
             let mut g = lock();
             while g.suspend.get(&kthread).copied().unwrap_or(0) > 0 {
@@ -72,8 +89,9 @@ crate::exports! { EXPORTS;
     0x000d, xboxkrnl_000d, "ExCreateThread", |c| { let r = create_thread(c); c.ret(r) };
     0x0019, xboxkrnl_0019, "ExTerminateThread", |c| terminate_thread(c.arg(3));
     0x0092, xboxkrnl_0092, "KeResumeThread", |c| {
-        let t = c.arg(3);
         let mut g = lock();
+        // Handles (as ExCreateThread returns them) and KTHREAD pointers are both accepted.
+        let t = if c.arg(3) >= 0xF800_0000 { sync::resolve(&g, c.arg(3)).unwrap_or(0) } else { c.arg(3) };
         let prev = g.suspend.get(&t).copied().unwrap_or(0);
         if prev > 0 {
             g.suspend.insert(t, prev - 1);
@@ -97,10 +115,15 @@ crate::exports! { EXPORTS;
             c.ret(STATUS_SUCCESS);
         }
     };
-    0x0066, xboxkrnl_0066, "KeGetCurrentProcessType", |c| c.ret(1);
+    0x0066, xboxkrnl_0066, "KeGetCurrentProcessType", |c| c.ret(process_type());
+    0x009a, xboxkrnl_009a, "KeSetCurrentProcessType", |c| { set_process_type(c.arg(3)); c.ret(0) };
     0x00cf, xboxkrnl_00cf, "NtClose", |c| {
         let mut g = lock();
-        let ok = g.handles.remove(&c.arg(3)).is_some();
+        let obj = g.handles.remove(&c.arg(3));
+        if let Some(o) = obj {
+            crate::fs::closed(o);
+        }
+        let ok = obj.is_some();
         c.ret(if ok { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE });
     };
     0x00da, xboxkrnl_00da, "NtDuplicateObject", |c| {

@@ -4,7 +4,9 @@
 //! result in `r3`. The launcher is linked with `-rdynamic`, so the weak references of a recompiled
 //! module's import thunks bind to these functions when the module is `dlopen`ed.
 
+pub mod dash_support;
 pub mod exports;
+pub mod fs;
 pub mod fmt;
 pub mod memory;
 pub mod misc;
@@ -14,6 +16,7 @@ pub mod threads;
 pub mod vars;
 pub mod video;
 pub mod xam_stubs;
+pub mod xecrypt;
 pub mod xam_support;
 
 include!(concat!(env!("OUT_DIR"), "/names.rs"));

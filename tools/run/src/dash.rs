@@ -25,10 +25,16 @@ fn symbol_exists(name: &str) -> bool {
 /// Builds (cached), maps and dlopens one module, fills its import slots and registers it with the kernel.
 fn load(path: &str, name: &str, rebuild: bool) -> Result<Loaded, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let x = Xex::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    let mut img = recomp::Image::from_xex(&bytes)?;
-    img.module = name.to_string();
     let so = modbuild::ensure(&bytes, name, rebuild)?;
+    load_bytes(&bytes, name, so)
+}
+
+/// Maps and dlopens one module whose shared object is `so`, fills its import slots and registers it.
+fn load_bytes(bytes: &[u8], name: &str, so: std::path::PathBuf) -> Result<Loaded, String> {
+    let path = name;
+    let x = Xex::parse(bytes).map_err(|e| format!("{path}: {e}"))?;
+    let mut img = recomp::Image::from_xex(bytes)?;
+    img.module = name.to_string();
     let size = x.security.image_size.max(img.data.len() as u32);
     mem::map_image(img.base, size, &img.data);
 
@@ -93,7 +99,68 @@ fn load(path: &str, name: &str, rebuild: bool) -> Result<Loaded, String> {
     }
     let resources = x.resources.iter().map(|r| (r.name.clone(), r.address, r.size)).collect();
     let handle = kernel::modules::register(name, img.base, resources, img.exports.iter().map(|&(o, a)| (o, a)).collect());
+    if let Some(e) = x.entry_point {
+        kernel::modules::set_entry(handle, e, x.default_stack_size.unwrap_or(0x100000).max(0x100000), x.module_flags & 0x8 != 0);
+    }
     Ok(Loaded { name: name.to_string(), handle, entry: x.entry_point, stack: x.default_stack_size.unwrap_or(0x100000).max(0x100000) })
+}
+
+/// Auxiliary modules of the update package (`$flash_<name>.xex`): built into the cache before the run (`WN_AUX`,
+/// default `hud,ximecore`), loaded when the guest asks for them with `XexLoadImage`.
+fn prepare_auxiliary(rebuild: bool) {
+    let list = std::env::var("WN_AUX").unwrap_or_else(|_| "hud,ximecore".to_string());
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match kernel::fs::flash_file(&format!("$flash_{name}.xex")) {
+            Some(b) => {
+                if let Err(e) = modbuild::ensure(&b, name, rebuild) {
+                    eprintln!("[run] auxiliary module {name}: {e}");
+                }
+            }
+            None => eprintln!("[run] auxiliary module {name}: not in the update package"),
+        }
+    }
+    kernel::modules::set_image_loader(Box::new(|name| {
+        let bytes = kernel::fs::flash_file(&format!("$flash_{name}.xex"))?;
+        let Some(so) = modbuild::lookup(&bytes, name) else {
+            eprintln!("[run] module {name} is in the update package but not in the cache: build it with WN_AUX={name}");
+            return None;
+        };
+        match load_bytes(&bytes, name, so) {
+            Ok(m) => Some(m.handle),
+            Err(e) => {
+                eprintln!("[run] cannot load {name}: {e}");
+                None
+            }
+        }
+    }));
+}
+
+/// xam finishes its start on its worker threads (it loads `hud`, registers devices...) after `DllMain` returns; the
+/// console takes milliseconds for it and the recompiled run less, but the title must not start before it is over.
+/// Waits until every guest thread other than the caller is at rest (blocked or sleeping) for 100 ms, 5 s at most.
+fn settle() {
+    let t0 = Instant::now();
+    let calm = kernel::sync::wait_for_quiet(Duration::from_millis(100), Duration::from_secs(5));
+    eprintln!("[run] xam settled: {} after {:.0?} ({} thread(s) at rest of {})", if calm { "yes" } else { "no" }, t0.elapsed(), kernel::sync::blocked_threads(), runtime::thread::thread_ids().len());
+}
+
+fn xam_export(m: &Loaded, ordinal: u32) -> Option<u32> {
+    let out = mem::sys_alloc(4, 4);
+    (kernel::modules::get_procedure(m.handle, ordinal, out) == 0).then(|| mem::r32(out))
+}
+
+/// Mounts the update package behind `\Device\Flash` (`WN_FLASH`, else the xeBuild 17559 package of `dumps/public`).
+fn mount_flash() {
+    let path = std::env::var("WN_FLASH").unwrap_or_else(|_| {
+        modbuild::repo_root().join("dumps/public/jrunner-V3.4.0-r8/xeBuild__17559__su20076000_00000000").to_string_lossy().into_owned()
+    });
+    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(kernel::fs::Flash::open) {
+        Ok(f) => {
+            kernel::fs::mount_flash(f);
+            eprintln!("[run] \\Device\\Flash = {path} ({} entries)", kernel::fs::flash_files());
+        }
+        Err(e) => eprintln!("[run] update package {path}: {e}: \\Device\\Flash stays empty"),
+    }
 }
 
 pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
@@ -104,6 +171,7 @@ pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
     if let Err(e) = kernel::init() {
         return fail(&e);
     }
+    mount_flash();
     let t_load = Instant::now();
     let xam = match load(&xam_path, "xam", rebuild) {
         Ok(m) => m,
@@ -119,16 +187,35 @@ pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
     }
     let Some(entry) = xam.entry else { return fail("xam has no entry point") };
     eprintln!("[run] calling {}'s DllMain({:#x}, 1, 0) at {entry:#010x} (title module {} = {:#x})", xam.name, xam.handle, dash.name, dash.handle);
+    prepare_auxiliary(rebuild);
     let blocks = thread::new_blocks(xam.stack, entry);
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();
     let handle = xam.handle;
+    let Some(launch) = xam_export(&xam, 0x1A4) else { return fail("xam does not export XamLoaderLaunchTitle (0x1A4)") };
     thread::spawn("xam-dllmain", blocks, move |ctx| {
+        kernel::threads::set_process_type(2); // xam is part of the system process
         ctx.r[3] = u64::from(handle);
         ctx.r[4] = 1;
         ctx.r[5] = 0;
         rt::guest_call(ctx, entry);
-        let _ = tx.send(ctx.r[3] as u32);
+        let r3 = ctx.r[3] as u32;
+        for a in std::env::var("WN_PEEK").unwrap_or_default().split(',').filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+            eprintln!("[run] peek {a:#010x} = {:#010x}", mem::r32(a));
+        }
+        let _ = tx.send(r3);
+        if r3 == 1 && std::env::var_os("WN_NOLAUNCH").is_none() {
+            settle();
+            // As the console does: XAM launches the dashboard (`XamLoaderLaunchTitle`, ordinal 0x1A4).
+            let path = mem::sys_alloc(0x40, 4);
+            mem::write_bytes(path, b"\\SystemRoot\\dash.xex\0");
+            if kernel::modules::title_started() {
+                eprintln!("[run] xam already started the dashboard by itself: no second XamLoaderLaunchTitle");
+            } else {
+                let r = rt::guest_call_args(ctx, launch, &[path, 0]);
+                eprintln!("[run] XamLoaderLaunchTitle returned {r:#x}");
+            }
+        }
     })
     .expect("spawn");
     let limit = std::env::var("WN_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(60u64);
@@ -138,6 +225,10 @@ pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
             // Threads started by the subsystem inits keep running for a moment: a fault there is reported too.
             let grace = std::env::var("WN_GRACE_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(500u64);
             std::thread::sleep(Duration::from_millis(grace));
+            eprint!("{}", kernel::sync::wait_report());
+            if std::env::var_os("WN_DUMP").is_some() {
+                rt::dump_all_threads();
+            }
             i32::from(r3 != 1)
         }
         Err(_) => {

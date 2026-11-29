@@ -259,8 +259,14 @@ crate::exports! { EXPORTS;
     0x0154, xboxkrnl_0154, "KeTlsGetValue", |c| { let v = tls_get(c.arg(3)); c.ret(v) };
     0x0155, xboxkrnl_0155, "KeTlsSetValue", |c| { tls_set(c.arg(3), c.arg(4)); c.ret(1) };
     0x0195, xboxkrnl_0195, "XexGetModuleHandle", |c| {
-        let name = mem::cstr(c.arg(3));
-        match crate::modules::handle_by_name(&name) {
+        // A null name is the calling process's executable (the title).
+        let name = if c.arg(3) == 0 { String::new() } else { mem::cstr(c.arg(3)) };
+        let found = if c.arg(3) == 0 {
+            crate::vars::address(crate::vars::XEX_EXECUTABLE_MODULE_HANDLE).map(mem::r32).filter(|&h| h != 0)
+        } else {
+            crate::modules::handle_by_name(&name)
+        };
+        match found {
             Some(h) => {
                 if c.arg(4) != 0 {
                     mem::w32(c.arg(4), h);

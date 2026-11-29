@@ -28,6 +28,15 @@ pub fn cache_dir(xex: &[u8]) -> PathBuf {
     repo_root().join("cache").join(hex(&Sha1::digest(xex)))
 }
 
+/// The cached shared object of a module, when the cache has a current one (nothing is built).
+pub fn lookup(xex: &[u8], module: &str) -> Option<PathBuf> {
+    let header = std::fs::read(repo_root().join("crates/runtime/include/ppc.h")).ok()?;
+    let dir = cache_dir(xex);
+    let so = dir.join(format!("{module}.so"));
+    let stamp_ok = std::fs::read_to_string(dir.join("ppc.h.sha1")).is_ok_and(|s| s.trim() == hex(&Sha1::digest(&header)));
+    (so.exists() && stamp_ok).then_some(so)
+}
+
 /// Returns the path of the module's shared object, building it when the cache misses.
 pub fn ensure(xex: &[u8], module: &str, force: bool) -> Result<PathBuf, String> {
     let root = repo_root();

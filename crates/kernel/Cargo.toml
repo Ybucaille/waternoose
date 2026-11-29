@@ -10,3 +10,11 @@ publish.workspace = true
 [dependencies]
 runtime = { path = "../runtime" }
 libc = "0.2"
+xex = { path = "../xex" }
+des = "0.8"
+hmac = "0.12"
+md-5 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+sha1 = "0.10"
+num-bigint = "0.4"

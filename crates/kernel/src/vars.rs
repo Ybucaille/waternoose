@@ -62,9 +62,13 @@ pub fn name(ordinal: u32) -> Option<&'static str> {
     ALL.iter().find(|v| v.0 == ordinal).map(|v| v.1)
 }
 
+/// The guest's clock starts here: xam waits for hardware (an optical drive) during the first 5 s of uptime, which a
+/// console that has been on for a minute does not.
+const BOOT_OFFSET_MS: u32 = 60_000;
+
 /// Guest milliseconds since start (the `KeTimeStampBundle` tick count).
 pub fn uptime_ms() -> u32 {
-    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+    (START.get_or_init(Instant::now).elapsed().as_millis() as u32).wrapping_add(BOOT_OFFSET_MS)
 }
 
 /// Allocates and initialises the variables; starts the 1 ms updater of `KeTimeStampBundle`.
@@ -88,6 +92,10 @@ pub fn init() {
         mem::w16(bv + 4, 17559);
         mem::w8(bv + 6, 0x80);
         mem::w32(m[&EX_CONSOLE_GAME_REGION], 0xFFFF_FFFF);
+        // Kernel events: no USB bus, so the boot enumeration is over; the others are not signalled.
+        crate::sync::init_header(m[&0x2db], crate::sync::T_NOTIFICATION_EVENT, 1);
+        crate::sync::init_header(m[&0x2dc], crate::sync::T_NOTIFICATION_EVENT, 0);
+        crate::sync::init_header(m[&0x2f1], crate::sync::T_NOTIFICATION_EVENT, 0);
         let ts = m[&KE_TIME_STAMP_BUNDLE];
         update_time(ts);
         std::thread::Builder::new()
@@ -111,9 +119,9 @@ pub fn init() {
 fn update_time(ts: u32) {
     let e = START.get().map(|s| s.elapsed()).unwrap_or_default();
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    mem::w64(ts, e.as_nanos() as u64 / 100);
+    mem::w64(ts, e.as_nanos() as u64 / 100 + u64::from(BOOT_OFFSET_MS) * 10_000);
     mem::w64(ts + 8, (unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000);
-    mem::w32(ts + 0x10, e.as_millis() as u32);
+    mem::w32(ts + 0x10, (e.as_millis() as u32).wrapping_add(BOOT_OFFSET_MS));
 }
 
 #[cfg(test)]

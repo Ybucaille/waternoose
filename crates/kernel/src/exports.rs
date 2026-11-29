@@ -87,6 +87,9 @@ macro_rules! stubs {
 pub fn all() -> Vec<&'static Export> {
     [
         crate::sync::EXPORTS,
+        crate::fs::EXPORTS,
+        crate::dash_support::EXPORTS,
+        crate::dash_support::STUBS,
         crate::threads::EXPORTS,
         crate::memory::EXPORTS,
         crate::misc::EXPORTS,
@@ -96,6 +99,7 @@ pub fn all() -> Vec<&'static Export> {
         crate::video::STUBS,
         crate::xam_stubs::XAM_STUBS,
         crate::xam_support::EXPORTS,
+        crate::xecrypt::EXPORTS,
     ]
     .into_iter()
     .flatten()
