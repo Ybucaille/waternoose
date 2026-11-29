@@ -164,17 +164,32 @@ fn data_candidates(img: &Image) -> BTreeMap<u32, u8> {
             // lis rD, hi (addis rD, 0, hi)
             if w >> 26 == 15 && (w >> 16) & 31 == 0 {
                 let (rd, hi) = ((w >> 21) & 31, w << 16);
-                for k in 1..=6u32 {
+                // The constant may be used far from its `lis` (a compiler hoists the high halves of a table of
+                // addresses to the top of the function): follow the register to the end of the basic block or its
+                // redefinition, 96 instructions at most.
+                for k in 1..=96u32 {
                     let Some(n) = img.word(a + 4 * k) else { break };
                     let (op, rs, ra) = (n >> 26, (n >> 21) & 31, (n >> 16) & 31);
                     // addi rX, rD, lo (source in RA) / ori rX, rD, lo (source in RS)
                     let v = match op {
-                        14 if ra == rd => hi.wrapping_add(i32::from(n as u16 as i16) as u32),
-                        24 if rs == rd => hi | (n & 0xffff),
-                        _ => continue,
+                        14 if ra == rd => Some(hi.wrapping_add(i32::from(n as u16 as i16) as u32)),
+                        24 if rs == rd => Some(hi | (n & 0xffff)),
+                        _ => None,
                     };
-                    if img.plausible_start(v) {
+                    if let Some(v) = v.filter(|&v| img.plausible_start(v)) {
                         *c.entry(v).or_default() |= SEED_CODE;
+                    }
+                    // Only certain redefinitions stop the search: a stale register adds a bogus candidate at worst,
+                    // which `plausible_start` and the body checks reject.
+                    let redefined = match op {
+                        14 | 15 | 32..=35 | 40..=43 => rs == rd, // addi, addis, loads: RT is bits 21..25
+                        24 => ra == rd,                          // ori: RA is the destination
+                        _ => false,
+                    };
+                    // An unconditional branch ends the block; a call too, except for the non-volatile registers.
+                    let ends = (op == 18 && (n & 1 == 0 || rd < 14)) || (op == 19 && matches!((n >> 1) & 0x3ff, 16 | 528) && n & 1 == 0);
+                    if redefined || ends {
+                        break;
                     }
                 }
             }
