@@ -5,6 +5,7 @@
 
 mod sound;
 mod d3d;
+mod dash;
 mod modbuild;
 mod probes;
 mod shaders;
@@ -138,8 +139,11 @@ fn main() -> std::process::ExitCode {
 
 fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
     let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at } = a;
+    if role == "dash" {
+        return dash::run(&path, rebuild, headless);
+    }
     if role != "bootanim" {
-        return fail("only the `bootanim` role exists");
+        return fail("the roles are `bootanim` and `dash`");
     }
     // Keep the kernel exports linked into the executable.
     if kernel::link_anchor() == 0 {
