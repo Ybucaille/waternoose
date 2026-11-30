@@ -1,0 +1,12 @@
+[package]
+name = "sigs"
+description = "Per-module function address tables of the shared Direct3D build, found by masked-code signatures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ppc = { path = "../ppc" }
+recomp = { path = "../recomp" }

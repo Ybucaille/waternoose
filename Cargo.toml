@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/runtime", "crates/kernel", "tools/run", "crates/ppc", "crates/xex", "crates/recomp", "tools/dumpcheck", "tools/recomp", "crates/xenos", "crates/gpu", "crates/audio"]
+members = ["crates/runtime", "crates/kernel", "tools/run", "crates/ppc", "crates/xex", "crates/recomp", "tools/dumpcheck", "tools/recomp", "crates/xenos", "crates/gpu", "crates/audio", "crates/sigs"]
 
 [workspace.package]
 version = "0.1.0"

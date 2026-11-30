@@ -93,7 +93,8 @@ shared; what changes per module is the function addresses and `DEVICE_GLOBAL`.
   found from `.pdata` or the next function, not the first `blr`.
 - **Shim table per module.** The 57-entry table of `tools/run` becomes data keyed by (module, entry name); the `f_<addr>`
   interposed symbols are generated per module from the signature table, so two modules never clash (their addresses
-  differ). `DEVICE_GLOBAL`: the global the module's `CreateDevice` stores to, read from its matched body.
+  differ). `DEVICE_GLOBAL`: `CreateDevice` only writes its out-parameter; D3D reads the device as `**slot`, where `slot` is the
+  module's import slot of `VdGlobalDevice` (0x1be; `VdGlobalXamDevice` 0x1bf for xam's device), read from its imports.
 - **Two devices.** dash renders with its own device (`VdGlobalDevice`); xam keeps a second one (`VdGlobalXamDevice`) for the
   Guide and notifications drawn over the title (*inferred*). The native side holds one Vulkan context and one state per
   guest device; each `Swap` presents the title's front buffer and composites xam's last one on top when xam has presented.
