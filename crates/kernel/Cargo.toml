@@ -11,6 +11,7 @@ publish.workspace = true
 runtime = { path = "../runtime" }
 libc = "0.2"
 xex = { path = "../xex" }
+audio = { path = "../audio" }
 des = "0.8"
 hmac = "0.12"
 md-5 = "0.10"

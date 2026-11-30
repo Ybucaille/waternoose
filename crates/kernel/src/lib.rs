@@ -17,6 +17,7 @@ pub mod threads;
 pub mod vars;
 pub mod video;
 pub mod xam_stubs;
+pub mod xma;
 pub mod xecrypt;
 pub mod xam_support;
 
@@ -32,6 +33,7 @@ pub fn init() -> Result<(), String> {
     runtime::rt::set_import_namer(|lib, ord| (lib.starts_with("xboxkrnl")).then(|| exports::name_of(ord)).flatten());
     runtime::rt::set_fatal_hook(|| eprintln!("{}", summary()));
     vars::init();
+    xma::init();
     Ok(())
 }
 

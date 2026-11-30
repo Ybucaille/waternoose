@@ -1,0 +1,185 @@
+//! Streaming output of the guest's XAudio render driver (step 6.6): 48 kHz stereo `f32` frames pushed by the
+//! kernel, played through PulseAudio/PipeWire on a writer thread (so the guest's audio thread never blocks
+//! on the sound server). With `mute`, or no sound server, frames are counted and dropped.
+//!
+//! Environment: `WN_AUDIO_STATS=1` logs frames submitted and the peak level once per second;
+//! `WN_XAUDIO_WAV=<path>` records the stream (16-bit stereo) to a WAV file, patched once per second.
+
+use super::{pulse, BufferAttr, SampleSpec};
+use std::ffi::{c_int, c_void, CString};
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const RATE: u32 = 48_000;
+
+static MUTE: AtomicBool = AtomicBool::new(false);
+static TX: OnceLock<Mutex<SyncSender<Vec<f32>>>> = OnceLock::new();
+
+/// Silences the output (frames are still counted and recorded).
+pub fn set_mute(mute: bool) {
+    MUTE.store(mute, Ordering::Relaxed);
+}
+
+/// Starts the writer thread (idempotent).
+pub fn start() {
+    TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Vec<f32>>(48);
+        let _ = std::thread::Builder::new().name("xaudio-out".into()).spawn(move || writer(rx));
+        Mutex::new(tx)
+    });
+}
+
+/// Queues interleaved stereo samples; dropped when the writer is more than ~250 ms behind.
+pub fn submit_stereo(samples: Vec<f32>) {
+    start();
+    let _ = TX.get().unwrap().lock().unwrap().try_send(samples);
+}
+
+/// Downmixes one 5.1 (FL FR C LFE BL BR, interleaved) frame block to interleaved stereo.
+pub fn downmix_51(src: &[f32]) -> Vec<f32> {
+    const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = Vec::with_capacity(src.len() / 3);
+    for f in src.as_chunks::<6>().0 {
+        let m = f[2] * K;
+        out.push((f[0] + m + f[4] * K).clamp(-1.0, 1.0));
+        out.push((f[1] + m + f[5] * K).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+fn to_s16(v: f32) -> i16 {
+    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+struct Wav {
+    f: std::fs::File,
+    data: u32,
+}
+
+impl Wav {
+    fn create(path: &str) -> Option<Wav> {
+        let f = std::fs::File::create(path).ok()?;
+        let mut w = Wav { f, data: 0 };
+        w.header();
+        Some(w)
+    }
+    fn header(&mut self) {
+        let mut h = Vec::with_capacity(44);
+        h.extend_from_slice(b"RIFF");
+        h.extend_from_slice(&(36 + self.data).to_le_bytes());
+        h.extend_from_slice(b"WAVEfmt ");
+        h.extend_from_slice(&16u32.to_le_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&RATE.to_le_bytes());
+        h.extend_from_slice(&(RATE * 4).to_le_bytes());
+        h.extend_from_slice(&4u16.to_le_bytes());
+        h.extend_from_slice(&16u16.to_le_bytes());
+        h.extend_from_slice(b"data");
+        h.extend_from_slice(&self.data.to_le_bytes());
+        let pos = self.f.stream_position().unwrap_or(0);
+        let _ = self.f.seek(SeekFrom::Start(0));
+        let _ = self.f.write_all(&h);
+        let _ = self.f.seek(SeekFrom::Start(pos.max(44)));
+    }
+    fn push(&mut self, s: &[i16]) {
+        let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if self.f.write_all(&bytes).is_ok() {
+            self.data += bytes.len() as u32;
+        }
+    }
+}
+
+fn writer(rx: std::sync::mpsc::Receiver<Vec<f32>>) {
+    let stats = std::env::var_os("WN_AUDIO_STATS").is_some_and(|v| v != "0");
+    let mut wav = std::env::var("WN_XAUDIO_WAV").ok().filter(|s| !s.is_empty()).and_then(|p| Wav::create(&p));
+    let mut stream: *mut c_void = std::ptr::null_mut();
+    let mut tried = false;
+    let (mut samples, mut peak, mut sq) = (0u64, 0f32, 0f64);
+    let mut total = 0u64;
+    let mut tick = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(buf) => {
+                let s16: Vec<i16> = buf.iter().map(|&v| to_s16(v)).collect();
+                for &v in &buf {
+                    peak = peak.max(v.abs());
+                    sq += f64::from(v) * f64::from(v);
+                }
+                samples += buf.len() as u64;
+                if let Some(w) = wav.as_mut() {
+                    w.push(&s16);
+                }
+                if !MUTE.load(Ordering::Relaxed) {
+                    if !tried {
+                        tried = true;
+                        stream = open();
+                    }
+                    if !stream.is_null() {
+                        if let Some(p) = pulse() {
+                            let mut err: c_int = 0;
+                            // SAFETY: live stream, valid sample slice.
+                            if unsafe { (p.write)(stream, s16.as_ptr().cast(), s16.len() * 2, &mut err) } < 0 {
+                                eprintln!("[xaudio] write error {err}");
+                                stream = std::ptr::null_mut();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if tick.elapsed() >= Duration::from_secs(1) {
+            tick = Instant::now();
+            total += samples;
+            if let Some(w) = wav.as_mut() {
+                w.header();
+            }
+            if stats {
+                let n = samples.max(1) as f64;
+                eprintln!(
+                    "[xaudio] +{} frames ({} total) peak {:.4} rms {:.4}",
+                    samples / 2 / 256,
+                    (total / 2) / 256,
+                    peak,
+                    (sq / n).sqrt()
+                );
+            }
+            (samples, peak, sq) = (0, 0.0, 0.0);
+        }
+    }
+}
+
+fn open() -> *mut c_void {
+    let Some(p) = pulse() else {
+        eprintln!("[xaudio] libpulse-simple not found; playing silently");
+        return std::ptr::null_mut();
+    };
+    let spec = SampleSpec { format: 3 /* PA_SAMPLE_S16LE */, rate: RATE, channels: 2 };
+    let attr = BufferAttr { maxlength: u32::MAX, tlength: RATE * 4 / 10, prebuf: u32::MAX, minreq: u32::MAX, fragsize: u32::MAX };
+    let (name, sname) = (CString::new("waternoose").unwrap(), CString::new("xaudio").unwrap());
+    let mut err = 0;
+    // SAFETY: valid pointers for the duration of the call; PA_STREAM_PLAYBACK is 1.
+    let s = unsafe { (p.new)(std::ptr::null(), name.as_ptr(), 1, std::ptr::null(), sname.as_ptr(), &spec, std::ptr::null(), &attr, &mut err) };
+    if s.is_null() {
+        eprintln!("[xaudio] no sound server (pulse error {err}); playing silently");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_centre_goes_to_both() {
+        let out = downmix_51(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3 && (out[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert!((out[2] - 0.5).abs() < 1e-6 && (out[3] - 0.3536).abs() < 1e-3);
+    }
+}

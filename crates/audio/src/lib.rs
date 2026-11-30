@@ -4,6 +4,8 @@
 //! with no sound server (or `mute`) playback is paced by the wall clock instead, so a missing audio device
 //! never fails anything and `wait` keeps its meaning.
 
+pub mod out;
+
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::Write;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -12,6 +14,51 @@ use std::time::{Duration, Instant};
 extern "C" {
     fn wn_xma_decode(data: *const u8, len: usize, out: *mut *mut i16, frames: *mut usize, rate: *mut c_int, channels: *mut c_int) -> c_int;
     fn wn_xma_free(p: *mut i16);
+}
+
+extern "C" {
+    fn wn_xma2_open(channels: c_int, rate: c_int) -> *mut c_void;
+    fn wn_xma2_packet(h: *mut c_void, data: *const u8, len: c_int, out: *mut i16, cap: c_int) -> c_int;
+    fn wn_xma2_flush(h: *mut c_void);
+    fn wn_xma2_close(h: *mut c_void);
+}
+
+/// Decoder of one XMA2 stream fed packet by packet (the console's hardware contexts: 2048-byte packets).
+pub struct Xma2Decoder {
+    h: *mut c_void,
+    channels: usize,
+}
+
+// SAFETY: the decoder is used from one thread at a time (it is moved, never shared).
+unsafe impl Send for Xma2Decoder {}
+
+impl Xma2Decoder {
+    pub fn new(channels: u32, rate: u32) -> Option<Xma2Decoder> {
+        // SAFETY: plain constructor; null on failure.
+        let h = unsafe { wn_xma2_open(channels as c_int, rate as c_int) };
+        (!h.is_null()).then_some(Xma2Decoder { h, channels: channels as usize })
+    }
+
+    /// Decodes one packet; returns interleaved samples (possibly none while a frame spans packets).
+    pub fn decode_packet(&mut self, packet: &[u8]) -> Vec<i16> {
+        let mut out = vec![0i16; 4096 * self.channels];
+        // SAFETY: valid buffers for the duration of the call.
+        let n = unsafe { wn_xma2_packet(self.h, packet.as_ptr(), packet.len() as c_int, out.as_mut_ptr(), out.len() as c_int) };
+        out.truncate(n.max(0) as usize * self.channels);
+        out
+    }
+
+    pub fn flush(&mut self) {
+        // SAFETY: live decoder.
+        unsafe { wn_xma2_flush(self.h) };
+    }
+}
+
+impl Drop for Xma2Decoder {
+    fn drop(&mut self) {
+        // SAFETY: freed once.
+        unsafe { wn_xma2_close(self.h) };
+    }
 }
 
 /// Decoded audio: interleaved signed 16-bit samples.

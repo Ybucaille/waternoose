@@ -808,6 +808,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "audio",
  "des",
  "hmac",
  "libc",

@@ -119,6 +119,21 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
     STATUS_SUCCESS
 }
 
+/// Samples per channel of a render driver frame, and its channel count (5.1 on the console).
+const FRAME_SAMPLES: usize = 256;
+const FRAME_CHANNELS: usize = 6;
+
+/// `XAudioSubmitRenderDriverFrame(driver, frame)`: `frame` points to 256 samples x 6 channels (interleaved
+/// FL FR C LFE BL BR) of big-endian `f32`; downmixed to stereo and handed to the host output.
+fn audio_submit(_driver: u32, frame: u32) {
+    if frame == 0 {
+        return;
+    }
+    let n = FRAME_SAMPLES * FRAME_CHANNELS;
+    let src: Vec<f32> = (0..n as u32).map(|i| f32::from_bits(mem::r32(frame + i * 4))).collect();
+    audio::out::submit_stereo(audio::out::downmix_51(&src));
+}
+
 fn audio_unregister(driver: u32) {
     if let Some(c) = AUDIO_CLIENTS.lock().unwrap().get_mut((driver & 0xffff) as usize) {
         c.0 = 0;
@@ -163,19 +178,16 @@ crate::exports! { EXPORTS;
     0x00ff, xboxkrnl_00ff, "NtWriteFile", |c| c.ret(STATUS_INVALID_PARAMETER);
     0x01f3, xboxkrnl_01f3, "XAudioRegisterRenderDriverClient", |c| { let r = audio_register(c.arg(3), c.arg(4)); c.ret(r) };
     0x01f4, xboxkrnl_01f4, "XAudioUnregisterRenderDriverClient", |c| { audio_unregister(c.arg(3)); c.ret(0) };
-    0x01f5, xboxkrnl_01f5, "XAudioSubmitRenderDriverFrame", |c| c.ret(0);
+    0x01f5, xboxkrnl_01f5, "XAudioSubmitRenderDriverFrame", |c| { audio_submit(c.arg(3), c.arg(4)); c.ret(0) };
     0x01f7, xboxkrnl_01f7, "XAudioGetVoiceCategoryVolumeChangeMask", |c| { if c.arg(4) != 0 { mem::w32(c.arg(4), 0) }; c.ret(0) };
     0x01f8, xboxkrnl_01f8, "XAudioGetVoiceCategoryVolume", |c| { if c.arg(4) != 0 { mem::w32(c.arg(4), 1.0f32.to_bits()) }; c.ret(0) };
     0x0224, xboxkrnl_0224, "XMACreateContext", |c| {
-        let p = crate::memory::allocate_physical(0x40, 0x4, 0x40);
-        if p == 0 {
-            c.ret(STATUS_NO_MEMORY);
-        } else {
-            mem::w32(c.arg(3), p);
-            c.ret(0);
+        match crate::xma::create_context() {
+            Some(p) => { mem::w32(c.arg(3), p); c.ret(0) }
+            None => c.ret(STATUS_NO_MEMORY),
         }
     };
-    0x0226, xboxkrnl_0226, "XMAReleaseContext", |c| { crate::memory::free_physical(c.arg(3)); c.ret(0) };
+    0x0226, xboxkrnl_0226, "XMAReleaseContext", |c| { crate::xma::release_context(c.arg(3)); c.ret(0) };
     0x01df, xboxkrnl_01df, "KiApcNormalRoutineNop", |c| c.ret(0);
 }
 

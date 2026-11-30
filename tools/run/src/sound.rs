@@ -28,6 +28,7 @@ static PCM: OnceLock<Option<Arc<Pcm>>> = OnceLock::new();
 /// writes the decoded PCM there, `WN_AUDIO_RAW=<path>` the undecoded resource (a RIFF/WAVE file).
 pub fn configure(mute: bool) {
     MUTE.store(mute || std::env::var_os("WN_MUTE").is_some_and(|v| v != "0"), Ordering::Relaxed);
+    audio::out::set_mute(MUTE.load(Ordering::Relaxed));
     *WAV.lock().unwrap() = std::env::var("WN_AUDIO_WAV").ok().filter(|s| !s.is_empty());
 }
 
