@@ -133,8 +133,8 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
 const FRAME_SAMPLES: usize = 256;
 const FRAME_CHANNELS: usize = 6;
 
-/// `XAudioSubmitRenderDriverFrame(driver, frame)`: `frame` points to 256 samples x 6 channels (interleaved
-/// FL FR C LFE BL BR) of big-endian `f32`; downmixed to stereo and handed to the host output.
+/// `XAudioSubmitRenderDriverFrame(driver, frame)`: `frame` points to 6 channels (planar: FL FR C LFE BL BR) of
+/// 256 big-endian `f32` samples each; downmixed to stereo and handed to the host output.
 fn audio_submit(_driver: u32, frame: u32) {
     if frame == 0 {
         return;

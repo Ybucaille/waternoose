@@ -38,14 +38,16 @@ pub fn submit_stereo(samples: Vec<f32>) {
     let _ = TX.get().unwrap().lock().unwrap().try_send(samples);
 }
 
-/// Downmixes one 5.1 (FL FR C LFE BL BR, interleaved) frame block to interleaved stereo.
+/// Downmixes one planar 5.1 frame block (FL, FR, C, LFE, BL, BR: six runs of `n` samples) to interleaved stereo.
 pub fn downmix_51(src: &[f32]) -> Vec<f32> {
     const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let mut out = Vec::with_capacity(src.len() / 3);
-    for f in src.as_chunks::<6>().0 {
-        let m = f[2] * K;
-        out.push((f[0] + m + f[4] * K).clamp(-1.0, 1.0));
-        out.push((f[1] + m + f[5] * K).clamp(-1.0, 1.0));
+    let n = src.len() / 6;
+    let ch = |c: usize, i: usize| src[c * n + i];
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let m = ch(2, i) * K;
+        out.push((ch(0, i) + m + ch(4, i) * K).clamp(-1.0, 1.0));
+        out.push((ch(1, i) + m + ch(5, i) * K).clamp(-1.0, 1.0));
     }
     out
 }
@@ -177,9 +179,11 @@ mod tests {
 
     #[test]
     fn downmix_centre_goes_to_both() {
-        let out = downmix_51(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5]);
+        // Two samples per channel, planar: FL FR C LFE BL BR.
+        let out = downmix_51(&[0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.25]);
         assert_eq!(out.len(), 4);
-        assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3 && (out[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
-        assert!((out[2] - 0.5).abs() < 1e-6 && (out[3] - 0.3536).abs() < 1e-3);
+        let (k, h) = (0.5 * std::f32::consts::FRAC_1_SQRT_2, 0.25 * std::f32::consts::FRAC_1_SQRT_2);
+        assert!((out[0] - (k + h)).abs() < 1e-5 && (out[1] - k).abs() < 1e-5);
+        assert!(out[2].abs() < 1e-6 && (out[3] - h).abs() < 1e-5);
     }
 }
