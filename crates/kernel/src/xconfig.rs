@@ -22,10 +22,9 @@ pub const CAT_USER: u16 = 3;
 
 
 
-/// Retail flags (user category, setting 0xC). No bit of this word means "first-time setup done": setting 0x40 makes
-/// dash exit at once (xam clears it when the language is 0, dash reads it as a debug/dev switch), 0x8000 sends dash
-/// down another path that faults, and 0x1 to 0x4000 otherwise change nothing observable. A normal console is 0.
-pub const RETAIL_DEFAULT: u32 = 0;
+/// Retail flags (user category, setting 0xC). Bit 0x40 = first-time setup done: without it dash runs the
+/// out-of-box experience (`f_9233A8B8`), with it the home screen. A configured console has it.
+pub const RETAIL_DEFAULT: u32 = 0x40;
 
 /// Biggest value a setting can hold (the machine account is 0x1ec bytes).
 const MAX_LEN: usize = 0x400;
@@ -40,7 +39,7 @@ fn defaults(fresh: bool) -> Vec<((u16, u16), Vec<u8>)> {
         ((CAT_USER, 9), u32b(if fresh { 0 } else { 1 })), // language: English (0 = not chosen yet)
         ((CAT_USER, 0xA), u32b(0x0004_0000)),         // video flags: 16:9
         ((CAT_USER, 0xB), u32b(0)),                   // audio flags
-        ((CAT_USER, 0xC), u32b(RETAIL_DEFAULT)),
+        ((CAT_USER, 0xC), u32b(if fresh { 0 } else { RETAIL_DEFAULT })), // fresh: the out-of-box experience
         ((CAT_USER, 0xE), vec![103]),                 // country: USA
         ((CAT_USER, 0xF), vec![0]),                   // parental control flags: off
     ];
