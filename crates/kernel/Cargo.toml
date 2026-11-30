@@ -13,6 +13,7 @@ libc = "0.2"
 xex = { path = "../xex" }
 audio = { path = "../audio" }
 des = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
 md-5 = "0.10"
 sha2 = "0.10"

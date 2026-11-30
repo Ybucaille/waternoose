@@ -85,7 +85,13 @@ impl Flash {
         if let Some(d) = m.get(&i) {
             return Ok(d.clone());
         }
-        let d = Arc::new(self.pkg.extract(&self.entries[i]).map_err(|e| e.to_string())?);
+        let mut bytes = self.pkg.extract(&self.entries[i]).map_err(|e| e.to_string())?;
+        if self.entries[i].path.to_ascii_lowercase().ends_with(".xttp") {
+            if let Err(e) = full_font_from_patch(&mut bytes) {
+                eprintln!("[fs] {}: kept as a patch font ({e})", self.entries[i].path);
+            }
+        }
+        let d = Arc::new(bytes);
         m.insert(i, d.clone());
         Ok(d)
     }
@@ -108,6 +114,70 @@ impl Flash {
             })
             .collect()
     }
+}
+
+/// Turns a patch font (`.xttp`) into a font XUI takes for a full one.
+///
+/// The update carries `xenonclatin` and `xenonjklatin` only as patches of the base fonts (`.xtt`), which live in the
+/// console's NAND, a part we do not have. A patch differs from a base font in one field: the 256-byte `xttf` block
+/// (the `xttf` table of the font's sfnt, after an 8-byte header) is all zero in a full font, and XUI checks that
+/// (f_9222A120, f_9222E620) before it accepts the file as a base. We serve the patch with that block zeroed, so the
+/// glyph coverage is the patch's alone (Latin and the ranges it ships), not the whole base font.
+///
+/// Layout: the first block starts at 0x118 with a zlib stream holding the sfnt directory and small tables, followed
+/// by padding; the word at 0x10c is the size of stream plus padding. The stream is inflated, the block cleared and
+/// deflated again; it must fit where the original stream was plus its padding.
+fn full_font_from_patch(file: &mut [u8]) -> Result<(), String> {
+    use flate2::{Compression, Decompress, FlushDecompress, Status};
+    const START: usize = 0x118;
+    const XTTF_HEADER: usize = 8;
+    const XTTF_LEN: usize = 256;
+    if file.len() < START + 2 || &file[..4] != b"xttf" {
+        return Err("not an xttf file".into());
+    }
+    let inflated_len = u32::from_be_bytes(file[0x110..0x114].try_into().unwrap()) as usize;
+    let mut sfnt = vec![0u8; inflated_len];
+    let mut d = Decompress::new(true);
+    match d.decompress(&file[START..], &mut sfnt, FlushDecompress::Finish) {
+        Ok(Status::StreamEnd) if d.total_out() as usize == inflated_len => {}
+        other => return Err(format!("inflate of the first block failed: {other:?}")),
+    }
+    let used = d.total_in() as usize;
+    // Bytes 0x10c.. hold the size of the block (stream and padding up to the next block): free room for the stream.
+    let room = (u32::from_be_bytes(file[0x10c..0x110].try_into().unwrap()) as usize).min(file.len() - START);
+    let tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    let mut cleared = false;
+    for t in 0..tables {
+        let e = 12 + t * 16;
+        if sfnt.get(e..e + 16).is_none() {
+            break;
+        }
+        if &sfnt[e..e + 4] == b"xttf" {
+            let off = u32::from_be_bytes(sfnt[e + 8..e + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(sfnt[e + 12..e + 16].try_into().unwrap()) as usize;
+            let body = off + XTTF_HEADER..(off + XTTF_HEADER + XTTF_LEN).min(off + len);
+            sfnt.get_mut(body).ok_or("xttf table out of range")?.fill(0);
+            cleared = true;
+        }
+    }
+    if !cleared {
+        return Err("no xttf table".into());
+    }
+    let mut out = Vec::new();
+    for level in [9, 6, 1] {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Compression::new(level));
+        std::io::Write::write_all(&mut z, &sfnt).map_err(|e| e.to_string())?;
+        out = z.finish().map_err(|e| e.to_string())?;
+        if out.len() <= room {
+            break;
+        }
+    }
+    if out.len() > room {
+        return Err(format!("recompressed block ({} bytes) does not fit in {room}", out.len()));
+    }
+    file[START..START + used.max(out.len())].fill(0);
+    file[START..START + out.len()].copy_from_slice(&out);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -581,5 +651,46 @@ mod tests {
         assert_eq!(delete_link("\\??\\Test:"), 0);
         assert_eq!(translate("\\SystemRoot\\dash.xex"), "\\Device\\Flash\\dash.xex");
         assert_eq!(translate("\\SystemRootX\\dash.xex"), "\\SystemRootX\\dash.xex");
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    /// A patch font reduced to its first block: an sfnt directory with one `xttf` table.
+    fn patch_font() -> Vec<u8> {
+        let mut sfnt = vec![0u8; 12 + 16 + 8 + 256];
+        sfnt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        sfnt[12..16].copy_from_slice(b"xttf");
+        sfnt[20..24].copy_from_slice(&28u32.to_be_bytes());
+        sfnt[24..28].copy_from_slice(&264u32.to_be_bytes());
+        sfnt[28..32].copy_from_slice(&[0, 1, 0, 0]);
+        for (i, b) in sfnt[36..].iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+        z.write_all(&sfnt).unwrap();
+        let z = z.finish().unwrap();
+        let mut f = vec![0u8; 0x2000];
+        f[..4].copy_from_slice(b"xttf");
+        f[0x10c..0x110].copy_from_slice(&0xee8u32.to_be_bytes());
+        f[0x110..0x114].copy_from_slice(&(sfnt.len() as u32).to_be_bytes());
+        f[0x118..0x118 + z.len()].copy_from_slice(&z);
+        f
+    }
+
+    #[test]
+    fn patch_font_gets_a_zero_xttf() {
+        let mut f = patch_font();
+        full_font_from_patch(&mut f).unwrap();
+        let mut sfnt = vec![0u8; 12 + 16 + 8 + 256];
+        let mut d = flate2::Decompress::new(true);
+        d.decompress(&f[0x118..], &mut sfnt, flate2::FlushDecompress::Finish).unwrap();
+        assert_eq!(&sfnt[28..36], &[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(sfnt[36..].iter().all(|&b| b == 0));
+        assert!(full_font_from_patch(&mut [0u8; 64]).is_err());
     }
 }

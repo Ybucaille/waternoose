@@ -810,6 +810,7 @@ dependencies = [
  "aes",
  "audio",
  "des",
+ "flate2",
  "hmac",
  "libc",
  "md-5",
