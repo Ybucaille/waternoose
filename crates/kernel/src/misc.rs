@@ -193,6 +193,12 @@ crate::exports! { EXPORTS;
     0x01f5, xboxkrnl_01f5, "XAudioSubmitRenderDriverFrame", |c| { audio_submit(c.arg(3), c.arg(4)); c.ret(0) };
     0x01f7, xboxkrnl_01f7, "XAudioGetVoiceCategoryVolumeChangeMask", |c| { if c.arg(4) != 0 { mem::w32(c.arg(4), 0) }; c.ret(0) };
     0x01f8, xboxkrnl_01f8, "XAudioGetVoiceCategoryVolume", |c| { if c.arg(4) != 0 { mem::w32(c.arg(4), 1.0f32.to_bits()) }; c.ret(0) };
+    // Ducker getters return their value as a float in f1 (xam reads it there; an unset f1 made it duck everything).
+    0x0350, xboxkrnl_0350, "XAudioGetDuckerLevel", |c| c.f[1] = 1.0;
+    0x0351, xboxkrnl_0351, "XAudioGetDuckerThreshold", |c| c.f[1] = 1.0;
+    0x0353, xboxkrnl_0353, "XAudioGetDuckerAttackTime", |c| c.f[1] = 1.0;
+    0x0355, xboxkrnl_0355, "XAudioGetDuckerReleaseTime", |c| c.f[1] = 1.0;
+    0x0357, xboxkrnl_0357, "XAudioGetDuckerHoldTime", |c| c.f[1] = 0.0;
     0x0224, xboxkrnl_0224, "XMACreateContext", |c| {
         match crate::xma::create_context() {
             Some(p) => { mem::w32(c.arg(3), p); c.ret(0) }
