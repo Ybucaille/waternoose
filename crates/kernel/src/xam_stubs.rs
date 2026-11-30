@@ -60,11 +60,12 @@ crate::stubs! { XAM_STUBS;
     0x015d, xboxkrnl_015d, "XeCryptBnDwLeDhInvalBase", 0;
     0x015e, xboxkrnl_015e, "XeCryptBnDwLeDhModExp", 0;
     0x0163, xboxkrnl_0163, "XeCryptBnDwLePkcs1Verify", 0;
-    0x0166, xboxkrnl_0166, "XeCryptBnQwBeSigVerify", 0;
+    // Signatures checked with keys we do not have (fonts: key 0x39) are accepted: the files come from the
+    // update package, whose own RSA signature and hash chain are verified when it is opened.
+    0x0166, xboxkrnl_0166, "XeCryptBnQwBeSigVerify", 1;
     0x016c, xboxkrnl_016c, "XeCryptBnQwNeRsaPrvCrypt", 0;
     0x0170, xboxkrnl_0170, "XeCryptBnQw_SwapDwQwLeBe", 0;
     0x0173, xboxkrnl_0173, "XeCryptChainAndSumMac", 0;
-    0x018e, xboxkrnl_018e, "XeCryptRotSumSha", 0;
     0x0194, xboxkrnl_0194, "XexCheckExecutablePrivilege", 0;
     0x019a, xboxkrnl_019a, "XexLoadImageFromMemory", 0;
     0x019b, xboxkrnl_019b, "XexLoadImageHeaders", 0;
@@ -113,7 +114,6 @@ crate::stubs! { XAM_STUBS;
     0x023f, xboxkrnl_023f, "XeKeysGetStatus", 0xC000_0001u32;
     0x0241, xboxkrnl_0241, "XeKeysGetKeyProperties", 0xC000_0001u32;
     0x0242, xboxkrnl_0242, "XeKeysSetKey", 0xC000_0001u32;
-    0x0244, xboxkrnl_0244, "XeKeysGetKey", 0xC000_0001u32;
     0x0246, xboxkrnl_0246, "XeKeysGetConsoleID", 0xC000_0001u32;
     0x0248, xboxkrnl_0248, "XeKeysQwNeRsaPrvCrypt", 0xC000_0001u32;
     0x0249, xboxkrnl_0249, "XeKeysHmacSha", 0xC000_0001u32;

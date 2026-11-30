@@ -88,6 +88,34 @@ pub fn sha_final(st: u32) -> [u8; 20] {
     out
 }
 
+/// Rotate-sum checksum over big-endian qwords: 256-bit state kept as four u64.
+fn rotsum(sum: &mut [u64; 4], data: &[u8]) {
+    for q in data.as_chunks::<8>().0 {
+        let v = u64::from_be_bytes(*q);
+        sum[1] = sum[1].wrapping_add(v);
+        sum[3] = sum[3].wrapping_sub(v);
+        if sum[1] < v {
+            sum[0] = sum[0].wrapping_add(1);
+        }
+        if sum[3] > v {
+            sum[2] = sum[2].wrapping_sub(1);
+        }
+        sum[1] = sum[1].rotate_left(29);
+        sum[3] = sum[3].rotate_left(31);
+    }
+}
+
+/// `XeCryptRotSumSha`: SHA-1 over the rotate-sum, both inputs, then the inverted rotate-sum.
+fn rotsum_sha(a: &[u8], b: &[u8]) -> [u8; 20] {
+    let mut s = [0u64; 4];
+    rotsum(&mut s, a);
+    rotsum(&mut s, b);
+    let enc = |s: &[u64; 4]| -> Vec<u8> { s.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let fwd = enc(&s);
+    let inv = enc(&s.map(|v| !v));
+    sha1_of(&[&fwd, &fwd, a, b, &inv, &inv])
+}
+
 fn sha1_of(parts: &[&[u8]]) -> [u8; 20] {
     let st = mem::sys_alloc(0x5C, 4);
     sha_init(st);
@@ -343,6 +371,22 @@ crate::exports! { EXPORTS;
     0x018f, xboxkrnl_018f, "XeCryptShaInit", |c| sha_init(c.arg(3));
     0x0190, xboxkrnl_0190, "XeCryptShaUpdate", |c| sha_update(c.arg(3), &bytes(c.arg(4), c.arg(5)));
     0x0191, xboxkrnl_0191, "XeCryptShaFinal", |c| { let d = sha_final(c.arg(3)); put(c.arg(4), c.arg(5), &d) };
+    0x018e, xboxkrnl_018e, "XeCryptRotSumSha", |c| {
+        let (a, b) = (bytes(c.arg(3), c.arg(4)), bytes(c.arg(5), c.arg(6)));
+        let h = rotsum_sha(&a, &b);
+        put(c.arg(7), c.arg(8), &h);
+    };
+    // Key 0x39 is the public key that signs the `xttf` fonts; the console's key is not available, so a
+    // zeroed blob is returned and `XeCryptBnQwBeSigVerify` accepts every signature.
+    0x0244, xboxkrnl_0244, "XeKeysGetKey", |c| {
+        c.r[3] = if c.arg(3) == 0x39 && mem::r32(c.arg(5)) >= 0x110 {
+            mem::fill(c.arg(4), 0, 0x110);
+            mem::w32(c.arg(5), 0x110);
+            0
+        } else {
+            0xC000_0001
+        };
+    };
     0x0192, xboxkrnl_0192, "XeCryptSha", |c| {
         let (a, b, d) = (bytes(c.arg(3), c.arg(4)), bytes(c.arg(5), c.arg(6)), bytes(c.arg(7), c.arg(8)));
         let h = sha1_of(&[&a, &b, &d]);
