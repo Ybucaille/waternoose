@@ -19,3 +19,4 @@ gpu = { path = "../../crates/gpu" }
 audio = { path = "../../crates/audio" }
 winit = "0.30"
 raw-window-handle = "0.6"
+gilrs = "0.11"

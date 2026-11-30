@@ -8,6 +8,7 @@ pub mod dash_support;
 pub mod exports;
 pub mod fs;
 pub mod fmt;
+pub mod input;
 pub mod memory;
 pub mod misc;
 pub mod modules;

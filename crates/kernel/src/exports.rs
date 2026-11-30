@@ -88,6 +88,7 @@ pub fn all() -> Vec<&'static Export> {
     [
         crate::sync::EXPORTS,
         crate::fs::EXPORTS,
+        crate::input::EXPORTS,
         crate::dash_support::EXPORTS,
         crate::dash_support::STUBS,
         crate::threads::EXPORTS,

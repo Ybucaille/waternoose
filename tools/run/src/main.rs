@@ -3,6 +3,7 @@
 //! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread. Unless `--headless`,
 //! the launcher's main thread owns a window and its event loop, and the module runs on another thread.
 
+mod input;
 mod sound;
 mod d3d;
 mod dash;
@@ -64,6 +65,7 @@ impl ApplicationHandler for App {
             window: w.window_handle().expect("window handle").as_raw(),
         };
         self.window = Some(w);
+        input::start();
         if let Some(f) = self.start.take() {
             std::thread::Builder::new()
                 .name("run".into())
@@ -76,6 +78,11 @@ impl ApplicationHandler for App {
         if matches!(ev, WindowEvent::CloseRequested) {
             // SAFETY: ends the process, guest threads included.
             unsafe { libc::_exit(0) }
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = &ev {
+            if let winit::keyboard::PhysicalKey::Code(k) = event.physical_key {
+                input::key_event(k, event.state.is_pressed());
+            }
         }
     }
 }
