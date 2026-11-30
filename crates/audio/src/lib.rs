@@ -41,7 +41,8 @@ impl Xma2Decoder {
 
     /// Decodes one packet; returns interleaved samples (possibly none while a frame spans packets).
     pub fn decode_packet(&mut self, packet: &[u8]) -> Vec<i16> {
-        let mut out = vec![0i16; 4096 * self.channels];
+        // A packet holds up to 63 frames of 512 samples per channel: a smaller buffer drops decoded frames.
+        let mut out = vec![0i16; 32768 * self.channels];
         // SAFETY: valid buffers for the duration of the call.
         let n = unsafe { wn_xma2_packet(self.h, packet.as_ptr(), packet.len() as c_int, out.as_mut_ptr(), out.len() as c_int) };
         out.truncate(n.max(0) as usize * self.channels);
