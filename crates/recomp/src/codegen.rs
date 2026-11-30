@@ -5,6 +5,7 @@
 //! emitted as `rt_unimplemented(c, addr, word)` and counted in [`Stats`].
 
 use crate::analyse::{bo_always, falls_through, branch_target, Function};
+use crate::setjmp::{self, JmpFuncs};
 use crate::Image;
 use ppc::{decode, Insn, Opcode, Operand};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +20,8 @@ pub struct Stats {
     pub insns: u64,
     /// Instructions replaced by `rt_unimplemented`, by mnemonic.
     pub unimplemented: BTreeMap<String, u64>,
+    /// The CRT `setjmp` / `longjmp` found by `emit_files` (spec section 13).
+    pub jmp: JmpFuncs,
 }
 
 /// Name of the C function of the guest function at `addr`.
@@ -62,6 +65,9 @@ struct Em<'a> {
     labels: BTreeSet<u32>,
     callees: &'a mut BTreeSet<u32>,
     mx: Mx,
+    jmp: &'a JmpFuncs,
+    /// The function expands a `setjmp` call: its C frame must stay alive, so no `musttail`.
+    has_setjmp: bool,
 }
 
 macro_rules! w {
@@ -71,6 +77,19 @@ macro_rules! w {
 /// Emits `f` as a C function into `out`. Called and tail-called functions are
 /// added to `callees` (the caller declares them).
 pub fn emit_function(img: &Image, f: &Function, out: &mut String, stats: &mut Stats, callees: &mut BTreeSet<u32>) {
+    emit_function_with(img, f, out, stats, callees, &JmpFuncs::default());
+}
+
+/// [`emit_function`] knowing where the CRT `setjmp` and `longjmp` are (spec section 13): a call to `setjmp`
+/// is expanded in place, and `longjmp` is emitted as `f_<addr>_body` behind a wrapper named `f_<addr>`.
+pub fn emit_function_with(
+    img: &Image,
+    f: &Function,
+    out: &mut String,
+    stats: &mut Stats,
+    callees: &mut BTreeSet<u32>,
+    jmp: &JmpFuncs,
+) {
     let insns: Vec<Insn> = f.addrs.iter().map(|&a| decode(img.word(a).unwrap_or(0), a)).collect();
     let in_body = |a: u32| f.addrs.binary_search(&a).is_ok();
     let labels = insns
@@ -80,8 +99,11 @@ pub fn emit_function(img: &Image, f: &Function, out: &mut String, stats: &mut St
         .chain(f.tables.values().flatten().copied())
         .filter(|&t| in_body(t))
         .collect();
-    let mut em = Em { out, f, labels, callees, mx: Mx::Unknown };
-    w!(em, "void {}(PPCContext *restrict c) {{", func_name(f.begin));
+    let has_setjmp = insns.iter().any(|i| matches!(i.op, Opcode::B | Opcode::Bc) && i.lk && branch_target(i).is_some_and(|t| jmp.setjmp.contains(&t)));
+    let mut em = Em { out, f, labels, callees, mx: Mx::Unknown, jmp, has_setjmp };
+    let is_longjmp = jmp.longjmp.contains(&f.begin);
+    let name = if is_longjmp { format!("{}_body", func_name(f.begin)) } else { func_name(f.begin) };
+    w!(em, "void {name}(PPCContext *restrict c) {{");
     w!(em, "    (void)c;");
     for (k, insn) in insns.iter().enumerate() {
         let a = insn.addr;
@@ -107,6 +129,14 @@ pub fn emit_function(img: &Image, f: &Function, out: &mut String, stats: &mut St
         }
     }
     w!(em, "}}");
+    if is_longjmp {
+        // The body restores the guest registers and sets r3; then the host stack follows the guest's.
+        w!(em, "\nvoid {}(PPCContext *restrict c) {{", func_name(f.begin));
+        w!(em, "    uint32_t jb = (uint32_t)c->r[3];");
+        w!(em, "    {name}(c);");
+        w!(em, "    rt_longjmp(jb);");
+        w!(em, "}}");
+    }
 }
 
 fn mnemonic(insn: &Insn) -> String {
@@ -116,6 +146,9 @@ fn mnemonic(insn: &Insn) -> String {
 impl Em<'_> {
     fn tail_call(&mut self, t: u32) -> String {
         self.callees.insert(t);
+        if self.has_setjmp {
+            return format!("{}(c); return;", func_name(t));
+        }
         format!("__attribute__((musttail)) return {}(c);", func_name(t))
     }
 
@@ -471,6 +504,20 @@ impl Em<'_> {
                 } else {
                     (bo(ops[0]), Self::imm(ops[1]) as u32, Self::imm(ops[2]) as u32)
                 };
+                if self.jmp.setjmp.contains(&t) {
+                    assert!(
+                        insn.lk && insn.op == Opcode::B,
+                        "{:08x}: setjmp reached by a tail call or a conditional branch, which cannot be expanded in place",
+                        insn.addr
+                    );
+                    // The guest body fills the guest jmp_buf (r3 at entry) and returns 0; the host setjmp
+                    // then records this C frame. A longjmp resumes after the host setjmp with the guest
+                    // registers (r3 = the value) already restored by the guest longjmp body.
+                    self.callees.insert(t);
+                    w!(self, "    {{ uint32_t jb = (uint32_t)c->r[3]; c->lr = 0x{next:08X}u; {}(c);", func_name(t));
+                    w!(self, "      if (setjmp(*(jmp_buf *)rt_setjmp_slot(jb))) {{ /* back from longjmp */ }} }}");
+                    return true;
+                }
                 if insn.lk {
                     if insn.op == Opcode::Bc && t == next && bo_always(cbo) {
                         w!(self, "    c->lr = 0x{next:08X}u;");
@@ -864,11 +911,13 @@ fn export_name(module: &str, ordinal: u32) -> String {
 pub fn emit_files(img: &Image, funcs: &[&Function], stats: &mut Stats) -> Vec<(String, String)> {
     let mut files = Vec::new();
     let mut all_callees = BTreeSet::new();
+    let jmp = setjmp::find(img, funcs.iter().copied());
+    stats.jmp = jmp.clone();
     for (n, chunk) in funcs.chunks(FUNCS_PER_FILE).enumerate() {
         let mut body = String::new();
         let mut callees = BTreeSet::new();
         for f in chunk {
-            emit_function(img, f, &mut body, stats, &mut callees);
+            emit_function_with(img, f, &mut body, stats, &mut callees, &jmp);
             body.push('\n');
         }
         let mut text = String::from("#include \"ppc.h\"\n\n");

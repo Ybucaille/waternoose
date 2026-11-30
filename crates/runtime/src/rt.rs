@@ -2,7 +2,7 @@
 
 use crate::ctx::PPCContext;
 use crate::{mem, module, thread};
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -193,4 +193,33 @@ pub fn dump_all_threads() {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
+}
+
+/// Host `jmp_buf` of one guest `jmp_buf` (glibc's is 200 bytes).
+#[repr(C, align(16))]
+struct HostJmpBuf([u8; 512]);
+
+/// Host buffers of the guest `jmp_buf`s that went through `setjmp`, by guest address. Boxed so that a
+/// buffer never moves; kept for the life of the process (guest stacks reuse a few addresses).
+static SETJMP_SLOTS: std::sync::Mutex<Option<std::collections::HashMap<u32, Box<HostJmpBuf>>>> = std::sync::Mutex::new(None);
+
+/// The host buffer for the guest `jmp_buf` at `jb`, created on first use.
+#[no_mangle]
+pub extern "C" fn rt_setjmp_slot(jb: u32) -> *mut c_void {
+    let mut g = SETJMP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.get_or_insert_with(Default::default).entry(jb).or_insert_with(|| Box::new(HostJmpBuf([0; 512])));
+    std::ptr::from_mut::<HostJmpBuf>(b).cast()
+}
+
+/// The host buffer an earlier `setjmp` on `jb` left, or null.
+#[no_mangle]
+pub extern "C" fn rt_setjmp_find(jb: u32) -> *mut c_void {
+    let mut g = SETJMP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_mut().and_then(|m| m.get_mut(&jb)).map_or(std::ptr::null_mut(), |b| std::ptr::from_mut::<HostJmpBuf>(b).cast())
+}
+
+/// `longjmp` on a guest `jmp_buf` that no recompiled `setjmp` call site filled.
+#[no_mangle]
+pub extern "C" fn rt_setjmp_missing(jb: u32) -> ! {
+    fatal(&format!("longjmp on guest jmp_buf {jb:#010x} that no recompiled setjmp call filled"))
 }

@@ -212,6 +212,9 @@ fn print_report(img: &Image, an: &recomp::Analysis) {
         from(SEED_DATA),
         from(SEED_CODE)
     );
+    let jmp = recomp::setjmp::find(img, an.functions.values());
+    let hex = |v: &[u32]| v.iter().map(|a| format!("{a:08x}")).collect::<Vec<_>>().join(" ");
+    println!("setjmp: [{}], longjmp: [{}]", hex(&jmp.setjmp), hex(&jmp.longjmp));
     let only_other = |bit: u8| an.seeds.values().filter(|&&b| b == bit).count();
     println!(
         "seeds with a single origin: bl sweep only {}, body discovery only {}, export only {}, data words only {}, lis+addi only {}",

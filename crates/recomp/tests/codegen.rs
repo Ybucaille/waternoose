@@ -167,3 +167,58 @@ fn dash_leaf_functions() {
     let out = build_and_run(&img, &[], &[0x9219_96f8, 0x922b_62e0], "harness_dash.c", "dash");
     assert_eq!(out.trim(), "OK");
 }
+
+/// `setjmp` / `longjmp` of the CRT (spec section 13): found by their register save pattern, `setjmp` expanded
+/// in its caller, `longjmp` resuming that C frame.
+#[test]
+fn synthetic_setjmp_longjmp() {
+    const S: u32 = 0x8200_0000;
+    const L: u32 = 0x8200_0200;
+    const T: u32 = 0x8200_0300;
+    const M: u32 = 0x8200_0400;
+    const MFLR_R0: u32 = 0x7c08_02a6;
+    const MTLR_R5: u32 = 0x7ca8_03a6;
+    let branch = |from: u32, to: u32, lk: u32| 18 << 26 | (to.wrapping_sub(from) & 0x03ff_fffc) | lk;
+    let mr = |ra, rs| x(31, rs, ra, rs, 444);
+    // setjmp: f14-f31 at 0.., r13-r31 at 152.., lr at 308, r1 at 144, r3 = 0.
+    let mut s = vec![MFLR_R0];
+    s.extend((14..32).map(|f| d(54, f, 3, ((f - 14) * 8) as i32)));
+    s.extend((13..32).map(|r| d(62, r, 3, (152 + (r - 13) * 8) as i32)));
+    s.extend([d(36, 0, 3, 308), d(62, 1, 3, 144), d(14, 3, 0, 0), BLR]);
+    // longjmp(r3 = buffer, r4 = value): restores the same state, r3 = value.
+    let mut l = vec![mr(7, 3)];
+    l.extend((14..32).map(|f| d(50, f, 7, ((f - 14) * 8) as i32)));
+    l.extend((13..32).map(|r| d(58, r, 7, (152 + (r - 13) * 8) as i32)));
+    l.extend([d(32, 5, 7, 308), MTLR_R5, d(58, 1, 7, 144), mr(3, 4), BLR]);
+    // throw(r3 = buffer, r4 = value): clobbers r31, then longjmps (a call that does not return).
+    let t = vec![MFLR_R0, d(36, 0, 1, 8), d(14, 31, 0, 0), branch(T + 12, L, 1), d(14, 3, 0, 99), BLR];
+    // main: r31 = 0x1234; if (setjmp(buf) == 0) throw(buf, 42); return r3 + 1000.
+    let mut m = vec![MFLR_R0, d(36, 0, 1, 16), d(14, 31, 0, 0x1234), d(14, 3, 0, 0x1000)];
+    let bl_s = M + 4 * m.len() as u32;
+    m.extend([
+        branch(bl_s, S, 1),
+        d(11, 0, 3, 0), // cmpwi r3,0
+        0,
+        d(14, 3, 0, 0x1000),
+        d(14, 4, 0, 42),
+    ]);
+    let bl_t = M + 4 * m.len() as u32;
+    m.extend([branch(bl_t, T, 1), d(14, 3, 0, 7)]);
+    let skip_end = M + 4 * m.len() as u32; // after the not-taken path
+    let after = skip_end + 4;
+    m.push(branch(skip_end, after + 4, 0)); // b end
+    m.push(d(14, 3, 3, 1000)); // after: addi r3,r3,1000
+    m.extend([d(32, 0, 1, 16), 0x7c08_03a6, BLR]); // lwz r0,8(r1); mtlr r0; blr
+    m[6] = bc(4, 2, M + 24, after); // bne after
+    // Image: S, L, T, M in one 4 KiB block.
+    let mut words = vec![NOP; 0x500 / 4];
+    for (at, body) in [(S, &s), (L, &l), (T, &t), (M, &m)] {
+        let i = ((at - S) / 4) as usize;
+        words[i..i + body.len()].copy_from_slice(body);
+    }
+    let img = Image::from_words(S, &words);
+    let an = analyse(&img, &[L, T, M]);
+    let found = recomp::setjmp::find(&img, an.functions.values());
+    assert_eq!((found.setjmp, found.longjmp), (vec![S], vec![L]));
+    build_and_run(&img, &[L, T, M], &[S, L, T, M], "harness_jmp.c", "jmp");
+}

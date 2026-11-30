@@ -66,3 +66,19 @@ static int finish(void) {
     printf("OK\n");
     return 0;
 }
+
+/* setjmp slots: one host buffer per guest jmp_buf address (the runtime keeps a table). */
+static struct { uint32_t jb; jmp_buf buf; } slots_[8];
+void *rt_setjmp_find(uint32_t jb) {
+    for (int i = 0; i < 8; i++) if (slots_[i].jb == jb) return &slots_[i].buf;
+    return 0;
+}
+void *rt_setjmp_slot(uint32_t jb) {
+    void *b = rt_setjmp_find(jb);
+    for (int i = 0; !b && i < 8; i++) if (!slots_[i].jb) { slots_[i].jb = jb; b = &slots_[i].buf; }
+    return b;
+}
+__attribute__((noreturn)) void rt_setjmp_missing(uint32_t jb) {
+    printf("FAIL: longjmp on unknown jmp_buf %08x\n", jb);
+    exit(1);
+}

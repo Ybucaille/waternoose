@@ -9,7 +9,9 @@ pub mod analyse;
 pub mod codegen;
 pub mod image;
 pub mod jumptable;
+pub mod setjmp;
 
 pub use analyse::{analyse, Analysis, Function};
 pub use codegen::{emit_function, Stats};
+pub use setjmp::JmpFuncs;
 pub use image::{Image, Import};

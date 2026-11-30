@@ -64,6 +64,8 @@ pub fn ensure(xex: &[u8], module: &str, force: bool) -> Result<PathBuf, String> 
     for (name, text) in &files {
         std::fs::write(src.join(name), text).map_err(|e| format!("{name}: {e}"))?;
     }
+    let hex = |v: &[u32]| v.iter().map(|a| format!("{a:08x}")).collect::<Vec<_>>().join(" ");
+    eprintln!("[run] {module}: setjmp [{}], longjmp [{}]", hex(&stats.jmp.setjmp), hex(&stats.jmp.longjmp));
     eprintln!("[run] recompiled {} functions, {} instructions into {} C files", funcs.len(), stats.insns, files.len());
     let mut objs = Vec::new();
     let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();

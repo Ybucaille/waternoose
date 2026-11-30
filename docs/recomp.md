@@ -313,9 +313,20 @@ appear; the runtime call reports any that do.
 
 ## 13. setjmp, longjmp, exceptions
 
-- `setjmp`/`longjmp` (found by signature, address in config) are replacements: host `setjmp` stores a host
-  `jmp_buf` plus a copy of the guest non-volatile state (r1, r2, r13–r31, f14–f31, v14–v31, v64–v127, CR,
-  LR) in a side table keyed by the guest `jmp_buf` address; `longjmp` restores both.
+- `setjmp`/`longjmp` of the CRT are found in each module by their body (`crates/recomp/src/setjmp.rs`: a
+  function that stores, or loads, f14-f31 at jmp_buf offsets 0..136 and r13-r31 at 152..296 through one base
+  register; no addresses in config). Both stay recompiled; the generated code adds the host side:
+  - a `bl setjmp` is expanded in the calling C function, whose frame lives as long as the guest `jmp_buf` is
+    valid: the guest body fills the guest `jmp_buf` (r3 = 0), then host `setjmp` on a host buffer from
+    `rt_setjmp_slot`, a table keyed by the guest `jmp_buf` address (guest stacks differ per thread, so keys
+    do). A tail call (`b`) or conditional branch to setjmp aborts the generation. A function that expands a
+    setjmp makes its tail calls plain calls, so the frame stays. All guest state lives in `PPCContext`, never
+    in C locals across guest instructions, so nothing needs `volatile`.
+  - `longjmp` is emitted as `f_<addr>_body` plus a wrapper `f_<addr>` (the name every call, tail call and
+    indirect table entry uses): the guest body restores r1, r13-r31, f14-f31, v64-v127, LR and sets r3, then
+    `rt_longjmp` resumes the C frame of the matching setjmp (no such buffer: fatal, with the address).
+  - The host `longjmp` skips the C frames in between (generated functions, `rt_call_indirect`); none holds
+    a destructor.
 - Structured and C++ exceptions (`RtlRaiseException`, `.pdata` handlers, `__C_specific_handler`): not in
   phase 1. Plan: native unwinder in the kernel layer driven by `.pdata`, with host unwinding by
   `setjmp`-style landing points at each function that registers a handler. Decided when a target needs it.

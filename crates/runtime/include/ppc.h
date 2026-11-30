@@ -6,6 +6,7 @@
 #include <fenv.h>
 #include <immintrin.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -95,6 +96,22 @@ void rt_syscall(PPCContext *restrict c, uint32_t addr);
 void rt_privileged(PPCContext *restrict c, uint32_t addr, uint32_t insn);
 /* Time base, 49.875 MHz. */
 uint64_t rt_mftb(PPCContext *restrict c);
+
+/* setjmp / longjmp (spec section 13). A call to the CRT's setjmp is expanded in the calling C function
+ * (whose frame stays alive while the guest jmp_buf is valid): the guest body fills the guest jmp_buf, then
+ * the host _setjmp records the C frame in the host buffer that rt_setjmp_slot returns for the guest
+ * jmp_buf address (created on first use, never moved). The CRT's longjmp is replaced by a wrapper that runs
+ * the guest body (which restores the guest registers and sets r3) and then rt_longjmp, which resumes the
+ * C frame recorded for that guest jmp_buf. */
+void *rt_setjmp_slot(uint32_t guest_jmp_buf);
+/* The host buffer of an earlier setjmp on that guest jmp_buf, or NULL. */
+void *rt_setjmp_find(uint32_t guest_jmp_buf);
+__attribute__((noreturn)) void rt_setjmp_missing(uint32_t guest_jmp_buf);
+__attribute__((noreturn)) static inline void rt_longjmp(uint32_t guest_jmp_buf) {
+    void *b = rt_setjmp_find(guest_jmp_buf);
+    if (!b) rt_setjmp_missing(guest_jmp_buf);
+    longjmp(*(jmp_buf *)b, 1);
+}
 
 /* ---- Instruction helpers ---------------------------------------------------- */
 
