@@ -15,6 +15,7 @@ pub const STATUS_SUCCESS: u32 = 0;
 pub const STATUS_TIMEOUT: u32 = 0x102;
 pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
 pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+pub const STATUS_USER_APC: u32 = 0xC0;
 pub const STATUS_NOT_FOUND: u32 = 0xC000_0225;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
 
@@ -40,6 +41,8 @@ pub struct State {
     pub dpc_queue: VecDeque<(u32, u32, u32)>,
     pub dpc_pending: std::collections::HashSet<u32>,
     pub dpc_worker_started: bool,
+    /// User APCs queued per target thread (KTHREAD address): `(routine, context, arg1, arg2)`.
+    pub apcs: HashMap<u32, VecDeque<[u32; 4]>>,
 }
 
 static K: Mutex<Option<State>> = Mutex::new(None);
@@ -238,6 +241,41 @@ impl Drop for WaitMark {
 
 /// Waits for `objs` (guest addresses); returns the NT status (`WAIT_0 + index` or timeout).
 pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
+    wait_objects_ex(objs, all, timeout, false)
+}
+
+/// Queues a user APC on `kthread`; it runs at that thread's next alertable wait.
+pub fn apc_queue(kthread: u32, routine: u32, ctx: u32, a1: u32, a2: u32) {
+    lock().apcs.entry(kthread).or_default().push_back([routine, ctx, a1, a2]);
+    notify();
+}
+
+/// Runs, on the calling guest thread, every APC queued for it.
+pub fn apc_deliver(c: &mut runtime::PPCContext) {
+    let me = current_kthread();
+    loop {
+        let job = lock().apcs.get_mut(&me).and_then(|q| q.pop_front());
+        let Some([routine, ctx, a1, a2]) = job else { return };
+        rt::guest_call_args(c, routine, &[ctx, a1, a2]);
+    }
+}
+
+#[cfg(test)]
+fn apc_pending() -> bool {
+    lock().apcs.get(&current_kthread()).is_some_and(|q| !q.is_empty())
+}
+
+/// A wait for an export: when `alertable` and an APC arrives, runs it and returns `STATUS_USER_APC`.
+fn wait_for_export(c: &mut runtime::PPCContext, objs: &[u32], all: bool, timeout: Option<Duration>, alertable: bool) {
+    let r = wait_objects_ex(objs, all, timeout, alertable);
+    if r == STATUS_USER_APC {
+        apc_deliver(c);
+    }
+    c.ret(r);
+}
+
+/// `wait_objects`; with `alertable`, a pending user APC ends the wait with `STATUS_USER_APC` (not delivered here).
+pub fn wait_objects_ex(objs: &[u32], all: bool, timeout: Option<Duration>, alertable: bool) -> u32 {
     let deadline = timeout.map(|d| Instant::now() + d);
     let mut g = lock();
     // xam hands kernel handles to the `Ke` waits: those resolve to their objects.
@@ -253,6 +291,9 @@ pub fn wait_objects(objs: &[u32], all: bool, timeout: Option<Duration>) -> u32 {
         } else if let Some(i) = objs.iter().position(|&o| ready(o)) {
             consume(objs[i]);
             return i as u32;
+        }
+        if alertable && g.apcs.get(&current_kthread()).is_some_and(|q| !q.is_empty()) {
+            return STATUS_USER_APC;
         }
         if mark.is_none() {
             mark = Some(WaitMark::new(objs));
@@ -285,14 +326,6 @@ pub fn event_set(ev: u32) -> u32 {
     set_state(ev, 1);
     notify();
     prev as u32
-}
-
-fn wait_single_handle(handle: u32, timeout_ptr: u32) -> u32 {
-    let obj = resolve(&lock(), handle);
-    match obj {
-        Some(o) => wait_objects(&[o], false, read_timeout(timeout_ptr)),
-        None => STATUS_INVALID_HANDLE,
-    }
 }
 
 // ---- critical sections (X_RTL_CRITICAL_SECTION: header, lock_count +0x10, recursion +0x14, owner +0x18)
@@ -439,13 +472,15 @@ crate::exports! { EXPORTS;
     };
     0x00b0, xboxkrnl_00b0, "KeWaitForSingleObject", |c| {
         set_wait_site(c.lr as u32);
-        let r = wait_objects(&[c.arg(3)], false, read_timeout(c.arg(7)));
-        c.ret(r);
+        wait_for_export(c, &[c.arg(3)], false, read_timeout(c.arg(7)), c.arg(6) != 0);
     };
     0x00fd, xboxkrnl_00fd, "NtWaitForSingleObjectEx", |c| {
         set_wait_site(c.lr as u32);
-        let r = wait_single_handle(c.arg(3), c.arg(6));
-        c.ret(r);
+        let obj = resolve(&lock(), c.arg(3));
+        match obj {
+            Some(o) => wait_for_export(c, &[o], false, read_timeout(c.arg(6)), c.arg(5) != 0),
+            None => c.ret(STATUS_INVALID_HANDLE),
+        }
     };
     // NtWaitForMultipleObjectsEx(count, handles*, wait_type (0 all, 1 any), mode, alertable, timeout*)
     0x00fe, xboxkrnl_00fe, "NtWaitForMultipleObjectsEx", |c| {
@@ -454,19 +489,30 @@ crate::exports! { EXPORTS;
         let g = lock();
         let objs: Option<Vec<u32>> = (0..n).map(|i| resolve(&g, mem::r32(c.arg(4) + 4 * i as u32))).collect();
         drop(g);
-        let r = match objs {
-            Some(o) => wait_objects(&o, c.arg(5) == 0, read_timeout(c.arg(8))),
-            None => STATUS_INVALID_HANDLE,
-        };
-        c.ret(r);
+        match objs {
+            Some(o) => wait_for_export(c, &o, c.arg(5) == 0, read_timeout(c.arg(8)), c.arg(7) != 0),
+            None => c.ret(STATUS_INVALID_HANDLE),
+        }
     };
     0x00af, xboxkrnl_00af, "KeWaitForMultipleObjects", |c| {
         set_wait_site(c.lr as u32);
         let n = c.arg(3) as usize;
         let objs: Vec<u32> = (0..n).map(|i| mem::r32(c.arg(4) + 4 * i as u32)).collect();
-        let r = wait_objects(&objs, c.arg(5) == 0, read_timeout(c.arg(9)));
-        c.ret(r);
+        wait_for_export(c, &objs, c.arg(5) == 0, read_timeout(c.arg(9)), c.arg(8) != 0);
     };
+    // NtQueueApcThread(handle, routine, context, arg1, arg2): user APC for the thread's next alertable wait.
+    0x00e3, xboxkrnl_00e3, "NtQueueApcThread", |c| {
+        let t = resolve(&lock(), c.arg(3));
+        match t {
+            Some(t) => {
+                apc_queue(t, c.arg(4), c.arg(5), c.arg(6), c.arg(7));
+                c.ret(STATUS_SUCCESS);
+            }
+            None => c.ret(STATUS_INVALID_HANDLE),
+        }
+    };
+    // ObGetWaitableObject(object): dispatcher object to wait on; every object here carries its own header.
+    0x0107, xboxkrnl_0107, "ObGetWaitableObject", |c| { let o = c.arg(3); c.ret(o) };
     0x005a, xboxkrnl_005a, "KeDelayExecutionThread", |c| {
         if let Some(d) = read_timeout(c.arg(5)) {
             let _mark = WaitMark::new(&[]);
@@ -592,6 +638,20 @@ mod tests {
         assert_ne!(mem::r32(l), 0);
         spin_release(l);
         assert_eq!(mem::r32(l), 0);
+    }
+
+    #[test]
+    fn apc_ends_alertable_wait_only() {
+        setup();
+        let ev = mem::sys_alloc(0x10, 16);
+        init_header(ev, T_SYNCHRONIZATION_EVENT, 0);
+        apc_queue(current_kthread(), 0x1000, 1, 2, 3);
+        // a non-alertable wait ignores the APC; an alertable one is interrupted
+        assert_eq!(wait_objects_ex(&[ev], false, Some(Duration::ZERO), false), STATUS_TIMEOUT);
+        assert_eq!(wait_objects_ex(&[ev], false, Some(Duration::from_secs(5)), true), STATUS_USER_APC);
+        assert!(apc_pending());
+        lock().apcs.clear();
+        assert!(!apc_pending());
     }
 
     #[test]

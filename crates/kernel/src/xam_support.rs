@@ -97,7 +97,8 @@ fn timer_cancel(t: u32) -> bool {
 }
 
 /// Arms `t`: `due` is a `LARGE_INTEGER` (negative: relative, 100 ns); `period_ms` repeats.
-fn timer_set(t: u32, due: i64, period_ms: u32, dpc: u32) -> bool {
+/// `apc` = `(thread, routine, context)`: a user APC queued on the thread at each expiry (routine 0: none).
+fn timer_set(t: u32, due: i64, period_ms: u32, dpc: u32, apc: (u32, u32, u32)) -> bool {
     let was = timer_cancel(t);
     let gen = {
         let mut g = GENERATION.lock().unwrap();
@@ -125,6 +126,10 @@ fn timer_set(t: u32, due: i64, period_ms: u32, dpc: u32) -> bool {
                 }
                 if dpc != 0 {
                     dpc_insert(dpc, 0, 0);
+                }
+                if apc.1 != 0 {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+                    crate::sync::apc_queue(apc.0, apc.1, apc.2, now as u32, (now >> 32) as u32);
                 }
                 if period_ms == 0 {
                     return;
@@ -230,14 +235,28 @@ crate::exports! { EXPORTS;
         init_header(c.arg(3), kind, 0);
         mem::fill(c.arg(3) + 0x10, 0, 0x10);
     };
-    0x00a6, xboxkrnl_00a6, "KeSetTimer", |c| { let was = timer_set(c.arg(3), c.r[4] as i64, 0, c.arg(5)); c.ret(u32::from(was)) };
-    0x00a7, xboxkrnl_00a7, "KeSetTimerEx", |c| { let was = timer_set(c.arg(3), c.r[4] as i64, c.arg(5), c.arg(6)); c.ret(u32::from(was)) };
+    0x00a6, xboxkrnl_00a6, "KeSetTimer", |c| { let was = timer_set(c.arg(3), c.r[4] as i64, 0, c.arg(5), (0, 0, 0)); c.ret(u32::from(was)) };
+    0x00a7, xboxkrnl_00a7, "KeSetTimerEx", |c| { let was = timer_set(c.arg(3), c.r[4] as i64, c.arg(5), c.arg(6), (0, 0, 0)); c.ret(u32::from(was)) };
     0x0054, xboxkrnl_0054, "KeCancelTimer", |c| { let was = timer_cancel(c.arg(3)); c.ret(u32::from(was)) };
     0x00d7, xboxkrnl_00d7, "NtCreateTimer", |c| {
         let kind = if c.arg(5) == 0 { T_NOTIFICATION_TIMER } else { T_SYNCHRONIZATION_TIMER };
         let (h, _) = new_object(0x20, |o| init_header(o, kind, 0));
         if c.arg(3) != 0 {
             mem::w32(c.arg(3), h);
+        }
+        c.ret(STATUS_SUCCESS);
+    };
+    // NtSetTimerEx(handle, due*, apc_routine, apc_mode, apc_context, resume, period_ms, previous_state*)
+    0x00fa, xboxkrnl_00fa, "NtSetTimerEx", |c| {
+        let obj = resolve(&lock(), c.arg(3));
+        let Some(o) = obj else { return c.ret(STATUS_INVALID_HANDLE) };
+        // read_timeout turns an absolute due time into a delay; a zero delay fires at once.
+        let delay = crate::sync::read_timeout(c.arg(4)).unwrap_or_default();
+        let due = -((delay.as_nanos() / 100) as i64).max(1);
+        let apc = if c.arg(5) != 0 { (crate::sync::current_kthread(), c.arg(5), c.arg(7)) } else { (0, 0, 0) };
+        let was = timer_set(o, due, c.arg(9), 0, apc);
+        if c.arg(10) != 0 {
+            mem::w32(c.arg(10), u32::from(was));
         }
         c.ret(STATUS_SUCCESS);
     };
@@ -366,11 +385,11 @@ mod tests {
         mem::init().unwrap();
         let t = mem::sys_alloc(0x20, 16);
         init_header(t, T_NOTIFICATION_TIMER, 0);
-        timer_set(t, -10_000, 0, 0); // 1 ms
+        timer_set(t, -10_000, 0, 0, (0, 0, 0)); // 1 ms
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(crate::sync::state_of(t), 1);
         set_state(t, 0);
-        timer_set(t, -100_000_000, 0, 0); // 10 s
+        timer_set(t, -100_000_000, 0, 0, (0, 0, 0)); // 10 s
         assert!(timer_cancel(t));
         assert!(!timer_cancel(t));
     }
