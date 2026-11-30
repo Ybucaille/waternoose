@@ -17,7 +17,7 @@ use crate::Image;
 use ppc::{decode, Insn, Opcode, Operand};
 
 /// Instructions examined before the `bctr`.
-const WINDOW: u32 = 64;
+const WINDOW: u32 = 128;
 /// Largest table accepted.
 const MAX_ENTRIES: u32 = 4096;
 
