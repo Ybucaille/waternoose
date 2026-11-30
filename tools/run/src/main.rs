@@ -147,7 +147,7 @@ fn main() -> std::process::ExitCode {
 fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
     let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at } = a;
     if role == "dash" {
-        return dash::run(&path, rebuild, headless);
+        return dash::run(&path, rebuild, dash::Options { headless, window, dump_dir, dump_at, trace_d3d, extra_frames });
     }
     if role != "bootanim" {
         return fail("the roles are `bootanim` and `dash`");
@@ -194,6 +194,9 @@ fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
         });
     }
 
+    if let Err(e) = d3d::setup(&img, &img, so.parent().unwrap(), trace_d3d) {
+        return fail(&e);
+    }
     // SAFETY: loading the module we just built; its constructors are trivial.
     let lib = unsafe {
         let p = CString::new(so.to_str().unwrap()).unwrap();
@@ -206,6 +209,7 @@ fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
             .into_owned();
         return fail(&format!("dlopen {}: {e}", so.display()));
     }
+    d3d::set_handle(&module_name, lib as usize);
     probes::MODULE.store(lib as usize, Ordering::Relaxed);
     if trace_d3d {
         if let Err(e) = d3d::enable(3, extra_frames.clone()) {

@@ -16,6 +16,7 @@ xenos = { path = "../../crates/xenos" }
 libc = "0.2"
 sha1 = "0.10"
 gpu = { path = "../../crates/gpu" }
+sigs = { path = "../../crates/sigs" }
 audio = { path = "../../crates/audio" }
 winit = "0.30"
 raw-window-handle = "0.6"

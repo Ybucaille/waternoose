@@ -1,8 +1,6 @@
 //! Everything specific to Direct3D build 17559 (the boot animation's). Another build gets its own
 //! table; nothing else in this crate knows an offset of the device structure.
 
-/// Guest address of the global holding the device pointer (`dev = *DEVICE_GLOBAL`).
-pub const DEVICE_GLOBAL: u32 = 0x9807_7954;
 /// `dev + 0x2B10`: pointer to the fence mailbox (word 0: last completed fence).
 pub const DEV_FENCE_MAILBOX: u32 = 0x2B10;
 /// `dev + 0x2B1C`: the next fence number D3D will wait for.

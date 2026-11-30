@@ -1,7 +1,7 @@
 //! The `dash` role: recompiled `xam` and `dash` loaded together on the native kernel (`docs/dashboard.md` §2).
 //! `xam.so` is loaded first (`RTLD_GLOBAL`), then `dash.so`; xam's `DllMain(handle, 1, 0)` runs on a guest thread.
 
-use crate::{fail, modbuild, probes};
+use crate::{d3d, fail, modbuild, probes, shaders};
 use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::mpsc;
@@ -9,9 +9,20 @@ use std::time::{Duration, Instant};
 use xex::xex2::Xex;
 
 
+/// What the launcher passes to the dash role: the window, the frame dump and the D3D trace.
+pub struct Options {
+    pub headless: bool,
+    pub window: Option<gpu::WindowHandles>,
+    pub dump_dir: Option<std::path::PathBuf>,
+    pub dump_at: Vec<u64>,
+    pub trace_d3d: bool,
+    pub extra_frames: Vec<u64>,
+}
+
 struct Loaded {
     name: String,
     handle: u32,
+    lib: usize,
     entry: Option<u32>,
     stack: u32,
 }
@@ -23,10 +34,20 @@ fn symbol_exists(name: &str) -> bool {
 }
 
 /// Builds (cached), maps and dlopens one module, fills its import slots and registers it with the kernel.
-fn load(path: &str, name: &str, rebuild: bool) -> Result<Loaded, String> {
+fn load(path: &str, name: &str, rebuild: bool, d3d_reference: Option<&recomp::Image>, trace: bool) -> Result<Loaded, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let so = modbuild::ensure(&bytes, name, rebuild)?;
-    load_bytes(&bytes, name, so)
+    if let Some(reference) = d3d_reference {
+        // The title's D3D is replaced natively: the shims come before the module in the lookup scope.
+        let mut img = recomp::Image::from_xex(&bytes)?;
+        img.module = name.to_string();
+        d3d::setup(&img, reference, so.parent().unwrap(), trace)?;
+    }
+    let m = load_bytes(&bytes, name, so)?;
+    if d3d_reference.is_some() {
+        d3d::set_handle(name, m.lib);
+    }
+    Ok(m)
 }
 
 /// Maps and dlopens one module whose shared object is `so`, fills its import slots and registers it.
@@ -102,7 +123,7 @@ fn load_bytes(bytes: &[u8], name: &str, so: std::path::PathBuf) -> Result<Loaded
     if let Some(e) = x.entry_point {
         kernel::modules::set_entry(handle, e, x.default_stack_size.unwrap_or(0x100000).max(0x100000), x.module_flags & 0x8 != 0);
     }
-    Ok(Loaded { name: name.to_string(), handle, entry: x.entry_point, stack: x.default_stack_size.unwrap_or(0x100000).max(0x100000) })
+    Ok(Loaded { name: name.to_string(), handle, lib: lib as usize, entry: x.entry_point, stack: x.default_stack_size.unwrap_or(0x100000).max(0x100000) })
 }
 
 /// Auxiliary modules of the update package (`$flash_<name>.xex`): built into the cache before the run (`WN_AUX`,
@@ -163,7 +184,7 @@ fn mount_flash() {
     }
 }
 
-pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
+pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
     if kernel::link_anchor() == 0 {
         return fail("no kernel exports");
     }
@@ -172,12 +193,41 @@ pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
         return fail(&e);
     }
     mount_flash();
+    // The boot animation is the reference build of D3D (`crates/sigs`); the title's shaders go to the cache.
+    let reference_path = std::env::var("WN_BOOTANIM").unwrap_or_else(|_| dash_path.replace("dash.xex", "bootanim.xex"));
+    let reference = match std::fs::read(&reference_path).map_err(|e| format!("{reference_path}: {e}")).and_then(|b| {
+        let mut i = recomp::Image::from_xex(&b)?;
+        i.module = "bootanim".into();
+        Ok(i)
+    }) {
+        Ok(i) => i,
+        Err(e) => return fail(&e),
+    };
+    let dash_bytes = match std::fs::read(dash_path) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("{dash_path}: {e}")),
+    };
+    let shader_dir = modbuild::cache_dir(&dash_bytes).join("shaders");
+    match recomp::Image::from_xex(&dash_bytes) {
+        Ok(img) => {
+            if let Err(e) = shaders::ensure(&img, &shader_dir, rebuild) {
+                return fail(&e);
+            }
+        }
+        Err(e) => return fail(&e),
+    }
+    gpu::configure(gpu::Config { headless: opt.headless, window: opt.window, dump_dir: opt.dump_dir, dump_at: opt.dump_at, shader_dir: Some(shader_dir) });
+    if opt.trace_d3d {
+        if let Err(e) = d3d::enable(3, opt.extra_frames.clone()) {
+            return fail(&format!("cannot open cache/trace-d3d.log: {e}"));
+        }
+    }
     let t_load = Instant::now();
-    let xam = match load(&xam_path, "xam", rebuild) {
+    let xam = match load(&xam_path, "xam", rebuild, None, false) {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
-    let dash = match load(dash_path, "dash", rebuild) {
+    let dash = match load(dash_path, "dash", rebuild, Some(&reference), opt.trace_d3d) {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
@@ -238,6 +288,9 @@ pub fn run(dash_path: &str, rebuild: bool, _headless: bool) -> i32 {
         }
     };
     eprintln!("[run] {}", probes::report());
+    if opt.trace_d3d {
+        eprint!("{}", d3d::report());
+    }
     eprint!("{}", kernel::summary());
     // SAFETY: ends the process without waiting for guest threads.
     unsafe { libc::_exit(code) }

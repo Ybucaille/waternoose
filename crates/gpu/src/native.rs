@@ -19,6 +19,25 @@ static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Import slot of the module's `VdGlobalDevice` (found by `crates/sigs`): D3D reads the device as `**slot`.
+static DEVICE_SLOT: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the module's `VdGlobalDevice` import slot (`0x98000438` in the boot animation, `0x92000F3C` in dash).
+pub fn set_device_slot(slot: u32) {
+    DEVICE_SLOT.store(slot, Ordering::Relaxed);
+}
+
+/// The guest device structure (0 until `CreateDevice` has run).
+pub fn device() -> u32 {
+    match DEVICE_SLOT.load(Ordering::Relaxed) {
+        0 => 0,
+        slot => match mem::r32(slot) {
+            0 => 0,
+            var => mem::r32(var),
+        },
+    }
+}
+
 /// Wrap hook of `Direct3D_CreateDevice`: the guest built the device struct, create the native device.
 pub fn create_device(_c: &mut PPCContext, _args: &[u64; 8]) {
     let mut g = GPU.lock().unwrap();
@@ -43,7 +62,7 @@ pub fn create_device(_c: &mut PPCContext, _args: &[u64; 8]) {
 /// D3D's fence bookkeeping, as if the GPU had completed everything submitted so far: the next fence
 /// number goes into the mailbox and the in-flight count is cleared.
 pub fn complete_fences() {
-    let dev = mem::r32(t::DEVICE_GLOBAL);
+    let dev = device();
     if dev == 0 {
         return;
     }
@@ -276,7 +295,7 @@ fn log_consumer(name: &str, c: &PPCContext) {
     if !log_frame() {
         return;
     }
-    let dev = mem::r32(t::DEVICE_GLOBAL);
+    let dev = device();
     let mut st = STATE.lock().unwrap();
     let st = st.get_or_insert_with(State::default);
     let mut g = GPU.lock().unwrap();
@@ -402,7 +421,7 @@ pub fn resolve(c: &mut PPCContext) {
 static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
 fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
     log_consumer(name, c);
-    let dev = mem::r32(t::DEVICE_GLOBAL);
+    let dev = device();
     with_gpu(name, |g, st| {
         if logging() {
             let k = format!("{name} {} {}", shader_name(Some(g), st.vs_container()), shader_name(Some(g), st.ps_container()));

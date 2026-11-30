@@ -39,24 +39,38 @@ pub fn ensure(img: &recomp::Image, dir: &Path, force: bool) -> Result<(), String
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut index = String::new();
+    let mut skipped = 0;
     let addrs = xenos::container::find(&img.data, img.base);
     for (n, &addr) in addrs.iter().enumerate() {
         let bytes = &img.data[(addr - img.base) as usize..];
         let fail = |e: &dyn std::fmt::Display| format!("shader S{n} at {addr:#010x}: {e}");
-        let c = xenos::container::parse(bytes).map_err(|e| fail(&e))?;
-        let p = xenos::ucode::Program::decode(&c.ucode, c.kind).map_err(|e| fail(&e))?;
-        let t = xenos::glsl::translate(&c, &p).map_err(|e| fail(&e))?;
-        let words = xenos::spirv::glsl_to_spirv(&t.glsl, c.kind).map_err(|e| fail(&e))?;
+        // A shader the translator does not handle yet is left out (a draw that binds it is reported by the
+        // GPU side); the rest of the module's shaders still load.
+        let translated = (|| {
+            let c = xenos::container::parse(bytes).map_err(|e| fail(&e))?;
+            let p = xenos::ucode::Program::decode(&c.ucode, c.kind).map_err(|e| fail(&e))?;
+            let t = xenos::glsl::translate(&c, &p).map_err(|e| fail(&e))?;
+            let words = xenos::spirv::glsl_to_spirv(&t.glsl, c.kind).map_err(|e| fail(&e))?;
+            Ok::<_, String>((c.kind.name(), t.meta, words))
+        })();
+        let (kind, meta, words) = match translated {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("[run] shaders: skipped: {e}");
+                skipped += 1;
+                continue;
+            }
+        };
         let write = |ext: &str, data: Vec<u8>| {
             let path = dir.join(format!("S{n}.{ext}"));
             std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))
         };
         write("spv", xenos::spirv::spirv_bytes(&words))?;
-        write("meta", t.meta.into_bytes())?;
-        index.push_str(&format!("{n} {addr:#010x} {}\n", c.kind.name()));
+        write("meta", meta.into_bytes())?;
+        index.push_str(&format!("{n} {addr:#010x} {kind}\n"));
     }
     std::fs::write(dir.join("index.txt"), index).map_err(|e| e.to_string())?;
     std::fs::write(&stamp_file, want).map_err(|e| e.to_string())?;
-    eprintln!("[run] translated {} shaders into {} in {:.0?}", addrs.len(), dir.display(), t0.elapsed());
+    eprintln!("[run] translated {} shaders ({skipped} skipped) into {} in {:.0?}", addrs.len() - skipped, dir.display(), t0.elapsed());
     Ok(())
 }

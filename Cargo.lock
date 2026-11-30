@@ -1616,6 +1616,7 @@ dependencies = [
  "recomp",
  "runtime",
  "sha1",
+ "sigs",
  "winit",
  "xenos",
  "xex",

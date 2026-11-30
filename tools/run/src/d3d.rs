@@ -1,19 +1,23 @@
-//! The Direct3D shim table (step 5.4 of `docs/bootanim.md`, section 4.2). Same mechanism as `probes`:
-//! executable-side `f_<addr>` definitions take over every call. Each entry is `Guest` (forward to the
-//! module's own body), `Wrap` (the guest body runs, then a native hook) or `Native` (replaces the body).
-//! The `--trace-d3d` tracing of step 5.2 runs around whatever runs; off by default.
+//! The Direct3D shim table (step 5.4 of `docs/bootanim.md`, section 4.2; per module since step 6.3). Same
+//! mechanism as `probes`: `f_<addr>` definitions that come before the module's own in the lookup scope take
+//! over every call. The addresses differ per module (`crates/sigs` finds them from the boot animation's
+//! bodies), so the definitions are generated per module: a tiny shared object of trampolines
+//! (`f_<addr>` -> `wn_d3d_dispatch(index, ctx)`) built into the module's cache directory and loaded
+//! `RTLD_GLOBAL` before the module. Each entry is `Guest` (forward to the module's own body), `Wrap` (the
+//! guest body runs, then a native hook) or `Native` (replaces the body). The `--trace-d3d` tracing of
+//! step 5.2 runs around whatever runs; off by default.
 //!
 //! Output: per-entry call counts on stderr at exit, and a full log of the first frames (a frame is the
 //! span between two calls of Swap, `0x980291F0`) in `cache/trace-d3d.log`. Pointer arguments are dumped
 //! (first 56 bytes, guest endianness) in the log. Nothing of it belongs in the repository.
 
-use crate::probes::MODULE;
 use runtime::{mem, PPCContext};
 use gpu::native;
+use sha1::Digest as _;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -24,21 +28,17 @@ static MAX_FRAMES: AtomicU64 = AtomicU64::new(3);
 static EXTRA: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Device pointer (return value of CreateDevice), not dumped again and again.
 static DEVICE: AtomicU64 = AtomicU64::new(0);
-/// Calls made from the animation code (`0x9800E000..0x98020EF0`) are the ones traced and counted.
-const ANIM: std::ops::Range<u32> = 0x9800_E000..0x9802_0EF0;
-static INTERNAL: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// Entry points that return a new object.
-const CREATORS: [u32; 8] = [
-    0x9802_7F38,
-    0x9802_68E0,
-    0x9802_6A00,
-    0x9802_68C0,
-    0x9802_E738,
-    0x9802_E810,
-    0x9802_7C70,
-    0x9802_8120,
+const CREATORS: [&str; 8] = [
+    "CreateVertexBuffer",
+    "CreateTexture",
+    "CreateRenderTarget",
+    "CreateIndexBuffer",
+    "CreateVertexDeclaration",
+    "CreatePixelShader",
+    "CreateVertexShader",
+    "Direct3D_CreateDevice",
 ];
-const SWAP: u32 = 0x9802_91F0;
 
 /// What an entry runs.
 #[derive(Clone, Copy)]
@@ -49,55 +49,173 @@ enum Kind {
 }
 use Kind::{Guest, Native, Wrap};
 
+/// What each entry point of `sigs::ENTRIES` runs (the same for every module: the table is by name).
+/// Anything not listed is `Guest`: the setters, creators and getters keep their guest bodies, which only
+/// maintain guest-memory state (`docs/bootanim.md` 4.1).
+fn kind_of(name: &str) -> Kind {
+    match name {
+        "Direct3D_CreateDevice" => Wrap(native::create_device),
+        "SetStreamSource" => Wrap(native::set_stream_source),
+        "SetIndices" => Wrap(native::set_indices),
+        "SetDepthStencilSurface" => Wrap(native::set_depth_stencil),
+        "SetTexture" => Wrap(native::set_texture),
+        "SetPixelShader" => Wrap(native::set_pixel_shader),
+        "SetVertexShader" => Wrap(native::set_vertex_shader),
+        "SetVertexDeclaration" => Wrap(native::set_vertex_declaration),
+        "CreateVertexDeclaration" => Wrap(native::create_declaration),
+        "CreatePixelShader" | "CreateVertexShader" => Wrap(native::create_shader),
+        "SetRenderTarget_internal" => Wrap(native::set_render_target),
+        "Device_SyncPresent" | "Device_FinishFrame" | "PersistDisplay" => Native(native::nothing),
+        "Swap" => Native(native::swap),
+        "Clear" => Native(native::clear),
+        "BeginTiling" => Native(native::begin_tiling),
+        "EndTiling" => Native(native::end_tiling),
+        "DrawVerticesUP" => Native(native::draw_vertices_up),
+        "DrawVertices" => Native(native::draw_vertices),
+        "DrawIndexedVertices" => Native(native::draw_indexed_vertices),
+        "Resolve" => Native(native::resolve),
+        "BlockUntilFence" | "BlockUntilIdle" => Native(native::wait),
+        _ => Guest,
+    }
+}
+
+/// Entries sigs may fail to match without stopping the run. They are `Guest` (nothing native depends on
+/// them), so a guest body that stays unshimmed only loses its line in the trace:
+/// - `SetPixelShaderConstantF`: a setter writing `dev+0x1780`; guest code keeps it.
+/// - `BaseTexture_GetTailBaseLevel`: a 2-instruction getter (ambiguous: hundreds of identical bodies).
+const OPTIONAL: [&str; 2] = ["SetPixelShaderConstantF", "BaseTexture_GetTailBaseLevel"];
+
+/// Which calls the trace counts and logs: the animation's code (`In`) or whatever is not D3D's own (`Outside`).
+#[derive(Clone)]
+pub enum Counted {
+    In(std::ops::Range<u32>),
+    Outside(std::ops::Range<u32>),
+}
+
+impl Counted {
+    fn has(&self, lr: u32) -> bool {
+        match self {
+            Counted::In(r) => r.contains(&lr),
+            Counted::Outside(r) => !r.contains(&lr),
+        }
+    }
+}
+
+struct Slot {
+    name: String,
+    addr: u32,
+    kind: Kind,
+    real: AtomicUsize,
+    calls: AtomicU64,
+    internal: AtomicU64,
+}
+
+struct Module {
+    name: String,
+    slots: Vec<Slot>,
+    /// `dlopen` handle of the module, set once it is loaded.
+    handle: AtomicUsize,
+    counted: Counted,
+}
+
+const MAX_MODULES: usize = 4;
+static MODULES: [OnceLock<Module>; MAX_MODULES] = [const { OnceLock::new() }; MAX_MODULES];
+
+/// Sets the module's `dlopen` handle (after the module is loaded; the shims look their bodies up there).
+pub fn set_handle(module: &str, handle: usize) {
+    if let Some(m) = MODULES.iter().filter_map(OnceLock::get).find(|m| m.name == module) {
+        m.handle.store(handle, Ordering::Relaxed);
+    }
+}
+
+/// Builds and loads the shims of one module. `table` is the module's `sigs` table, `counted` the trace filter,
+/// `extra` further `(name, address)` Guest entries that only exist to be traced. The shared object goes into
+/// `dir`; call before the module itself is loaded.
+pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted: Counted, extra: &[(String, u32)]) -> Result<(), String> {
+    let mut slots = Vec::new();
+    for (name, _) in sigs::ENTRIES {
+        match table.get(name) {
+            Ok(addr) => slots.push(Slot { name: (*name).into(), addr, kind: kind_of(name), real: AtomicUsize::new(0), calls: AtomicU64::new(0), internal: AtomicU64::new(0) }),
+            Err(e) if OPTIONAL.contains(name) => eprintln!("[run] d3d {module}: {name} not shimmed ({e}); guest code keeps it"),
+            Err(e) => return Err(format!("d3d {module}: {e}")),
+        }
+    }
+    for (name, addr) in extra {
+        if !slots.iter().any(|s| s.addr == *addr) {
+            slots.push(Slot { name: name.clone(), addr: *addr, kind: Guest, real: AtomicUsize::new(0), calls: AtomicU64::new(0), internal: AtomicU64::new(0) });
+        }
+    }
+    let index = MODULES.iter().position(|m| m.get().is_none()).ok_or("too many modules with D3D shims")?;
+    let mut c = String::from("typedef struct PPCContext PPCContext;\nextern void wn_d3d_dispatch(unsigned idx, PPCContext *c);\n");
+    for (i, s) in slots.iter().enumerate() {
+        c.push_str(&format!("void f_{:08X}(PPCContext *c) {{ wn_d3d_dispatch({}u, c); }}\n", s.addr, (index << 16) | i));
+    }
+    let hash = crate::modbuild::hex(&sha1::Sha1::digest(c.as_bytes()))[..16].to_string();
+    let so = dir.join(format!("d3dshim-{hash}.so"));
+    if !so.exists() {
+        let src = dir.join(format!("d3dshim-{hash}.c"));
+        std::fs::write(&src, &c).map_err(|e| format!("{}: {e}", src.display()))?;
+        let st = std::process::Command::new("clang")
+            .args(["-O1", "-fPIC", "-shared", "-w", "-o"])
+            .arg(&so)
+            .arg(&src)
+            .status()
+            .map_err(|e| format!("clang: {e}"))?;
+        if !st.success() {
+            return Err("d3d shim build failed".into());
+        }
+    }
+    let n = slots.len();
+    let _ = MODULES[index].set(Module { name: module.into(), slots, handle: AtomicUsize::new(0), counted });
+    let p = std::ffi::CString::new(so.to_str().unwrap()).unwrap();
+    // SAFETY: loading the shared object we just built, before the module whose symbols it interposes.
+    let lib = unsafe { libc::dlopen(p.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    if lib.is_null() {
+        // SAFETY: dlerror returns a valid string after a failure.
+        let e = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+        return Err(format!("dlopen {}: {e}", so.display()));
+    }
+    eprintln!("[run] d3d {module}: {n} shims ({})", so.display());
+    Ok(())
+}
+
+/// Entry of every shim: runs (and traces) the slot `idx` of a module.
+///
+/// # Safety
+/// Called by the generated trampolines with the live context of the guest call.
+#[no_mangle]
+pub unsafe extern "C" fn wn_d3d_dispatch(idx: u32, c: *mut PPCContext) {
+    let m = MODULES[(idx >> 16) as usize].get().expect("d3d module");
+    let s = &m.slots[(idx & 0xFFFF) as usize];
+    if !ENABLED.load(Ordering::Relaxed) {
+        unsafe { body(c, m, s) };
+        return;
+    }
+    unsafe { traced(c, m, s) };
+}
+
 /// Runs the entry itself, without tracing.
-unsafe fn body(c: *mut PPCContext, kind: Kind, name: &str, cache: &AtomicUsize) {
-    match kind {
-        Guest => unsafe { real(name, cache)(c) },
+unsafe fn body(c: *mut PPCContext, m: &Module, s: &Slot) {
+    match s.kind {
+        Guest => unsafe { real(m, s)(c) },
         Wrap(h) => {
             // The guest body clobbers r3..r10: the hook gets the arguments as they were at the call.
             let args: [u64; 8] = unsafe { std::array::from_fn(|i| (*c).r[3 + i]) };
-            unsafe { real(name, cache)(c) };
+            unsafe { real(m, s)(c) };
             h(unsafe { &mut *c }, &args);
         }
         Native(f) => f(unsafe { &mut *c }),
     }
 }
 
-macro_rules! entries {
-    ($($f:ident $addr:literal $name:literal $api:literal $kind:expr;)*) => {
-        const NAMES: &[(u32, &str)] = &[$(($addr, $api)),*];
-        static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
-        $(
-            /// Shim of one entry point.
-            ///
-            /// # Safety
-            /// Called by recompiled code with its live context.
-            #[export_name = $name]
-            pub unsafe extern "C" fn $f(c: *mut PPCContext) {
-                static P: AtomicUsize = AtomicUsize::new(0);
-                if !ENABLED.load(Ordering::Relaxed) {
-                    unsafe { body(c, $kind, $name, &P) };
-                    return;
-                }
-                unsafe { traced(c, $addr, &P, $name, $kind) };
-            }
-        )*
-    };
-}
-
-fn real(name: &str, cache: &AtomicUsize) -> unsafe extern "C" fn(*mut PPCContext) {
-    let mut p = cache.load(Ordering::Relaxed);
+fn real(m: &Module, s: &Slot) -> unsafe extern "C" fn(*mut PPCContext) {
+    let mut p = s.real.load(Ordering::Relaxed);
     if p == 0 {
-        let n = std::ffi::CString::new(name).unwrap();
+        let n = std::ffi::CString::new(format!("f_{:08X}", s.addr)).unwrap();
         // SAFETY: handle returned by dlopen.
-        p = unsafe {
-            libc::dlsym(
-                MODULE.load(Ordering::Relaxed) as *mut libc::c_void,
-                n.as_ptr(),
-            )
-        } as usize;
-        assert!(p != 0, "trace target {name:?} not found");
-        cache.store(p, Ordering::Relaxed);
+        p = unsafe { libc::dlsym(m.handle.load(Ordering::Relaxed) as *mut libc::c_void, n.as_ptr()) } as usize;
+        assert!(p != 0, "trace target f_{:08X} not found in {}", s.addr, m.name);
+        s.real.store(p, Ordering::Relaxed);
     }
     // SAFETY: the symbol is a recompiled function with the PPCFunc ABI.
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut PPCContext)>(p) }
@@ -131,21 +249,17 @@ fn dump(ea: u32) -> Option<String> {
     Some(s)
 }
 
-fn name_of(addr: u32) -> &'static str {
-    NAMES.iter().find(|e| e.0 == addr).map_or("?", |e| e.1)
-}
-
 thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
-unsafe fn traced(c: *mut PPCContext, addr: u32, cache: &AtomicUsize, name: &str, kind: Kind) {
-    let idx = NAMES.iter().position(|e| e.0 == addr).unwrap();
+unsafe fn traced(c: *mut PPCContext, m: &Module, s: &Slot) {
     // SAFETY: caller passes a live context.
-    if !ANIM.contains(&(unsafe { (*c).lr } as u32)) {
-        INTERNAL[idx].fetch_add(1, Ordering::Relaxed);
-        unsafe { body(c, kind, name, cache) };
+    if !m.counted.has(unsafe { (*c).lr } as u32) {
+        s.internal.fetch_add(1, Ordering::Relaxed);
+        unsafe { body(c, m, s) };
         return;
     }
-    COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+    let (addr, name) = (s.addr, s.name.as_str());
+    s.calls.fetch_add(1, Ordering::Relaxed);
     let frame = FRAME.load(Ordering::Relaxed);
     let logging =
         frame < MAX_FRAMES.load(Ordering::Relaxed) || EXTRA.lock().unwrap().contains(&frame);
@@ -158,7 +272,7 @@ unsafe fn traced(c: *mut PPCContext, addr: u32, cache: &AtomicUsize, name: &str,
         let mut s = format!(
             "F{frame} #{seq} t{tid} {:w$}{addr:08X} {}",
             "",
-            name_of(addr),
+            name,
             w = depth as usize * 2
         );
         let _ = write!(s, " lr={:08x}", x.lr as u32);
@@ -180,15 +294,15 @@ unsafe fn traced(c: *mut PPCContext, addr: u32, cache: &AtomicUsize, name: &str,
         }
         emit(&s);
     }
-    unsafe { body(c, kind, name, cache) };
+    unsafe { body(c, m, s) };
     DEPTH.with(|d| d.set(depth));
-    if addr == 0x9802_1960 {
+    if name == "Direct3D_CreateDevice" {
         // SAFETY: as above.
         DEVICE.store(unsafe { (*c).r[3] }, Ordering::Relaxed);
     }
     if logging {
         let x = unsafe { &*c };
-        let mut s = format!(
+        let mut l = format!(
             "F{frame} #{seq} t{tid} {:w$}{addr:08X} ret r3={:x} f1={}",
             "",
             x.r[3] as u32,
@@ -196,14 +310,14 @@ unsafe fn traced(c: *mut PPCContext, addr: u32, cache: &AtomicUsize, name: &str,
             w = depth as usize * 2
         );
         // Creators return a resource header or a shader object: dump it.
-        if CREATORS.contains(&addr) {
+        if CREATORS.contains(&name) {
             if let Some(d) = dump(x.r[3] as u32) {
-                let _ = write!(s, "\n    [ret] {d}");
+                let _ = write!(l, "\n    [ret] {d}");
             }
         }
-        emit(&s);
+        emit(&l);
     }
-    if addr == SWAP {
+    if name == "Swap" {
         FRAME.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -226,78 +340,39 @@ pub fn enable(frames: u64, extra: Vec<u64>) -> std::io::Result<()> {
 }
 
 pub fn report() -> String {
-    let mut s = format!("d3d trace: {} frames swapped; calls per entry point (from the animation / from D3D itself):\n", FRAME.load(Ordering::Relaxed));
-    for (i, (a, n)) in NAMES.iter().enumerate() {
-        let _ = writeln!(
-            s,
-            "  {a:08X} {n} {} {}",
-            COUNTS[i].load(Ordering::Relaxed),
-            INTERNAL[i].load(Ordering::Relaxed)
-        );
+    let mut s = format!("d3d trace: {} frames swapped; calls per entry point (counted callers / D3D itself):\n", FRAME.load(Ordering::Relaxed));
+    for m in MODULES.iter().filter_map(OnceLock::get) {
+        let _ = writeln!(s, " module {}", m.name);
+        for e in &m.slots {
+            let (a, b) = (e.calls.load(Ordering::Relaxed), e.internal.load(Ordering::Relaxed));
+            if a + b > 0 || !e.name.starts_with("fn_") {
+                let _ = writeln!(s, "  {:08X} {} {a} {b}", e.addr, e.name);
+            }
+        }
     }
     s
 }
 
-entries! {
-    e00 0x98021558 "f_98021558" "D3DDevice_Release" Guest;
-    e01 0x980215E0 "f_980215E0" "D3DDevice_AcquireThreadOwnership" Guest;
-    e02 0x98021620 "f_98021620" "D3DDevice_ReleaseThreadOwnership" Guest;
-    e03 0x98021630 "f_98021630" "D3DDevice_UnbindAll" Guest;
-    e04 0x98021960 "f_98021960" "Direct3D_CreateDevice" Wrap(native::create_device);
-    e05 0x98021D20 "f_98021D20" "SetRenderState_CullMode" Guest;
-    e06 0x98021D80 "f_98021D80" "SetRenderState_AlphaTestEnable" Guest;
-    e07 0x98021DB8 "f_98021DB8" "SetRenderState_AlphaBlendEnable" Guest;
-    e08 0x98021ED8 "f_98021ED8" "SetRenderState_SrcBlend" Guest;
-    e09 0x98021F68 "f_98021F68" "SetRenderState_DestBlend" Guest;
-    e10 0x980221E0 "f_980221E0" "SetRenderState_AlphaRef" Guest;
-    e11 0x98022240 "f_98022240" "SetRenderState_AlphaFunc" Guest;
-    e12 0x98022448 "f_98022448" "SetRenderState_ZEnable" Guest;
-    e13 0x98022488 "f_98022488" "SetRenderState_ZWriteEnable" Guest;
-    e14 0x980224B8 "f_980224B8" "SetRenderState_ZFunc" Guest;
-    e15 0x980229E8 "f_980229E8" "SetRenderState_ColorWriteEnable" Guest;
-    e16 0x980235C0 "f_980235C0" "SetSamplerState_MinFilter" Guest;
-    e17 0x98023768 "f_98023768" "SetSamplerState_MagFilter" Guest;
-    e18 0x980240E0 "f_980240E0" "SetStreamSource" Wrap(native::set_stream_source);
-    e19 0x98024200 "f_98024200" "SetIndices" Wrap(native::set_indices);
-    e20 0x98024290 "f_98024290" "GetRenderTarget" Guest;
-    e21 0x980242D8 "f_980242D8" "GetDepthStencilSurface" Guest;
-    e22 0x98024CD8 "f_98024CD8" "SetDepthStencilSurface" Wrap(native::set_depth_stencil);
-    e23 0x98024FB0 "f_98024FB0" "SetRenderTarget" Guest;
-    e24 0x980250F0 "f_980250F0" "Texture_Unlock" Guest;
-    e25 0x980268A8 "f_980268A8" "BaseTexture_GetLevelCount" Guest;
-    e26 0x980268B8 "f_980268B8" "BaseTexture_GetTailBaseLevel" Guest;
-    e27 0x980268C0 "f_980268C0" "Texture_GetLevelAddress" Guest;
-    e28 0x980268E0 "f_980268E0" "CreateTexture" Guest;
-    e29 0x98026A00 "f_98026A00" "CreateRenderTarget" Guest;
-    e30 0x98026B38 "f_98026B38" "SetTexture" Wrap(native::set_texture);
-    e31 0x98027560 "f_98027560" "SetVertexShaderConstantF" Guest;
-    e32 0x98027638 "f_98027638" "SetPixelShaderConstantF" Guest;
-    e33 0x98027748 "f_98027748" "SetPixelShader" Wrap(native::set_pixel_shader);
-    e34 0x98027950 "f_98027950" "SetVertexShader" Wrap(native::set_vertex_shader);
-    e35 0x98027B68 "f_98027B68" "SetVertexDeclaration" Wrap(native::set_vertex_declaration);
-    e36 0x98027C70 "f_98027C70" "CreateVertexDeclaration" Wrap(native::create_declaration);
-    e37 0x98027F38 "f_98027F38" "CreatePixelShader" Wrap(native::create_shader);
-    e38 0x98028120 "f_98028120" "CreateVertexShader" Wrap(native::create_shader);
-    e39 0x980291E8 "f_980291E8" "Device_SyncPresent" Native(native::nothing);
-    e40 0x980291F0 "f_980291F0" "Swap" Native(native::swap);
-    e41 0x98029958 "f_98029958" "Device_FinishFrame" Native(native::nothing);
-    e42 0x9802ACE8 "f_9802ACE8" "Clear" Native(native::clear);
-    e43 0x9802B038 "f_9802B038" "BeginTiling" Native(native::begin_tiling);
-    e44 0x9802B3A8 "f_9802B3A8" "EndTiling" Native(native::end_tiling);
-    e45 0x9802BD30 "f_9802BD30" "DrawVerticesUP" Native(native::draw_vertices_up);
-    e46 0x9802BD78 "f_9802BD78" "DrawVertices" Native(native::draw_vertices);
-    e47 0x9802C190 "f_9802C190" "DrawIndexedVertices" Native(native::draw_indexed_vertices);
-    e48 0x9802E190 "f_9802E190" "Resolve" Native(native::resolve);
-    e49 0x9802E1E0 "f_9802E1E0" "PersistDisplay" Native(native::nothing);
-    e50 0x9802E738 "f_9802E738" "CreateVertexBuffer" Guest;
-    e51 0x9802E800 "f_9802E800" "VertexBuffer_Unlock" Guest;
-    e52 0x9802E810 "f_9802E810" "CreateIndexBuffer" Guest;
-    e53 0x9802E8C0 "f_9802E8C0" "IndexBuffer_Unlock" Guest;
-    e54 0x9802F3B8 "f_9802F3B8" "Resource_Release" Guest;
-    e55 0x9802F918 "f_9802F918" "VertexBuffer_Lock" Guest;
-    e56 0x9802F968 "f_9802F968" "IndexBuffer_Lock" Guest;
-    // Internals (not entry points of the animation): the fence waits and the render-target setter.
-    e57 0x98024948 "f_98024948" "SetRenderTarget_internal" Wrap(native::set_render_target);
-    e58 0x98030058 "f_98030058" "BlockUntilFence" Native(native::wait);
-    e59 0x980316E8 "f_980316E8" "BlockUntilIdle" Native(native::wait);
+/// Finds the module's D3D entry points by signature (`reference` is the boot animation), generates and loads its
+/// shims and tells the native side where the module keeps its device. Call before the module is `dlopen`ed;
+/// `set_handle` after. With `trace` every function around D3D's entry points is shimmed too (named `fn_<addr>`),
+/// to list what the module calls.
+pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Path, trace: bool) -> Result<(), String> {
+    let table = sigs::match_module(reference, img).map_err(|e| format!("d3d {}: {e}", img.module))?;
+    eprintln!("[run] d3d {}: {} of {} entry points found by signature", img.module, table.unique_count(), table.found.len());
+    let slot = table.device_global().map_err(|e| e.to_string())?;
+    native::set_device_slot(slot);
+    let addrs: Vec<u32> = table.found.iter().filter_map(|(n, _)| table.get(n).ok()).collect();
+    let (lo, hi) = (*addrs.iter().min().unwrap(), *addrs.iter().max().unwrap());
+    let (counted, extra) = if img.module == reference.module {
+        (Counted::In(0x9800_E000..0x9802_0EF0), Vec::new())
+    } else {
+        let extra = if trace {
+            recomp::analyse(img, &[]).functions.keys().filter(|&&a| a >= lo.saturating_sub(0x4000) && a < hi + 0x4000).map(|&a| (format!("fn_{a:08X}"), a)).collect()
+        } else {
+            Vec::new()
+        };
+        (Counted::Outside(lo..hi + 0x1000), extra)
+    };
+    install(&img.module, dir, &table, counted, &extra)
 }
