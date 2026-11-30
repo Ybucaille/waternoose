@@ -85,6 +85,8 @@ fn log_dbgprint(c: &PPCContext) {
 
 // ---- XAudio render driver clients: the client callback is called every 256 samples at 48 kHz
 
+const AUDIO_CPU: u8 = 4;
+
 static AUDIO_CLIENTS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
@@ -96,6 +98,10 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
     };
     mem::w32(driver_out, 0x4155_0000 | index);
     let b = thread::new_blocks(0x10000, cb);
+    // The render driver runs on hardware thread 4 (second thread of core 2), where xam's XAudio engine keeps its
+    // per-processor state (slots 11 and 12 of the engine object); a thread inheriting its creator's CPU would
+    // find no slot there and dereference null.
+    thread::set_cpu(b.kthread, AUDIO_CPU);
     thread::spawn("kernel-audio", b, move |ctx| {
         // The client builds the object its callback reads after this call returns: the driver waits for the
         // other threads to be at rest (the client's init is over) before its first request, 3 s at most.
