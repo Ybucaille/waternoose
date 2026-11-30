@@ -59,6 +59,8 @@ pub const ENTRIES: &[(&str, u32)] = &[
     ("Clear", 0x9802ACE8),
     ("BeginTiling", 0x9802B038),
     ("EndTiling", 0x9802B3A8),
+    ("EndVertices", 0x9802B860),
+    ("BeginVertices", 0x9802B870),
     ("DrawVerticesUP", 0x9802BD30),
     ("DrawVertices", 0x9802BD78),
     ("DrawIndexedVertices", 0x9802C190),

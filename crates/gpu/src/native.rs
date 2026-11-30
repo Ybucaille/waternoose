@@ -451,6 +451,29 @@ pub fn draw_vertices_up(c: &mut PPCContext) {
     draw_call("DrawVerticesUP", c, prim, Source::UserData { count, data, stride });
 }
 
+/// `BeginVertices(dev, prim, vertexCount, stride)` returns a write pointer. The guest body reserves room in the
+/// command ring and writes the vertices inline in its PM4; nothing here reads the ring, so the vertices go to a
+/// scratch buffer and `EndVertices` draws them (XUI draws all its text this way).
+pub fn begin_vertices(c: &mut PPCContext) {
+    static SCRATCH: OnceLock<u32> = OnceLock::new();
+    const SCRATCH_SIZE: u32 = 0x10_0000;
+    let (prim, count, stride) = (u(c.r[4]), u(c.r[5]), u(c.r[6]));
+    let buf = *SCRATCH.get_or_init(|| mem::sys_alloc(SCRATCH_SIZE, 0x1000));
+    if count.saturating_mul(stride) > SCRATCH_SIZE {
+        eprintln!("[gpu] BeginVertices: {count} vertices of {stride} bytes do not fit the scratch buffer");
+    }
+    *PENDING_BEGIN.lock().unwrap() = Some((prim, count, stride, buf));
+    c.r[3] = u64::from(buf);
+}
+
+/// `EndVertices(dev)`: draws what `BeginVertices` handed out.
+pub fn end_vertices(c: &mut PPCContext) {
+    let Some((prim, count, stride, buf)) = PENDING_BEGIN.lock().unwrap().take() else { return };
+    draw_call("EndVertices", c, prim, Source::UserData { count, data: buf, stride });
+}
+
+static PENDING_BEGIN: Mutex<Option<(u32, u32, u32, u32)>> = Mutex::new(None);
+
 /// `DrawVertices(dev, prim, startVertex, vertexCount)`.
 pub fn draw_vertices(c: &mut PPCContext) {
     let (prim, start, count) = (u(c.r[4]), u(c.r[5]), u(c.r[6]));

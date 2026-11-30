@@ -70,6 +70,8 @@ fn kind_of(name: &str) -> Kind {
         "Clear" => Native(native::clear),
         "BeginTiling" => Native(native::begin_tiling),
         "EndTiling" => Native(native::end_tiling),
+        "BeginVertices" => Native(native::begin_vertices),
+        "EndVertices" => Native(native::end_vertices),
         "DrawVerticesUP" => Native(native::draw_vertices_up),
         "DrawVertices" => Native(native::draw_vertices),
         "DrawIndexedVertices" => Native(native::draw_indexed_vertices),
@@ -83,7 +85,9 @@ fn kind_of(name: &str) -> Kind {
 /// them), so a guest body that stays unshimmed only loses its line in the trace:
 /// - `SetPixelShaderConstantF`: a setter writing `dev+0x1780`; guest code keeps it.
 /// - `BaseTexture_GetTailBaseLevel`: a 2-instruction getter (ambiguous: hundreds of identical bodies).
-const OPTIONAL: [&str; 2] = ["SetPixelShaderConstantF", "BaseTexture_GetTailBaseLevel"];
+/// - `BeginVertices`/`EndVertices`: XUI's text path (dash); xam's copy of `BeginVertices` does not match, and
+///   xam draws nothing with them.
+const OPTIONAL: [&str; 4] = ["SetPixelShaderConstantF", "BaseTexture_GetTailBaseLevel", "BeginVertices", "EndVertices"];
 
 /// Which calls the trace counts and logs: the animation's code (`In`) or whatever is not D3D's own (`Outside`).
 #[derive(Clone)]
