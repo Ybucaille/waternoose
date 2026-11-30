@@ -99,6 +99,21 @@ crate::exports! { EXPORTS;
         notify();
         c.ret(prev);
     };
+    // NtResumeThread(handle, previous_suspend_count*): as KeResumeThread, on a handle.
+    0x00f5, xboxkrnl_00f5, "NtResumeThread", |c| {
+        let mut g = lock();
+        let t = sync::resolve(&g, c.arg(3)).unwrap_or(0);
+        let prev = g.suspend.get(&t).copied().unwrap_or(0);
+        if prev > 0 {
+            g.suspend.insert(t, prev - 1);
+        }
+        notify();
+        drop(g);
+        if c.arg(4) != 0 {
+            mem::w32(c.arg(4), prev);
+        }
+        c.ret(if t == 0 { STATUS_INVALID_HANDLE } else { STATUS_SUCCESS });
+    };
     0x0097, xboxkrnl_0097, "KeSetAffinityThread", |c| {
         let (mut t, mask, prev) = (c.arg(3), c.arg(4), c.arg(5));
         if t >= 0xF800_0000 {

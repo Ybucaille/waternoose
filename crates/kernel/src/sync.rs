@@ -447,6 +447,19 @@ crate::exports! { EXPORTS;
         let r = wait_single_handle(c.arg(3), c.arg(6));
         c.ret(r);
     };
+    // NtWaitForMultipleObjectsEx(count, handles*, wait_type (0 all, 1 any), mode, alertable, timeout*)
+    0x00fe, xboxkrnl_00fe, "NtWaitForMultipleObjectsEx", |c| {
+        set_wait_site(c.lr as u32);
+        let n = c.arg(3) as usize;
+        let g = lock();
+        let objs: Option<Vec<u32>> = (0..n).map(|i| resolve(&g, mem::r32(c.arg(4) + 4 * i as u32))).collect();
+        drop(g);
+        let r = match objs {
+            Some(o) => wait_objects(&o, c.arg(5) == 0, read_timeout(c.arg(8))),
+            None => STATUS_INVALID_HANDLE,
+        };
+        c.ret(r);
+    };
     0x00af, xboxkrnl_00af, "KeWaitForMultipleObjects", |c| {
         set_wait_site(c.lr as u32);
         let n = c.arg(3) as usize;
