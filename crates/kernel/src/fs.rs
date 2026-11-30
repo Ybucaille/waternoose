@@ -331,6 +331,9 @@ fn read_file(c: &runtime::PPCContext) -> u32 {
         STATUS_END_OF_FILE
     } else {
         let n = len.min(size - pos);
+        if std::env::var_os("WN_FSTRACE").is_some() {
+            eprintln!("[fs] read {:?} pos {pos:#x} len {len:#x} -> {buf:#x}..{:#x}", flash.entries[i].path, u64::from(buf) + n);
+        }
         mem::write_bytes(buf, &data[pos as usize..(pos + n) as usize]);
         with(|fs| fs.open.get_mut(&obj).unwrap().pos = pos + n);
         set_iosb(iosb, STATUS_SUCCESS, n as u32);
