@@ -70,6 +70,15 @@ pub fn complete_fences() {
     if mailbox == 0 {
         return;
     }
+    // Word 1 of the mailbox is the ring read-pointer write-back (the block D3D gave to
+    // `VdEnableRingBufferRPtrWriteBack`): a ring address with the lap count in bits 0-1, the format
+    // `BeginCommandSpace` compares its targets against. No PM4 is executed here (draws are native), so
+    // the command processor has consumed everything D3D wrote: the read pointer is D3D's own write cursor.
+    // (`CP_RB_WPTR` is only the last kicked position, stale while D3D fills the ring.)
+    let cursor = mem::r32(dev + t::DEV_RING_CURSOR);
+    if cursor != 0 {
+        mem::w32(mailbox + 4, (cursor & !3) | (mem::r32(dev + t::DEV_RING_LAP) & 3));
+    }
     if mem::r32(dev + t::DEV_IN_FLIGHT) != 0 {
         mem::w32(dev + t::DEV_IN_FLIGHT, 0);
     }
