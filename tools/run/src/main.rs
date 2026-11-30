@@ -124,6 +124,9 @@ fn main() -> std::process::ExitCode {
     }
     let Some(path) = path else { return std::process::ExitCode::from(usage() as u8) };
     let a = Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at };
+    if a.headless && input::has_script() {
+        input::start();
+    }
     if a.headless {
         return std::process::ExitCode::from(run_module(a, None) as u8);
     }

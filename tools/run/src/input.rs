@@ -8,7 +8,8 @@
 use gilrs::{Axis, Button, Gilrs};
 use kernel::input::{self, PadState};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use winit::keyboard::KeyCode;
 
 /// Keys held, one bit per entry of [`KEYS`].
@@ -84,6 +85,42 @@ fn gamepad_state(g: &gilrs::Gamepad) -> PadState {
     s
 }
 
+/// How long a scripted press lasts.
+const SCRIPT_PRESS: Duration = Duration::from_millis(150);
+
+/// `WN_PAD_SCRIPT`: `seconds:BUTTON` entries, comma separated (`8:A,12:DOWN`); the button is held about 150 ms
+/// from that many seconds after the poll starts. Works without a window.
+fn parse_script(text: &str) -> Vec<(Duration, u16)> {
+    text.split(',')
+        .filter_map(|e| {
+            let (t, b) = e.trim().split_once(':')?;
+            let bit = match b.trim().to_ascii_uppercase().as_str() {
+                "A" => input::BUTTON_A, "B" => input::BUTTON_B, "X" => input::BUTTON_X, "Y" => input::BUTTON_Y,
+                "UP" => input::DPAD_UP, "DOWN" => input::DPAD_DOWN, "LEFT" => input::DPAD_LEFT, "RIGHT" => input::DPAD_RIGHT,
+                "START" => input::START, "BACK" => input::BACK, "LB" => input::LEFT_SHOULDER, "RB" => input::RIGHT_SHOULDER,
+                "GUIDE" => input::GUIDE, "LS" => input::LEFT_THUMB, "RS" => input::RIGHT_THUMB,
+                _ => return None,
+            };
+            Some((Duration::from_secs_f64(t.trim().parse().ok()?), bit))
+        })
+        .collect()
+}
+
+fn script() -> &'static [(Duration, u16)] {
+    static S: OnceLock<Vec<(Duration, u16)>> = OnceLock::new();
+    S.get_or_init(|| std::env::var("WN_PAD_SCRIPT").map(|t| parse_script(&t)).unwrap_or_default())
+}
+
+/// Buttons the script holds `at` after the poll started.
+fn script_buttons(script: &[(Duration, u16)], at: Duration) -> u16 {
+    script.iter().filter(|(t, _)| at >= *t && at < *t + SCRIPT_PRESS).fold(0, |a, (_, b)| a | b)
+}
+
+/// Whether `WN_PAD_SCRIPT` holds at least one valid entry.
+pub fn has_script() -> bool {
+    !script().is_empty()
+}
+
 /// Merges two pads: buttons OR-ed, the larger deflection wins on each analogue input.
 fn merge(a: PadState, b: PadState) -> PadState {
     let big = |x: i16, y: i16| if x.unsigned_abs() >= y.unsigned_abs() { x } else { y };
@@ -100,9 +137,15 @@ fn merge(a: PadState, b: PadState) -> PadState {
 
 /// Starts the poll thread (125 Hz). Without a gamepad (or without evdev access) the keyboard alone drives the pad.
 pub fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(spawn_poll);
+}
+
+fn spawn_poll() {
+    let t0 = Instant::now();
     std::thread::Builder::new()
         .name("host-input".into())
-        .spawn(|| {
+        .spawn(move || {
             let mut gilrs = match Gilrs::new() {
                 Ok(g) => Some(g),
                 Err(e) => {
@@ -112,6 +155,7 @@ pub fn start() {
             };
             loop {
                 let mut pad = keyboard_state();
+                pad.buttons |= script_buttons(script(), t0.elapsed());
                 if let Some(g) = gilrs.as_mut() {
                     while g.next_event().is_some() {}
                     if let Some((_, gp)) = g.gamepads().find(|(_, gp)| gp.is_connected()) {
@@ -138,6 +182,16 @@ mod tests {
         key_event(KeyCode::Enter, false);
         key_event(KeyCode::ArrowUp, false);
         assert_eq!(keyboard_state(), PadState::default());
+    }
+
+    #[test]
+    fn script_presses_then_releases() {
+        let s = parse_script("8:A, 12:down,bad,14:RIGHT");
+        assert_eq!(s.len(), 3);
+        assert_eq!(script_buttons(&s, Duration::from_secs(7)), 0);
+        assert_eq!(script_buttons(&s, Duration::from_millis(8100)), input::BUTTON_A);
+        assert_eq!(script_buttons(&s, Duration::from_millis(8200)), 0);
+        assert_eq!(script_buttons(&s, Duration::from_secs(12)), input::DPAD_DOWN);
     }
 
     #[test]
