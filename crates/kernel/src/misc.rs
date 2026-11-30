@@ -6,38 +6,48 @@ use runtime::{mem, rt, thread, PPCContext};
 use std::sync::Mutex;
 use std::time::Duration;
 
-const STATUS_INVALID_PARAMETER_1: u32 = 0xC000_00EF;
-const STATUS_INVALID_PARAMETER_2: u32 = 0xC000_00F0;
 const STATUS_INVALID_PARAMETER_3: u32 = 0xC000_00F1;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 
-/// ExGetXConfigSetting(category, setting, buffer, size, required*): 720p 16:9 defaults.
+/// ExGetXConfigSetting(category, setting, buffer, size, required*): reads the console configuration store.
 pub fn xconfig(category: u32, setting: u32, buffer: u32, size: u32, required: u32) -> u32 {
-    let (value, len): (u32, u32) = match (category & 0xffff, setting & 0xffff) {
-        (2, 2) => (0x0000_1000, 4),  // AV region: USA/Canada
-        (3, 1..=7) => (0, 4),        // time zone
-        (3, 9) => (1, 4),            // language: English
-        (3, 0xA) => (0x0004_0000, 4), // video flags
-        (3, 0xC) => (0, 4),          // retail flags
-        (3, 0xE) => (103, 1),        // country: USA
-        (2 | 3, _) => return STATUS_INVALID_PARAMETER_2,
-        _ => return STATUS_INVALID_PARAMETER_1,
+    let value = match crate::xconfig::with(|s| s.get((category & 0xffff) as u16, (setting & 0xffff) as u16).map(<[u8]>::to_vec)) {
+        Ok(v) => v,
+        Err(status) => return status,
     };
+    let len = value.len() as u32;
     if buffer != 0 {
         if (size & 0xffff) < len {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        if len == 4 {
-            mem::w32(buffer, value);
-        } else {
-            mem::w8(buffer, value as u8);
+        for (i, b) in value.iter().enumerate() {
+            mem::w8(buffer + i as u32, *b);
         }
     } else if size & 0xffff != 0 {
         return STATUS_INVALID_PARAMETER_3;
     }
     if required != 0 {
         mem::w16(required, len as u16);
+    }
+    STATUS_SUCCESS
+}
+
+/// ExSetXConfigSetting(category, setting, buffer, size): stores (and persists) a setting.
+pub fn xconfig_set(category: u32, setting: u32, buffer: u32, size: u32) -> u32 {
+    let len = (size & 0xffff) as usize;
+    if buffer == 0 && len != 0 {
+        return STATUS_INVALID_PARAMETER_3;
+    }
+    let value: Vec<u8> = (0..len as u32).map(|i| mem::r8(buffer + i)).collect();
+    crate::xconfig::with(|s| s.set((category & 0xffff) as u16, (setting & 0xffff) as u16, &value))
+}
+
+/// ExReadModifyWriteXConfigSettingUlong(category, setting, and mask, or mask, old value*).
+pub fn xconfig_rmw(category: u32, setting: u32, and_mask: u32, or_mask: u32, old: u32) -> u32 {
+    let was = crate::xconfig::with(|s| s.read_modify_write((category & 0xffff) as u16, (setting & 0xffff) as u16, and_mask, or_mask));
+    if old != 0 {
+        mem::w32(old, was);
     }
     STATUS_SUCCESS
 }
@@ -143,6 +153,8 @@ fn audio_unregister(driver: u32) {
 crate::exports! { EXPORTS;
     0x0003, xboxkrnl_0003, "DbgPrint", |c| { log_dbgprint(c); c.ret(0) };
     0x0010, xboxkrnl_0010, "ExGetXConfigSetting", |c| { let r = xconfig(c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg(7)); c.ret(r) };
+    0x0018, xboxkrnl_0018, "ExSetXConfigSetting", |c| { let r = xconfig_set(c.arg(3), c.arg(4), c.arg(5), c.arg(6)); c.ret(r) };
+    0x02bc, xboxkrnl_02bc, "ExReadModifyWriteXConfigSettingUlong", |c| { let r = xconfig_rmw(c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg(7)); c.ret(r) };
     0x0052, xboxkrnl_0052, "KeBugCheck", |c| rt::fatal(&format!("KeBugCheck({:#x})", c.arg(3)));
     0x0053, xboxkrnl_0053, "KeBugCheckEx", |c| rt::fatal(&format!("KeBugCheckEx({:#x}, {:#x}, {:#x}, {:#x}, {:#x})", c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg(7)));
     0x0083, xboxkrnl_0083, "KeQueryPerformanceFrequency", |c| c.r[3] = rt::TIMEBASE_HZ;
@@ -202,6 +214,7 @@ crate::stubs! { STUBS;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xconfig::{STATUS_INVALID_PARAMETER_1, STATUS_INVALID_PARAMETER_2};
 
     #[test]
     fn xconfig_video_flags() {
@@ -214,6 +227,8 @@ mod tests {
         assert_eq!(xconfig(3, 0xA, b, 2, r), STATUS_BUFFER_TOO_SMALL);
         assert_eq!(xconfig(9, 1, b, 4, r), STATUS_INVALID_PARAMETER_1);
         assert_eq!(xconfig(3, 0x77, b, 4, r), STATUS_INVALID_PARAMETER_2);
+        assert_eq!(xconfig(3, 0xE, b, 1, r), 0);
+        assert_eq!(mem::r8(b), 103);
     }
 
     #[test]

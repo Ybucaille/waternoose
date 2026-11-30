@@ -18,6 +18,7 @@ pub mod vars;
 pub mod video;
 pub mod xam_stubs;
 pub mod xma;
+pub mod xconfig;
 pub mod xecrypt;
 pub mod xam_support;
 

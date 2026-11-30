@@ -4,7 +4,6 @@
 crate::stubs! { XAM_STUBS;
     0x0001, xboxkrnl_0001, "DbgBreakPoint", 0;
     0x0005, xboxkrnl_0005, "DumpGetRawDumpInfo", 0;
-    0x0018, xboxkrnl_0018, "ExSetXConfigSetting", 0;
     0x001a, xboxkrnl_001a, "ExTerminateTitleProcess", 0;
     0x001d, xboxkrnl_001d, "MmDoubleMapMemory", 0;
     0x001e, xboxkrnl_001e, "MmUnmapMemory", 0;
@@ -163,7 +162,6 @@ crate::stubs! { XAM_STUBS;
     0x02b5, xboxkrnl_02b5, "HalNotifyBackgroundModeTransitionComplete", 0;
     0x02b9, xboxkrnl_02b9, "NtCancelIoFileEx", 0;
     0x02ba, xboxkrnl_02ba, "HalFinalizePowerLossRecovery", 0;
-    0x02bc, xboxkrnl_02bc, "ExReadModifyWriteXConfigSettingUlong", 0;
     0x02bd, xboxkrnl_02bd, "HalRegisterXamPowerDownCallback", 0;
     0x02c1, xboxkrnl_02c1, "XexActivationGetNonce", 0;
     0x02c2, xboxkrnl_02c2, "XexActivationSetLicense", 0;

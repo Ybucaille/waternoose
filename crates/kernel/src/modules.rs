@@ -169,11 +169,19 @@ pub fn get_section(handle: u32, name: &str, data_ptr: u32, size_ptr: u32) -> u32
     let Some(m) = find(handle) else { return STATUS_NOT_FOUND };
     match m.resources.iter().find(|r| r.0 == name) {
         Some(&(_, addr, size)) => {
+            if std::env::var_os("WN_KTRACE").is_some() {
+                eprintln!("[k] XexGetModuleSection({}, {name:?}) -> {addr:#x}+{size:#x}", m.name);
+            }
             mem::w32(data_ptr, addr);
             mem::w32(size_ptr, size);
             STATUS_SUCCESS
         }
-        None => STATUS_NOT_FOUND,
+        None => {
+            if std::env::var_os("WN_KTRACE").is_some() {
+                eprintln!("[k] XexGetModuleSection({}, {name:?}) not found", m.name);
+            }
+            STATUS_NOT_FOUND
+        }
     }
 }
 
