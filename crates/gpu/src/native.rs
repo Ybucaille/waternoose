@@ -230,6 +230,10 @@ fn log_frame() -> bool {
 
 /// The globals `SetViewport` and the default viewport read, as found in the module's data section.
 fn log_defaults() {
+    // The addresses are the boot animation's; the other modules (dash, xam) have their own data sections.
+    if DEVICE_SLOT.load(Ordering::Relaxed) >> 24 != t::DEFAULT_VIEWPORT >> 24 {
+        return;
+    }
     let w: Vec<String> = (0..6).map(|i| format!("{:#x}", mem::r32(t::DEFAULT_VIEWPORT + 4 * i))).collect();
     let r: Vec<String> = (0..4).map(|i| format!("{}", mem::r32(t::DEFAULT_RECT + 4 * i) as i32)).collect();
     eprintln!(
