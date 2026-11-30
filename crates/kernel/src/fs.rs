@@ -71,7 +71,12 @@ impl Flash {
             return None;
         }
         let stored = format!("{FLASH_PREFIX}{rel}");
-        let i = self.entries.iter().position(|e| e.path.eq_ignore_ascii_case(&stored))?;
+        // The update ships some fonts as `<name>.xttp` (same `xttf` format) where dash asks for `<name>.xtt`.
+        let alias = format!("{stored}p");
+        let is_stored = |e: &FileEntry, n: &str| e.path.eq_ignore_ascii_case(n);
+        let i = self.entries.iter().position(|e| is_stored(e, &stored)).or_else(|| {
+            if rel.to_ascii_lowercase().ends_with(".xtt") { self.entries.iter().position(|e| is_stored(e, &alias)) } else { None }
+        })?;
         Some(if self.entries[i].is_directory { Node::Dir(Some(i)) } else { Node::File(i) })
     }
 
@@ -142,7 +147,7 @@ static FS: Mutex<Option<Fs>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
     let mut g = FS.lock().unwrap();
-    f(g.get_or_insert_with(|| Fs { links: vec![("\\SystemRoot".into(), "\\Device\\Flash".into())], ..Default::default() }))
+    f(g.get_or_insert_with(|| Fs { links: vec![("\\SystemRoot".into(), "\\Device\\Flash".into()), ("\\media:".into(), "\\Device\\Flash".into())], ..Default::default() }))
 }
 
 /// Mounts the update package at `\Device\Flash`.
