@@ -4,8 +4,6 @@
 crate::stubs! { GAME_STUBS;
     0x005d, xboxkrnl_005d, "KeEnableFpuExceptions", 0;
     0x009c, xboxkrnl_009c, "KeSetDisableBoostThread", 0;
-    0x00bb, xboxkrnl_00bb, "MmCreateKernelStack", 0;
-    0x00bc, xboxkrnl_00bc, "MmDeleteKernelStack", 0;
     0x00e2, xboxkrnl_00e2, "NtPulseEvent", 0;
     0x0225, xboxkrnl_0225, "XMAInitializeContext", 0;
     0x0227, xboxkrnl_0227, "XMAEnableContext", 0;

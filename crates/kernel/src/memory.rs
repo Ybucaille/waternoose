@@ -261,7 +261,29 @@ pub fn free_physical(addr: u32) {
     }
 }
 
+/// MmCreateKernelStack(size, 0): a guest stack of `size` bytes; returns its top (the initial stack pointer side).
+pub fn create_kernel_stack(size: u32) -> u32 {
+    let size = (size + 0xFFF) & !0xFFF;
+    let align = if size & 0xF000 != 0 { 0x1000 } else { 0x10000 };
+    match mem::vmem_alloc_pages(0, size, align, true) {
+        Some(low) => low + size,
+        None => 0,
+    }
+}
+
+/// MmDeleteKernelStack(base, limit): releases the stack whose low end is `limit`.
+pub fn delete_kernel_stack(base: u32, limit: u32) -> u32 {
+    let size = (base.wrapping_sub(limit) + 0xFFF) & !0xFFF;
+    if limit == 0 || base <= limit || !mem::in_vmem(limit) {
+        return 0xC000_0001;
+    }
+    mem::vmem_free(limit, size);
+    STATUS_SUCCESS
+}
+
 crate::exports! { EXPORTS;
+    0x00bb, xboxkrnl_00bb, "MmCreateKernelStack", |c| { let r = create_kernel_stack(c.arg(3)); c.ret(r) };
+    0x00bc, xboxkrnl_00bc, "MmDeleteKernelStack", |c| { let r = delete_kernel_stack(c.arg(3), c.arg(4)); c.ret(r) };
     0x00cc, xboxkrnl_00cc, "NtAllocateVirtualMemory", |c| { let r = allocate_virtual(c.arg(3), c.arg(4), c.arg(5), c.arg(6)); c.ret(r) };
     0x00dc, xboxkrnl_00dc, "NtFreeVirtualMemory", |c| { let r = free_virtual(c.arg(3), c.arg(4), c.arg(5)); c.ret(r) };
     0x00ee, xboxkrnl_00ee, "NtQueryVirtualMemory", |c| { let r = query_virtual(c.arg(3), c.arg(4)); c.ret(r) };
@@ -306,6 +328,16 @@ mod tests {
         let (_, large, _) = call_alloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT | X_MEM_LARGE_PAGES);
         assert!((0x1000_0000..0x4000_0000).contains(&small), "{small:#x}");
         assert!((0x4000_0000..0x7C00_0000).contains(&large) && large % 0x10000 == 0, "{large:#x}");
+    }
+
+    #[test]
+    fn kernel_stacks_are_allocated_and_released() {
+        mem::init().unwrap();
+        let top = create_kernel_stack(0x10000);
+        assert!(top >= 0x4001_0000 && top % 0x1000 == 0);
+        mem::w32(top - 4, 7);
+        assert_eq!(delete_kernel_stack(top, top - 0x10000), 0);
+        assert_eq!(delete_kernel_stack(top, 0), 0xC000_0001);
     }
 
     fn call_alloc(base: u32, size: u32, ty: u32) -> (u32, u32, u32) {
