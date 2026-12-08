@@ -388,6 +388,9 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
     let slot = table.device_global().map_err(|e| e.to_string())?;
     let xam_slot = table.xam_device_global.unwrap_or(slot);
     native::set_device_slot(slot);
+    if img.module != reference.module && img.module == "default" {
+        native::set_segment_state(0x5F60);
+    }
     let addrs: Vec<u32> = table.found.iter().filter_map(|(n, _)| table.get(n).ok()).collect();
     let (lo, hi) = (*addrs.iter().min().unwrap(), *addrs.iter().max().unwrap());
     let (counted, extra) = if img.module == reference.module {

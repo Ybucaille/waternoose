@@ -18,6 +18,14 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
+/// `dev + offset` of a 64-bit word D3D keeps its in-flight command segments in (high word: one bit per segment
+/// in flight, low word: counter); 0 when the build has none known. Set per module by [`set_segment_state`].
+static SEGMENT_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the native side where this module's D3D keeps its in-flight segment mask (Far Cry 3's build: `dev + 0x5F60`).
+pub fn set_segment_state(offset: u32) {
+    SEGMENT_STATE.store(offset, Ordering::Relaxed);
+}
 
 // Per guest thread: the boot animation (a system-process thread) keeps its device in `VdGlobalXamDevice`, dash
 // in `VdGlobalDevice`, and both run in one process.
@@ -86,6 +94,12 @@ pub fn complete_fences() {
     if mem::r32(dev + t::DEV_IN_FLIGHT) != 0 {
         mem::w32(dev + t::DEV_IN_FLIGHT, 0);
     }
+    // Command segments in flight: the guest retires them itself (from a frame job) once the GPU is done, but
+    // nothing is ever in flight here, and a full mask (32 segments) makes `BlockOnResources` spin forever.
+    let seg = SEGMENT_STATE.load(Ordering::Relaxed);
+    if seg != 0 && mem::r32(dev + seg) != 0 {
+        mem::w32(dev + seg, 0);
+    }
     let next = mem::r32(dev + t::DEV_NEXT_FENCE);
     if (next.wrapping_sub(mem::r32(mailbox)) as i32) > 0 {
         mem::w32(mailbox, next);
@@ -121,6 +135,18 @@ pub fn swap(c: &mut PPCContext) {
         );
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    if std::env::var_os("WN_SWAP_TRACE").is_some() {
+        // Debug: which thread presents, and D3D's fence/segment bookkeeping at that moment.
+        let d = device();
+        let seg = SEGMENT_STATE.load(Ordering::Relaxed);
+        let mask = if seg != 0 { mem::r32(d + seg) } else { 0 };
+        eprintln!(
+            "[gpu] Swap #{frame} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x}",
+            std::thread::current().name().unwrap_or("?"),
+            c.lr as u32,
+            mem::r32(d + t::DEV_NEXT_FENCE)
+        );
+    }
     if let Some(g) = GPU.lock().unwrap().as_mut() {
         if let Err(e) = g.present(frame, front) {
             eprintln!("[gpu] present failed at frame {frame}: {e}");
