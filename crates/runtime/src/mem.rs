@@ -287,7 +287,7 @@ mod tests {
         let small = vmem_alloc(0, 0x2000, 0x1000).unwrap();
         let large = vmem_alloc_pages(0, 0x20000, 0x10000, true).unwrap();
         assert!((0x1000_0000..0x4000_0000).contains(&small));
-        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large % 0x10000 == 0);
+        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large.is_multiple_of(0x10000));
         vmem_free(small, 0x2000);
         vmem_free(large, 0x20000);
         assert_eq!(vmem_alloc_pages(large, 0x20000, 0x10000, false), Some(large));

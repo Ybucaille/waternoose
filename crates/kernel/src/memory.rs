@@ -327,14 +327,14 @@ mod tests {
         let (_, small, _) = call_alloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT);
         let (_, large, _) = call_alloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT | X_MEM_LARGE_PAGES);
         assert!((0x1000_0000..0x4000_0000).contains(&small), "{small:#x}");
-        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large % 0x10000 == 0, "{large:#x}");
+        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large.is_multiple_of(0x10000), "{large:#x}");
     }
 
     #[test]
     fn kernel_stacks_are_allocated_and_released() {
         mem::init().unwrap();
         let top = create_kernel_stack(0x10000);
-        assert!(top >= 0x4001_0000 && top % 0x1000 == 0);
+        assert!(top >= 0x4001_0000 && top.is_multiple_of(0x1000));
         mem::w32(top - 4, 7);
         assert_eq!(delete_kernel_stack(top, top - 0x10000), 0);
         assert_eq!(delete_kernel_stack(top, 0), 0xC000_0001);

@@ -78,8 +78,8 @@ pub fn register_dump() -> Option<String> {
     // SAFETY: the pointer is the live context of this thread (set at thread start; the context outlives it).
     let c = unsafe { &*p };
     let mut s = format!("r1={:#x}", c.r[1]);
-    for i in 3..=10 {
-        s += &format!(" r{i}={:#x}", c.r[i]);
+    for (i, v) in c.r.iter().enumerate().take(11).skip(3) {
+        s += &format!(" r{i}={v:#x}");
     }
     s += &format!(" lr={:#x} ctr={:#x}", c.lr, c.ctr);
     Some(s)
