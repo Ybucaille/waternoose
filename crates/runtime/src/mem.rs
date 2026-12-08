@@ -155,6 +155,17 @@ pub fn read_bytes(ea: u32, len: usize) -> Vec<u8> {
     v
 }
 
+/// Like [`read_bytes`], but `None` instead of a fault when part of the range is not mapped (a pointer read from
+/// guest data that may be stale).
+pub fn try_read_bytes(ea: u32, len: usize) -> Option<Vec<u8>> {
+    let mut v = vec![0u8; len];
+    let local = libc::iovec { iov_base: v.as_mut_ptr().cast(), iov_len: len };
+    let remote = libc::iovec { iov_base: ptr(ea).cast(), iov_len: len };
+    // SAFETY: process_vm_readv on our own process reports bad ranges as an error.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    (n == len as isize).then_some(v)
+}
+
 pub fn write_bytes(ea: u32, data: &[u8]) {
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr(ea), data.len()) };
 }

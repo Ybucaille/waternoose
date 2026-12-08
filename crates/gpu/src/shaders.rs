@@ -135,6 +135,118 @@ pub fn load(device: &ash::Device, dir: &Path) -> Result<HashMap<u32, Shader>, St
     Ok(out)
 }
 
+fn fnv(words: &[u32]) -> u64 {
+    words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+fn read_words(ea: u32, n: usize) -> Option<Vec<u32>> {
+    Some(runtime::mem::try_read_bytes(ea, 4 * n)?.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect())
+}
+
+/// What a shader object of the D3D runtime keeps (XDK 21173; the creators are inlined in the game, so the
+/// objects are read when they are bound): the type word (`6` vertex, `7` pixel) and the microcode, copied into
+/// GPU memory, at +0x20 (vertex) or +0x18 (pixel). A pixel shader object also holds its container's header,
+/// state and info blocks (not the constant table) from +0x28, which give the literal and code sizes; a vertex
+/// shader object keeps nothing of its container, so its code length comes from its control flow and its info
+/// block is left empty.
+struct ObjectShader {
+    kind: xenos::ShaderKind,
+    info: Vec<u32>,
+    literals: Vec<u32>,
+    ucode: Vec<u32>,
+}
+
+fn read_object(obj: u32) -> Option<ObjectShader> {
+    match read_words(obj, 1)?[0] {
+        7 => {
+            let head = read_words(obj + 0x28, 9)?;
+            let (magic, ucode_offset, info_off) = (head[0], head[1] as usize, head[6] as usize);
+            if magic != xenos::container::MAGIC_PS || info_off + 8 > ucode_offset || ucode_offset > 0x400 {
+                return None;
+            }
+            let info = read_words(obj + 0x28 + info_off as u32, (ucode_offset - info_off) / 4)?;
+            let (lit, code) = (info[0] as usize, info[1] as usize);
+            if code == 0 || code % 12 != 0 || lit % 16 != 0 || lit + code > 0x1_0000 {
+                return None;
+            }
+            let data = read_words(read_words(obj + 0x18, 1)?[0], (lit + code) / 4)?;
+            Some(ObjectShader { kind: xenos::ShaderKind::Pixel, info, literals: data[..lit / 4].to_vec(), ucode: data[lit / 4..].to_vec() })
+        }
+        6 => {
+            let ptr = read_words(obj + 0x20, 1)?[0];
+            // the code is as long as its control flow says; read the largest window that is mapped
+            let window = [0x1000usize, 0x800, 0x400, 0x200, 0x100, 0x80].into_iter().find_map(|n| read_words(ptr, n))?;
+            let n = xenos::ucode::microcode_len(&window);
+            if n == 0 {
+                return None;
+            }
+            Some(ObjectShader { kind: xenos::ShaderKind::Vertex, info: vec![0, 4 * n as u32], literals: Vec::new(), ucode: window[..n].to_vec() })
+        }
+        _ => None,
+    }
+}
+
+impl crate::vk::Gpu {
+    /// A shader created at run time (Far Cry 3 builds its shaders from its data files): the object `obj` is
+    /// read ([`read_object`]) and its microcode translated (or read back from the disk cache, keyed by the hash of
+    /// the code) into a module. Returns the address the shader is registered under (the first object seen with
+    /// the same code, so that copies share one module and one pipeline). `None` when `obj` is not a shader object
+    /// or its code does not translate (reported once).
+    pub fn runtime_shader(&mut self, obj: u32) -> Option<u32> {
+        let o = read_object(obj)?;
+        let key = fnv(&[&[o.kind as u32][..], &o.info, &o.literals, &o.ucode].concat());
+        if let Some(&canonical) = self.rt_shaders.get(&key) {
+            return (canonical != 0).then_some(canonical); // 0: failed before
+        }
+        let index = 0x1_0000 + self.rt_shaders.len() as u32;
+        match self.translate_runtime(&o, key, index, obj) {
+            Ok(shader) => {
+                eprintln!("[gpu] shader S{index} ({}) translated from the object at {obj:#x}", o.kind.name());
+                self.shaders.insert(obj, shader);
+                self.rt_shaders.insert(key, obj);
+                Some(obj)
+            }
+            Err(e) => {
+                crate::native::warn_once(&format!("shader object {obj:#x} ({}): {e}", o.kind.name()));
+                self.rt_shaders.insert(key, 0);
+                None
+            }
+        }
+    }
+
+    fn translate_runtime(&self, o: &ObjectShader, key: u64, index: u32, addr: u32) -> Result<Shader, String> {
+        let cached = self.rt_dir.as_ref().map(|d| (d.join(format!("{key:016x}.spv")), d.join(format!("{key:016x}.meta"))));
+        let from_disk = cached.as_ref().and_then(|(spv, meta)| Some((std::fs::read(spv).ok()?, std::fs::read_to_string(meta).ok()?)));
+        let (spv, meta_text) = match from_disk {
+            Some(x) => x,
+            None => {
+                let p = xenos::ucode::Program::decode(&o.ucode, o.kind).map_err(|e| e.to_string())?;
+                let ctab = xenos::ctab::Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() };
+                let t = xenos::glsl::translate_parts(o.kind, &p, &ctab, &o.literals, &o.info).map_err(|e| e.to_string())?;
+                let words = xenos::spirv::glsl_to_spirv(&t.glsl, o.kind).map_err(|e| e.to_string())?;
+                let spv = xenos::spirv::spirv_bytes(&words);
+                if let Some((spv_path, meta_path)) = &cached {
+                    if let Some(dir) = spv_path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    // the `.meta` goes last: a half-written pair is never read back
+                    let _ = std::fs::write(spv_path, &spv).and_then(|()| std::fs::write(meta_path, &t.meta));
+                }
+                (spv, t.meta)
+            }
+        };
+        if spv.len() % 4 != 0 || spv.is_empty() {
+            return Err(format!("cached SPIR-V of {} bytes", spv.len()));
+        }
+        let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let meta = Meta::parse(&meta_text)?;
+        // SAFETY: valid device and SPIR-V words.
+        let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
+            .map_err(|e| format!("vkCreateShaderModule {e:?}"))?;
+        Ok(Shader { index, address: addr, module, meta })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

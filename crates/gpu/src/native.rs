@@ -178,12 +178,35 @@ pub fn set_vertex_declaration(_c: &mut PPCContext, a: &[u64; 8]) {
     with_state(|s| s.decl = u(a[1]));
 }
 
+/// The shader registered for an object that no `CreateXShader` hook saw (Far Cry 3's build inlines the creators):
+/// read from the object and translated at run time if it is new (0 when it is not a shader).
+fn container_of_object(obj: u32) -> u32 {
+    if obj == 0 {
+        return 0;
+    }
+    let mut g = GPU.lock().unwrap();
+    g.as_mut().and_then(|g| g.runtime_shader(obj)).unwrap_or(0)
+}
+
+/// Records the object's container when it is not known from a `CreateXShader` hook.
+fn bind_shader(obj: u32) {
+    if STATE.lock().unwrap().as_ref().is_some_and(|s| s.hooked_shader(obj)) {
+        return;
+    }
+    let container = container_of_object(obj);
+    with_state(|s| s.set_runtime_container(obj, container));
+}
+
 pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
-    with_state(|s| s.vs = u(a[1]));
+    let obj = u(a[1]);
+    bind_shader(obj);
+    with_state(|s| s.vs = obj);
 }
 
 pub fn set_pixel_shader(_c: &mut PPCContext, a: &[u64; 8]) {
-    with_state(|s| s.ps = u(a[1]));
+    let obj = u(a[1]);
+    bind_shader(obj);
+    with_state(|s| s.ps = obj);
 }
 
 /// `SetTexture(dev, sampler, texture, pendingMask)`.

@@ -82,12 +82,18 @@ pub fn parse(b: &[u8]) -> Result<Container> {
     }
     let b = &b[..ucode_offset_u + data_size_u];
 
+    // The D3D runtime keeps no constant table in the container copy inside a shader object (offset 0):
+    // constants are then unnamed.
     let ctab_off = ctab_off as usize;
-    let ctab_len = word(b, ctab_off)? as usize;
-    let Some(ctab_bytes) = b.get(ctab_off + 4..ctab_off + 4 + ctab_len) else {
-        return err(format!("container: CTAB {ctab_len:#x} bytes at {ctab_off:#x} runs past the end"));
+    let ctab = if ctab_off == 0 {
+        Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() }
+    } else {
+        let ctab_len = word(b, ctab_off)? as usize;
+        let Some(ctab_bytes) = b.get(ctab_off + 4..ctab_off + 4 + ctab_len) else {
+            return err(format!("container: CTAB {ctab_len:#x} bytes at {ctab_off:#x} runs past the end"));
+        };
+        Ctab::parse(ctab_bytes).map_err(|Error(m)| Error(format!("container: {m}")))?
     };
-    let ctab = Ctab::parse(ctab_bytes).map_err(|Error(m)| Error(format!("container: {m}")))?;
 
     let info_off = info_off as usize;
     let state = if state_off != 0 {
@@ -104,10 +110,12 @@ pub fn parse(b: &[u8]) -> Result<Container> {
     } else {
         None
     };
-    let ctab_end = ctab_off + 4 + ctab_len;
-    let next = if state.is_some() { state_off as usize } else { info_off };
-    if ctab_end != next {
-        return err(format!("container: the CTAB chunk ends at {ctab_end:#x}, the next block starts at {next:#x}"));
+    if ctab_off != 0 {
+        let ctab_end = ctab_off + 4 + word(b, ctab_off)? as usize;
+        let next = if state.is_some() { state_off as usize } else { info_off };
+        if ctab_end != next {
+            return err(format!("container: the CTAB chunk ends at {ctab_end:#x}, the next block starts at {next:#x}"));
+        }
     }
     let info = words(b, info_off, ucode_offset_u, "info block")?;
     if info.len() < 2 {
@@ -170,6 +178,16 @@ mod tests {
         assert_eq!(c.size() as usize, b.len());
         assert_eq!(parse(&build(MAGIC_PS)).unwrap().kind, ShaderKind::Pixel);
         assert_eq!(find(&b, 0x1000), vec![0x1000]);
+    }
+
+    #[test]
+    fn parses_a_container_without_constant_table() {
+        // the copy inside a shader object of the D3D runtime: CTAB offset 0, info block right after the header
+        let w = [MAGIC_PS, 0x34, 28, 0, 0, 0, 0x24, 0, 0, 16, 12, 0, 0, 1, 2, 3, 4, 0xaa, 0xbb, 0xcc];
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_be_bytes()).collect();
+        let c = parse(&b).unwrap();
+        assert!(c.ctab.constants.is_empty());
+        assert_eq!((c.literals.len(), c.ucode.len()), (4, 3));
     }
 
     #[test]

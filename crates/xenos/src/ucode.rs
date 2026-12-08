@@ -1000,6 +1000,25 @@ pub struct Program {
     pub instrs: Vec<Option<Instr>>,
 }
 
+/// Number of words of the microcode that `words` starts with, when the buffer extends past its end: the control
+/// flow, then the instructions up to the end of the last clause an `exec` reaches (the way [`Program::decode`]
+/// finds where the control flow ends). `words` must hold at least the control flow and the clauses.
+pub fn microcode_len(words: &[u32]) -> usize {
+    let n = words.len() / 3;
+    let (mut bound, mut end) = (n, 0usize);
+    let mut i = 0;
+    while i < n && i < bound {
+        for (d0, d1) in unpack_cf([words[3 * i], words[3 * i + 1], words[3 * i + 2]]) {
+            if let CfOp::Exec(e) = decode_cf(d0, d1).op {
+                bound = bound.min(e.address as usize);
+                end = end.max((e.address + e.count) as usize);
+            }
+        }
+        i += 1;
+    }
+    3 * end.max(bound.min(n))
+}
+
 impl Program {
     /// Decodes microcode words. Fails on any word that has no defined meaning:
     /// an undefined ALU or fetch opcode, an undefined enum value, a clause that
@@ -1113,6 +1132,14 @@ impl Program {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn microcode_len_follows_the_last_exec() {
+        // three control-flow triplets (execs at 3+1, 4+2 and 6+2) followed by instructions and garbage
+        let mut w = vec![0x1001_1003, 0x1200, 0xc200_0000, 0x2004, 0x1200, 0xc400_0000, 0x2006, 0x2200, 0];
+        w.extend([0xdead_beef; 30]);
+        assert_eq!(microcode_len(&w), 24);
+    }
+
     use super::*;
 
     #[test]

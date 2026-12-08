@@ -40,6 +40,10 @@ pub struct Gpu {
     pub(crate) phys: vk::PhysicalDevice,
     pub(crate) device: Device,
     pub(crate) shaders: std::collections::HashMap<u32, crate::shaders::Shader>,
+    /// Shaders translated at run time: content hash of the container -> the address it is registered under.
+    pub(crate) rt_shaders: std::collections::HashMap<u64, u32>,
+    /// Disk cache of the run-time translations.
+    pub(crate) rt_dir: Option<std::path::PathBuf>,
     pub(crate) images: std::collections::HashMap<u32, crate::res::GpuImage>,
     pub(crate) queue: vk::Queue,
     pub(crate) cmd: vk::CommandBuffer,
@@ -216,6 +220,8 @@ impl Gpu {
             garbage: Vec::new(),
             last_front: 0,
             shaders,
+            rt_shaders: std::collections::HashMap::new(),
+            rt_dir: cfg.shader_dir.as_ref().map(|d| d.join("rt")),
             images: std::collections::HashMap::new(),
             _entry: entry,
             instance,
