@@ -168,7 +168,19 @@ crate::exports! { EXPORTS;
         mem::w32(s + 4, src);
     };
     0x0135, xboxkrnl_0135, "RtlNtStatusToDosError", |c| { let r = nt_status_to_dos(c.arg(3)); c.ret(r) };
-    0x0136, xboxkrnl_0136, "RtlRaiseException", |c| rt::fatal(&format!("RtlRaiseException({:#x}): exceptions are not supported", c.arg(3)));
+    0x0136, xboxkrnl_0136, "RtlRaiseException", |c| {
+        // EXCEPTION_RECORD: code, flags, chained record, address, parameter count, parameters.
+        let rec = c.arg(3);
+        let (code, n) = (mem::r32(rec), mem::r32(rec + 0x10));
+        if code == 0x406D_1388 && n >= 3 {
+            // The debugger's "name this thread" exception (parameters: 0x1000, name, thread id, flags): no debugger
+            // is attached, so it is swallowed as on a console without one.
+            eprintln!("[kernel] thread {:#x} named {:?}", mem::r32(rec + 0x1C), mem::cstr(mem::r32(rec + 0x18)));
+            return;
+        }
+        let params: Vec<String> = (0..n.min(8)).map(|i| format!("{:#x}", mem::r32(rec + 0x14 + 4 * i))).collect();
+        rt::fatal(&format!("RtlRaiseException({rec:#x}): code {code:#x} at {:#x} params [{}]: exceptions are not supported", mem::r32(rec + 0xC), params.join(" ")))
+    };
     0x01a5, xboxkrnl_01a5, "__C_specific_handler", |_c| rt::fatal("__C_specific_handler: structured exceptions are not supported");
     0x013a, xboxkrnl_013a, "_snprintf", |c| {
         let s = fmt::format(&mem::cstr(c.arg(5)), &mut Args::regs(c, 6));
