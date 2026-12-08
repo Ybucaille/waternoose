@@ -152,11 +152,12 @@ fn main() -> std::process::ExitCode {
 
 fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
     let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at, no_bootanim } = a;
-    if role == "dash" {
-        return dash::run(&path, rebuild, dash::Options { headless, window, dump_dir, dump_at, trace_d3d, extra_frames, no_bootanim });
+    if role == "dash" || role == "game" {
+        let disc = (role == "game").then(|| std::path::Path::new(&path).parent().map(|p| if p.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { p.to_path_buf() }).unwrap());
+        return dash::run(&path, rebuild, dash::Options { headless, window, dump_dir, dump_at, trace_d3d, extra_frames, no_bootanim, disc });
     }
     if role != "bootanim" {
-        return fail("the roles are `bootanim` and `dash`");
+        return fail("the roles are `bootanim`, `dash` and `game`");
     }
     // Keep the kernel exports linked into the executable.
     if kernel::link_anchor() == 0 {

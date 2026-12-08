@@ -89,10 +89,24 @@ fn load_image(c: &mut runtime::PPCContext) -> u32 {
     STATUS_SUCCESS
 }
 
+/// `(asked, loaded)`: when a title asks the loader for the module `asked`, `loaded` starts instead (the `game` role).
+static LAUNCH_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Launcher-side override of xam's launch: xam starts the dashboard by itself with `XamLoaderLaunchTitle("", ..)`
+/// (the console's reboot to dash), and nothing in the recompiled xam reads a disc in the tray. Until the disc
+/// drive is modelled, the loader hands out the module `loaded` whenever `asked` is requested.
+pub fn set_launch_override(asked: &str, loaded: &str) {
+    *LAUNCH_OVERRIDE.lock().unwrap() = Some((asked.to_ascii_lowercase(), loaded.to_ascii_lowercase()));
+}
+
 /// XexLoadExecutable(path, handle*, ...): the module must already be in the cache (nothing is translated at run
 /// time), so loading is a lookup; a module the launcher did not load fails with a message naming it.
 pub fn load_executable(path: &str, out: u32) -> u32 {
-    match handle_by_name(path) {
+    let redirected = LAUNCH_OVERRIDE.lock().unwrap().clone().filter(|(asked, _)| module_stem(path) == *asked);
+    if let Some((asked, loaded)) = &redirected {
+        eprintln!("[kernel] launch override: {path:?} asked for {asked}, loading {loaded} (the disc title) instead");
+    }
+    match handle_by_name(redirected.as_ref().map_or(path, |r| r.1.as_str())) {
         Some(h) => {
             if out != 0 {
                 mem::w32(out, h);

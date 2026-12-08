@@ -19,6 +19,8 @@ pub struct Options {
     pub extra_frames: Vec<u64>,
     /// `--no-bootanim`: dash alone, as before the chain existed (debugging).
     pub no_bootanim: bool,
+    /// The `game` role: the title is `default.xex` of this disc directory (`\Device\CdRom0`), not the dashboard.
+    pub disc: Option<std::path::PathBuf>,
 }
 
 struct Loaded {
@@ -213,17 +215,34 @@ fn start_bootanim(b: &Loaded, bytes: &[u8]) {
     .expect("spawn bootanim");
 }
 
-pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
+/// Where the update package's modules (`$flash_xam.xex`, `$flash_bootanim.xex`) are extracted, for the `game` role.
+fn flash_module(file: &str) -> String {
+    modbuild::repo_root().join("dumps/extracted/17559").join(file).to_string_lossy().into_owned()
+}
+
+pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
     if kernel::link_anchor() == 0 {
         return fail("no kernel exports");
     }
-    let xam_path = std::env::var("WN_XAM").unwrap_or_else(|_| dash_path.replace("dash.xex", "xam.xex"));
+    let game = opt.disc.is_some();
+    // The role names the title module: its `.so` and the module registered with the kernel.
+    let title_name = if game { "default" } else { "dash" };
+    if game {
+        opt.no_bootanim = true;
+    }
+    let xam_path = std::env::var("WN_XAM").unwrap_or_else(|_| if game { flash_module("$flash_xam.xex") } else { dash_path.replace("dash.xex", "xam.xex") });
     if let Err(e) = kernel::init() {
         return fail(&e);
     }
     mount_flash();
+    if let Some(d) = &opt.disc {
+        if let Err(e) = kernel::fs::mount_disc(d) {
+            return fail(&e);
+        }
+        eprintln!("[run] \\Device\\CdRom0 = {}", d.display());
+    }
     // The boot animation is the reference build of D3D (`crates/sigs`); the title's shaders go to the cache.
-    let reference_path = std::env::var("WN_BOOTANIM").unwrap_or_else(|_| dash_path.replace("dash.xex", "bootanim.xex"));
+    let reference_path = std::env::var("WN_BOOTANIM").unwrap_or_else(|_| if game { flash_module("$flash_bootanim.xex") } else { dash_path.replace("dash.xex", "bootanim.xex") });
     let reference_bytes = match std::fs::read(&reference_path) {
         Ok(b) => b,
         Err(e) => return fail(&format!("{reference_path}: {e}")),
@@ -281,7 +300,7 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
-    let dash = match load(dash_path, "dash", rebuild, Some(&reference), opt.trace_d3d) {
+    let dash = match load(dash_path, title_name, rebuild, Some(&reference), opt.trace_d3d) {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
@@ -292,6 +311,10 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
     let Some(entry) = xam.entry else { return fail("xam has no entry point") };
     eprintln!("[run] calling {}'s DllMain({:#x}, 1, 0) at {entry:#010x} (title module {} = {:#x})", xam.name, xam.handle, dash.name, dash.handle);
     prepare_auxiliary(rebuild);
+    if game {
+        eprintln!("[run] game role: xam's own launch of the dashboard is overridden by the disc title (kernel launch override)");
+        kernel::modules::set_launch_override("dash", title_name);
+    }
     if let Some(b) = &bootanim {
         start_bootanim(b, &reference_bytes);
     }
@@ -315,7 +338,8 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
             settle();
             // As the console does: XAM launches the dashboard (`XamLoaderLaunchTitle`, ordinal 0x1A4).
             let path = mem::sys_alloc(0x40, 4);
-            mem::write_bytes(path, b"\\SystemRoot\\dash.xex\0");
+            let title = if game { "\\Device\\Cdrom0\\default.xex" } else { "\\SystemRoot\\dash.xex" };
+            mem::write_bytes(path, format!("{title}\0").as_bytes());
             if kernel::modules::title_started() {
                 eprintln!("[run] xam already started the dashboard by itself: no second XamLoaderLaunchTitle");
             } else {
