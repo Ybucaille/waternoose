@@ -64,6 +64,7 @@ impl DriverMixer {
             if ready == 0 || (ready < self.queues.len() && !lagging) {
                 return out;
             }
+            let alone = ready < self.queues.len();
             let mut sum: Vec<f32> = Vec::new();
             for q in self.queues.iter_mut().filter_map(|q| q.1.pop_front()) {
                 if sum.len() < q.len() {
@@ -72,6 +73,11 @@ impl DriverMixer {
                 for (a, b) in sum.iter_mut().zip(&q) {
                     *a = (*a + b).clamp(-1.0, 1.0);
                 }
+            }
+            // A frame played without the others that is silent only advances time: emitting it would insert a
+            // whole period of silence into the sound the slower driver is still going to submit.
+            if alone && sum.iter().all(|v| *v == 0.0) {
+                continue;
             }
             out.push(sum);
         }
@@ -247,6 +253,20 @@ mod tests {
         // If one driver goes silent, the other is not held back for ever.
         let played: usize = (0..8).map(|_| m.push(1, vec![0.1]).len()).sum();
         assert!(played >= 4);
+    }
+
+    #[test]
+    fn silent_frames_of_a_leading_driver_are_not_played_alone() {
+        let mut m = DriverMixer::default();
+        m.push(1, vec![0.0; 4]);
+        m.push(2, vec![0.5; 4]);
+        // Driver 1 runs ahead while driver 2 is late: its silent frames must not become gaps in driver 2's sound.
+        let played: usize = (0..8).map(|_| m.push(1, vec![0.0; 4]).len()).sum();
+        // Only the first one meets driver 2's frame; the lone silent ones are dropped.
+        assert_eq!(played, 1);
+        let out = m.push(2, vec![0.5; 4]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].iter().all(|v| *v == 0.5));
     }
 
     #[test]
