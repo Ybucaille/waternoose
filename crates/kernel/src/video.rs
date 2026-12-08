@@ -139,11 +139,8 @@ crate::exports! { EXPORTS;
         g.ring_log2 = c.arg(4);
     };
     0x01c5, xboxkrnl_01c5, "VdInitializeScalerCommandBuffer", |c| {
-        // Arguments 11 and 12 (dest, count in words) come from the stack: r11, r12 are not used
-        // by the ABI here, they are the 11th and 12th argument slots at r1 + 0x54 + 8 * 3 ...
-        let sp = c.r[1] as u32;
-        let dest = mem::r32(sp + 0x54 + 8 * 2 + 4);
-        let count = mem::r32(sp + 0x54 + 8 * 3 + 4);
+        // As Xenia has it: six values of unknown meaning, then the destination (r9) and its size in words (r10).
+        let (dest, count) = (c.arg(9), c.arg(10));
         for i in 0..count {
             mem::w32(dest + 4 * i, 0x8000_0000);
         }
