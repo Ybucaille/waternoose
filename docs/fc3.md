@@ -68,7 +68,13 @@ Design: **one host coroutine per guest fiber, keyed by its guest stack**, generi
 - Threads: check first whether a fiber is ever resumed on another host thread than the one that suspended it (log the
   thread per switch). If never, one host coroutine library (e.g. `corosensei`) per thread is enough; if it happens,
   thread-locals (runtime context pointer, kernel thread state) must be handed over at each switch.
-- Doubt to settle on the way: at the first switch, r3 = ctx[48] read 0 although `f_8362B1C0` stores r10 there.
+- Facts (checked at step 2): the generated C keeps every guest register in the `PPCContext` across calls (no C
+  locals), so all coroutines of a thread share one context and no copy is needed. Arguments of the switch:
+  r3 = new sp (ctx[48]), r4 = kthread, r5/r6 = stack base, r7 = stack limit. At the 6 first switches (one per worker
+  thread) each fiber starts on its own host thread's stack and switches straight back to the thread's own stack:
+  no migration seen. r3 = ctx[48] is non-zero at the first switch (e.g. `0x40a6ffb0`, stored by `f_8362B1C0` as
+  stack top - 0x50); the zero seen earlier was the converted thread's own context, which is only filled at its
+  first save.
 - Fibers ending (`ExitThread` in a fiber, deletion) and their stacks (`MmDeleteKernelStack`) free the coroutine.
 
 ## 4. Validation

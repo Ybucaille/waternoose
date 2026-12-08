@@ -277,6 +277,7 @@ pub fn delete_kernel_stack(base: u32, limit: u32) -> u32 {
     if limit == 0 || base <= limit || !mem::in_vmem(limit) {
         return 0xC000_0001;
     }
+    crate::fibers::release(base);
     mem::vmem_free(limit, size);
     STATUS_SUCCESS
 }

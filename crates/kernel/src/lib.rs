@@ -7,6 +7,7 @@
 pub mod ani;
 pub mod dash_support;
 pub mod exports;
+pub mod fibers;
 pub mod fs;
 pub mod fmt;
 pub mod input;

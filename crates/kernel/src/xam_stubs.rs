@@ -25,7 +25,6 @@ crate::stubs! { XAM_STUBS;
     0x007a, xboxkrnl_007a, "KeInsertQueueApc", 0;
     0x0081, xboxkrnl_0081, "KeQueryBasePriorityThread", 0;
     0x008e, xboxkrnl_008e, "KeRemoveQueueDpc", 0;
-    0x009b, xboxkrnl_009b, "KeSetCurrentStackPointers", 0;
     0x00a0, xboxkrnl_00a0, "KeSetPowerMode", 0;
     0x00a2, xboxkrnl_00a2, "KeSetPriorityClassThread", 0;
     0x00a3, xboxkrnl_00a3, "KeSetPriorityThread", 0;
