@@ -33,7 +33,6 @@ crate::stubs! { XAM_STUBS;
     0x00b6, xboxkrnl_00b6, "LDICreateDecompression", 0;
     0x00b7, xboxkrnl_00b7, "LDIDecompress", 0;
     0x00b8, xboxkrnl_00b8, "LDIDestroyDecompression", 0;
-    0x00b9, xboxkrnl_00b9, "MmAllocatePhysicalMemory", 0;
     0x00c3, xboxkrnl_00c3, "MmPersistPhysicalMemoryAllocation", 0;
     0x00c4, xboxkrnl_00c4, "MmQueryAddressProtect", 0;
     0x00c5, xboxkrnl_00c5, "MmQueryAllocationSize", 0;

@@ -288,6 +288,7 @@ crate::exports! { EXPORTS;
     0x00cc, xboxkrnl_00cc, "NtAllocateVirtualMemory", |c| { let r = allocate_virtual(c.arg(3), c.arg(4), c.arg(5), c.arg(6)); c.ret(r) };
     0x00dc, xboxkrnl_00dc, "NtFreeVirtualMemory", |c| { let r = free_virtual(c.arg(3), c.arg(4), c.arg(5)); c.ret(r) };
     0x00ee, xboxkrnl_00ee, "NtQueryVirtualMemory", |c| { let r = query_virtual(c.arg(3), c.arg(4)); c.ret(r) };
+    0x00b9, xboxkrnl_00b9, "MmAllocatePhysicalMemory", |c| { let r = allocate_physical_between(c.arg(4), c.arg(5), 0, 0, u32::MAX); c.ret(r) };
     0x00ba, xboxkrnl_00ba, "MmAllocatePhysicalMemoryEx", |c| { let r = allocate_physical_between(c.arg(4), c.arg(5), c.arg(8), c.arg(6), c.arg(7)); c.ret(r) };
     0x00bd, xboxkrnl_00bd, "MmFreePhysicalMemory", |c| free_physical(c.arg(4));
     0x00be, xboxkrnl_00be, "MmGetPhysicalAddress", |c| { let r = mem::physical_address(c.arg(3)); c.ret(r) };
