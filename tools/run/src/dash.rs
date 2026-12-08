@@ -1,7 +1,7 @@
 //! The `dash` role: recompiled `xam` and `dash` loaded together on the native kernel (`docs/dashboard.md` §2).
 //! `xam.so` is loaded first (`RTLD_GLOBAL`), then `dash.so`; xam's `DllMain(handle, 1, 0)` runs on a guest thread.
 
-use crate::{d3d, fail, modbuild, probes, shaders};
+use crate::{d3d, fail, modbuild, probes, shaders, sound};
 use runtime::{mem, module, rt, thread, PPCFuncEntry, PPCImportSlot};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::mpsc;
@@ -17,6 +17,8 @@ pub struct Options {
     pub dump_at: Vec<u64>,
     pub trace_d3d: bool,
     pub extra_frames: Vec<u64>,
+    /// `--no-bootanim`: dash alone, as before the chain existed (debugging).
+    pub no_bootanim: bool,
 }
 
 struct Loaded {
@@ -184,6 +186,33 @@ fn mount_flash() {
     }
 }
 
+/// The console's kernel starts the boot animation on its own thread while xam starts: `Start(module, 0)` (export #1)
+/// runs the whole animation. xam ends it through `AniTerminateAnimation` (export #2, see `kernel::ani`) and blocks
+/// on it with `AniBlockOnAnimation` before it launches the dashboard.
+fn start_bootanim(b: &Loaded, bytes: &[u8]) {
+    let (Some(start), Some(ready)) = (xam_export(b, 1), xam_export(b, 2)) else {
+        eprintln!("[run] bootanim: exports #1/#2 missing, no animation");
+        return;
+    };
+    kernel::ani::activate(ready);
+    // The animation reads static TLS (`tls_info`); the template is process-wide, and xam and dash, which use
+    // `KeTlsAlloc`, ignore it.
+    if let Some(t) = Xex::parse(bytes).ok().and_then(|x| x.tls_info) {
+        thread::set_tls_template(thread::TlsTemplate { raw_address: t.raw_data_address, raw_size: t.raw_data_size, data_size: t.data_size, slot_count: t.slot_count });
+    }
+    let handle = b.handle;
+    let blocks = thread::new_blocks(b.stack.max(0x100000), start);
+    thread::spawn("bootanim", blocks, move |ctx| {
+        kernel::threads::set_process_type(2);
+        ctx.r[3] = u64::from(handle);
+        ctx.r[4] = 0;
+        rt::guest_call(ctx, start);
+        eprintln!("[run] bootanim: Start returned");
+        kernel::ani::finished();
+    })
+    .expect("spawn bootanim");
+}
+
 pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
     if kernel::link_anchor() == 0 {
         return fail("no kernel exports");
@@ -195,12 +224,15 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
     mount_flash();
     // The boot animation is the reference build of D3D (`crates/sigs`); the title's shaders go to the cache.
     let reference_path = std::env::var("WN_BOOTANIM").unwrap_or_else(|_| dash_path.replace("dash.xex", "bootanim.xex"));
-    let reference = match std::fs::read(&reference_path).map_err(|e| format!("{reference_path}: {e}")).and_then(|b| {
-        let mut i = recomp::Image::from_xex(&b)?;
-        i.module = "bootanim".into();
-        Ok(i)
-    }) {
-        Ok(i) => i,
+    let reference_bytes = match std::fs::read(&reference_path) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("{reference_path}: {e}")),
+    };
+    let reference = match recomp::Image::from_xex(&reference_bytes) {
+        Ok(mut i) => {
+            i.module = "bootanim".into();
+            i
+        }
         Err(e) => return fail(&e),
     };
     let dash_bytes = match std::fs::read(dash_path) {
@@ -216,13 +248,35 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
         }
         Err(e) => return fail(&e),
     }
-    gpu::configure(gpu::Config { headless: opt.headless, window: opt.window, dump_dir: opt.dump_dir, dump_at: opt.dump_at, shader_dir: Some(shader_dir) });
+    // The boot animation runs in the same process (as on the console, where the kernel starts it while xam starts):
+    // its shaders join dash's in the GPU's table (keyed by guest container address, so they do not collide).
+    let mut more_shader_dirs = Vec::new();
+    if !opt.no_bootanim {
+        let dir = modbuild::cache_dir(&reference_bytes).join("shaders");
+        if let Err(e) = shaders::ensure(&reference, &dir, rebuild) {
+            return fail(&e);
+        }
+        more_shader_dirs.push(dir);
+        sound::configure(false);
+    }
+    gpu::configure(gpu::Config { headless: opt.headless, window: opt.window, dump_dir: opt.dump_dir, dump_at: opt.dump_at, shader_dir: Some(shader_dir), more_shader_dirs });
     if opt.trace_d3d {
         if let Err(e) = d3d::enable(3, opt.extra_frames.clone()) {
             return fail(&format!("cannot open cache/trace-d3d.log: {e}"));
         }
     }
     let t_load = Instant::now();
+    let bootanim = if opt.no_bootanim {
+        None
+    } else {
+        match load(&reference_path, "bootanim", rebuild, Some(&reference), opt.trace_d3d) {
+            Ok(m) => {
+                probes::MODULE.store(m.lib, std::sync::atomic::Ordering::Relaxed);
+                Some(m)
+            }
+            Err(e) => return fail(&e),
+        }
+    };
     let xam = match load(&xam_path, "xam", rebuild, None, false) {
         Ok(m) => m,
         Err(e) => return fail(&e),
@@ -238,6 +292,9 @@ pub fn run(dash_path: &str, rebuild: bool, opt: Options) -> i32 {
     let Some(entry) = xam.entry else { return fail("xam has no entry point") };
     eprintln!("[run] calling {}'s DllMain({:#x}, 1, 0) at {entry:#010x} (title module {} = {:#x})", xam.name, xam.handle, dash.name, dash.handle);
     prepare_auxiliary(rebuild);
+    if let Some(b) = &bootanim {
+        start_bootanim(b, &reference_bytes);
+    }
     let blocks = thread::new_blocks(xam.stack, entry);
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();

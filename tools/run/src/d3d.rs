@@ -120,6 +120,10 @@ struct Module {
     /// `dlopen` handle of the module, set once it is loaded.
     handle: AtomicUsize,
     counted: Counted,
+    /// This module's `VdGlobalDevice` import slot (the native side reads the device through it), for title threads.
+    device_slot: u32,
+    /// Its `VdGlobalXamDevice` import slot, for system-process threads.
+    xam_slot: u32,
 }
 
 const MAX_MODULES: usize = 4;
@@ -135,7 +139,7 @@ pub fn set_handle(module: &str, handle: usize) {
 /// Builds and loads the shims of one module. `table` is the module's `sigs` table, `counted` the trace filter,
 /// `extra` further `(name, address)` Guest entries that only exist to be traced. The shared object goes into
 /// `dir`; call before the module itself is loaded.
-pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted: Counted, extra: &[(String, u32)]) -> Result<(), String> {
+pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted: Counted, extra: &[(String, u32)], device_slot: u32, xam_slot: u32) -> Result<(), String> {
     let mut slots = Vec::new();
     for (name, _) in sigs::ENTRIES {
         match table.get(name) {
@@ -170,7 +174,7 @@ pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted
         }
     }
     let n = slots.len();
-    let _ = MODULES[index].set(Module { name: module.into(), slots, handle: AtomicUsize::new(0), counted });
+    let _ = MODULES[index].set(Module { name: module.into(), slots, handle: AtomicUsize::new(0), counted, device_slot, xam_slot });
     let p = std::ffi::CString::new(so.to_str().unwrap()).unwrap();
     // SAFETY: loading the shared object we just built, before the module whose symbols it interposes.
     let lib = unsafe { libc::dlopen(p.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
@@ -191,6 +195,13 @@ pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted
 pub unsafe extern "C" fn wn_d3d_dispatch(idx: u32, c: *mut PPCContext) {
     let m = MODULES[(idx >> 16) as usize].get().expect("d3d module");
     let s = &m.slots[(idx & 0xFFFF) as usize];
+    // A system-process thread (the boot animation) uses the Xam device, a title thread the global one.
+    native::set_device_slot(if kernel::threads::process_type() == 2 { m.xam_slot } else { m.device_slot });
+    if s.name == "Direct3D_CreateDevice" && m.name != "bootanim" {
+        // dash opens its device once the boot animation, which owns the GPU first as on the console, has ended.
+        kernel::ani::dash_ready(unsafe { &mut *c });
+        native::set_device_slot(if kernel::threads::process_type() == 2 { m.xam_slot } else { m.device_slot });
+    }
     if !ENABLED.load(Ordering::Relaxed) {
         unsafe { body(c, m, s) };
         return;
@@ -365,6 +376,7 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
     let table = sigs::match_module(reference, img).map_err(|e| format!("d3d {}: {e}", img.module))?;
     eprintln!("[run] d3d {}: {} of {} entry points found by signature", img.module, table.unique_count(), table.found.len());
     let slot = table.device_global().map_err(|e| e.to_string())?;
+    let xam_slot = table.xam_device_global.unwrap_or(slot);
     native::set_device_slot(slot);
     let addrs: Vec<u32> = table.found.iter().filter_map(|(n, _)| table.get(n).ok()).collect();
     let (lo, hi) = (*addrs.iter().min().unwrap(), *addrs.iter().max().unwrap());
@@ -378,5 +390,5 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
         };
         (Counted::Outside(lo..hi + 0x1000), extra)
     };
-    install(&img.module, dir, &table, counted, &extra)
+    install(&img.module, dir, &table, counted, &extra, slot, xam_slot)
 }

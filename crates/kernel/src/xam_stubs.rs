@@ -126,8 +126,6 @@ crate::stubs! { XAM_STUBS;
     0x025a, xboxkrnl_025a, "StfsControlDevice", 0;
     0x025f, xboxkrnl_025f, "XeKeysExecute", 0xC000_0001u32;
     0x0261, xboxkrnl_0261, "XInputdPowerDownDevice", 0;
-    0x0262, xboxkrnl_0262, "AniBlockOnAnimation", 0;
-    0x0263, xboxkrnl_0263, "AniTerminateAnimation", 0;
     0x0265, xboxkrnl_0265, "AniSetLogo", 0;
     0x026c, xboxkrnl_026c, "HalGetPowerUpCause", 0;
     0x0277, xboxkrnl_0277, "XInputdReadTextKeystroke", 0;

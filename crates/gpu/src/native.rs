@@ -19,17 +19,21 @@ static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Import slot of the module's `VdGlobalDevice` (found by `crates/sigs`): D3D reads the device as `**slot`.
-static DEVICE_SLOT: AtomicU32 = AtomicU32::new(0);
+// Per guest thread: the boot animation (a system-process thread) keeps its device in `VdGlobalXamDevice`, dash
+// in `VdGlobalDevice`, and both run in one process.
+thread_local! {
+    static DEVICE_SLOT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
-/// Sets the module's `VdGlobalDevice` import slot (`0x98000438` in the boot animation, `0x92000F3C` in dash).
+/// Sets the device cell the calling thread's D3D uses (`0x98000438` or `0x9800043C` in the boot animation,
+/// `0x92000F3C` or `0x92000F38` in dash).
 pub fn set_device_slot(slot: u32) {
-    DEVICE_SLOT.store(slot, Ordering::Relaxed);
+    DEVICE_SLOT.set(slot);
 }
 
 /// The guest device structure (0 until `CreateDevice` has run).
 pub fn device() -> u32 {
-    match DEVICE_SLOT.load(Ordering::Relaxed) {
+    match DEVICE_SLOT.get() {
         0 => 0,
         slot => match mem::r32(slot) {
             0 => 0,
@@ -231,7 +235,7 @@ fn log_frame() -> bool {
 /// The globals `SetViewport` and the default viewport read, as found in the module's data section.
 fn log_defaults() {
     // The addresses are the boot animation's; the other modules (dash, xam) have their own data sections.
-    if DEVICE_SLOT.load(Ordering::Relaxed) >> 24 != t::DEFAULT_VIEWPORT >> 24 {
+    if DEVICE_SLOT.get() >> 24 != t::DEFAULT_VIEWPORT >> 24 {
         return;
     }
     let w: Vec<String> = (0..6).map(|i| format!("{:#x}", mem::r32(t::DEFAULT_VIEWPORT + 4 * i))).collect();

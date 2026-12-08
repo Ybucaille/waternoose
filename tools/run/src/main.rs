@@ -1,4 +1,4 @@
-//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--mute]
+//! `run <module.xex> [bootanim] [--rebuild] [--trace-d3d [--trace-frame N]...] [--headless] [--no-bootanim] [--mute]
 //! [--dump-frames <dir> --dump-at <n,...>]`: recompiles the module (cached), loads it and plays
 //! the XAM role by calling export #1 `Start(module handle, 0)` on a guest thread. Unless `--headless`,
 //! the launcher's main thread owns a window and its event loop, and the module runs on another thread.
@@ -43,6 +43,7 @@ struct Args {
     headless: bool,
     dump_dir: Option<std::path::PathBuf>,
     dump_at: Vec<u64>,
+    no_bootanim: bool,
 }
 
 /// The window lives on the main thread; the module runs on a thread started once the window exists.
@@ -94,6 +95,7 @@ fn main() -> std::process::ExitCode {
     let mut trace_d3d = false;
     let mut extra_frames = Vec::new();
     let mut headless = false;
+    let mut no_bootanim = false;
     let mut dump_dir = None;
     let mut dump_at = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -106,6 +108,7 @@ fn main() -> std::process::ExitCode {
                 None => return std::process::ExitCode::from(usage() as u8),
             },
             "--headless" => headless = true,
+            "--no-bootanim" => no_bootanim = true,
             // SAFETY: single-threaded argument parsing, before the module threads start.
             // SAFETY: as above.
             "--mute" => unsafe { std::env::set_var("WN_MUTE", "1") },
@@ -123,7 +126,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     let Some(path) = path else { return std::process::ExitCode::from(usage() as u8) };
-    let a = Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at };
+    let a = Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at, no_bootanim };
     if a.headless && input::has_script() {
         input::start();
     }
@@ -148,9 +151,9 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
-    let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at } = a;
+    let Args { path, role, rebuild, trace_d3d, extra_frames, headless, dump_dir, dump_at, no_bootanim } = a;
     if role == "dash" {
-        return dash::run(&path, rebuild, dash::Options { headless, window, dump_dir, dump_at, trace_d3d, extra_frames });
+        return dash::run(&path, rebuild, dash::Options { headless, window, dump_dir, dump_at, trace_d3d, extra_frames, no_bootanim });
     }
     if role != "bootanim" {
         return fail("the roles are `bootanim` and `dash`");
@@ -177,7 +180,7 @@ fn run_module(a: Args, window: Option<gpu::WindowHandles>) -> i32 {
         return fail(&e);
     }
     sound::configure(false);
-    gpu::configure(gpu::Config { headless, window, dump_dir, dump_at, shader_dir: Some(shader_dir) });
+    gpu::configure(gpu::Config { headless, window, dump_dir, dump_at, shader_dir: Some(shader_dir), more_shader_dirs: Vec::new() });
     let so = match modbuild::ensure(&bytes, &module_name, rebuild) {
         Ok(p) => p,
         Err(e) => return fail(&e),

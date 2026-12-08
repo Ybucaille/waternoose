@@ -86,6 +86,7 @@ macro_rules! stubs {
 /// Every export of the kernel layer.
 pub fn all() -> Vec<&'static Export> {
     [
+        crate::ani::EXPORTS,
         crate::sync::EXPORTS,
         crate::fs::EXPORTS,
         crate::fmt::EXPORTS,

@@ -29,6 +29,9 @@ pub struct Config {
     pub dump_at: Vec<u64>,
     /// Directory with `index.txt`, `S<n>.spv` and `S<n>.meta` (`run` writes `cache/<sha1>/shaders/`).
     pub shader_dir: Option<PathBuf>,
+    /// Further shader directories (a second module sharing the process, such as the boot animation next to dash):
+    /// the shaders are keyed by guest container address, so the sets do not collide.
+    pub more_shader_dirs: Vec<PathBuf>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();

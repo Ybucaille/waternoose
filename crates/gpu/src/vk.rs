@@ -203,10 +203,13 @@ impl Gpu {
             (cmd, fence, img)
         };
         let (instance2, device2) = (instance.clone(), device.clone());
-        let shaders = match &cfg.shader_dir {
+        let mut shaders = match &cfg.shader_dir {
             Some(d) => crate::shaders::load(&device, d)?,
             None => std::collections::HashMap::new(),
         };
+        for d in &cfg.more_shader_dirs {
+            shaders.extend(crate::shaders::load(&device, d)?);
+        }
         let r = crate::draw::Renderer::new(&instance, phys, &device)?;
         let mut g = Gpu {
             r,
