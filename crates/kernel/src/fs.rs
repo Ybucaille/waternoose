@@ -1,7 +1,8 @@
 //! Device tree, symbolic links and the `Nt*File` family (`docs/dashboard.md` section 2, "Files").
 //!
 //! `\Device\Flash` (and `\SystemRoot`, a link to it) is the content of the update package, read-only and read straight
-//! from its PIRS container; `\Device\CdRom0`, `\Device\Mu*`, `\Device\Mass*` and `\Device\Harddisk0` are absent
+//! from its PIRS container; `\Device\CdRom0` is the disc directory of the host when the `game` role mounts one (read-only; absent
+//! otherwise); `\Device\Mu*`, `\Device\Mass*` and `\Device\Harddisk0` are absent
 //! (`STATUS_NO_SUCH_DEVICE`: a console without a hard drive boots its dashboard). Everything else does not exist.
 
 use crate::sync::{self, lock, new_handle, resolve, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
@@ -184,6 +185,8 @@ fn full_font_from_patch(file: &mut [u8]) -> Result<(), String> {
 enum Node {
     Dir(Option<usize>),
     File(usize),
+    /// A file or directory of the disc directory on the host (`\Device\CdRom0`).
+    Host { dir: bool, size: u64 },
     /// A kernel device with no storage behind it (`\Device\DeviceAuth`): it opens, its controls fail.
     Device,
 }
@@ -191,6 +194,7 @@ enum Node {
 /// Where a path ends up once links are translated.
 enum Target {
     Flash(String),
+    Disc(String),
     Device,
     NoDevice,
     Missing,
@@ -199,6 +203,8 @@ enum Target {
 #[derive(Default)]
 struct Fs {
     flash: Option<Arc<Flash>>,
+    /// The disc in the tray: a directory of the host, read-only.
+    disc: Option<std::path::PathBuf>,
     /// Symbolic links: `(name, target)`, matched case-insensitively on a path prefix.
     links: Vec<(String, String)>,
     /// Open files, by the guest address of their file object.
@@ -211,6 +217,10 @@ struct OpenFile {
     pos: u64,
     /// Directory enumeration cursor.
     cursor: usize,
+    /// The host file behind a disc file.
+    host: Option<Arc<std::fs::File>>,
+    /// Listing of a disc directory, taken at its first enumeration: `(name, is_directory, size)`.
+    listing: Option<Vec<(String, bool, u64)>>,
 }
 
 static FS: Mutex<Option<Fs>> = Mutex::new(None);
@@ -223,6 +233,47 @@ fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
 /// Mounts the update package at `\Device\Flash`.
 pub fn mount_flash(f: Flash) {
     with(|fs| fs.flash = Some(Arc::new(f)));
+}
+
+/// Puts the host directory `dir` behind `\Device\CdRom0`: the disc of the tray, read-only.
+pub fn mount_disc(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{}: not a directory (disc)", dir.display()));
+    }
+    with(|fs| fs.disc = Some(dir.to_path_buf()));
+    Ok(())
+}
+
+/// Finds `rel` (a `\`-separated path below the disc root, any case) on the host: `(path, is_directory, size)`.
+fn disc_find(root: &std::path::Path, rel: &str) -> Option<(std::path::PathBuf, bool, u64)> {
+    let mut p = root.to_path_buf();
+    for part in rel.split('\\').filter(|c| !c.is_empty()) {
+        if part == "." || part == ".." || part.contains('/') {
+            return None;
+        }
+        let exact = p.join(part);
+        p = if exact.exists() {
+            exact
+        } else {
+            std::fs::read_dir(&p).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?.path()
+        };
+    }
+    let m = std::fs::metadata(&p).ok()?;
+    Some((p, m.is_dir(), if m.is_dir() { 0 } else { m.len() }))
+}
+
+fn disc_listing(dir: &std::path::Path) -> Vec<(String, bool, u64)> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), m.is_dir(), if m.is_dir() { 0 } else { m.len() }))
+        })
+        .collect();
+    v.sort_by_key(|e| e.0.to_ascii_lowercase());
+    v
 }
 
 /// Contents of one entry of the mounted package by its stored name (`$flash_hud.xex`).
@@ -260,6 +311,11 @@ fn resolve_path(path: &str) -> Target {
     let p = translate(path);
     if same_prefix(&p, "\\Device\\Flash") {
         return Target::Flash(p["\\Device\\Flash".len()..].to_string());
+    }
+    for dev in ["\\Device\\CdRom0", "\\Device\\Cdrom0"] {
+        if same_prefix(&p, dev) && with(|fs| fs.disc.is_some()) {
+            return Target::Disc(p[dev.len()..].to_string());
+        }
     }
     if same_prefix(&p, "\\Device\\DeviceAuth") {
         return Target::Device;
@@ -322,6 +378,13 @@ fn locate(path: &str) -> Result<(Option<Arc<Flash>>, Node, String), u32> {
         Target::NoDevice => Err(STATUS_NO_SUCH_DEVICE),
         Target::Missing => Err(STATUS_OBJECT_PATH_NOT_FOUND),
         Target::Device => Ok((None, Node::Device, translate(path))),
+        Target::Disc(rel) => {
+            let root = with(|fs| fs.disc.clone()).ok_or(STATUS_NO_SUCH_DEVICE)?;
+            match disc_find(&root, &rel) {
+                Some((_, dir, size)) => Ok((None, Node::Host { dir, size }, translate(path))),
+                None => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+            }
+        }
         Target::Flash(rel) => {
             let flash = with(|fs| fs.flash.clone()).ok_or(STATUS_NO_SUCH_DEVICE)?;
             match flash.find(&rel) {
@@ -334,7 +397,8 @@ fn locate(path: &str) -> Result<(Option<Arc<Flash>>, Node, String), u32> {
 
 fn node_attrs(f: Option<&Flash>, n: Node) -> (u32, u64) {
     match (n, f) {
-        (Node::Dir(_), _) => (ATTR_DIRECTORY | ATTR_READONLY, 0),
+        (Node::Dir(_), _) | (Node::Host { dir: true, .. }, _) => (ATTR_DIRECTORY | ATTR_READONLY, 0),
+        (Node::Host { size, .. }, _) => (ATTR_NORMAL | ATTR_READONLY, size),
         (Node::File(i), Some(f)) => (ATTR_NORMAL | ATTR_READONLY, u64::from(f.entries[i].size)),
         _ => (ATTR_NORMAL, 0),
     }
@@ -352,7 +416,11 @@ fn open_file(handle_ptr: u32, oa: u32, iosb: u32, disposition: u32, options: u32
             _ => {
                 let obj = mem::sys_alloc(0x20, 0x10);
                 sync::init_header(obj, sync::T_NOTIFICATION_EVENT, 1);
-                with(|fs| fs.open.insert(obj, OpenFile { path: full, node: n, pos: 0, cursor: 0 }));
+                let host = match n {
+                    Node::Host { dir: false, .. } => host_file(&full),
+                    _ => None,
+                };
+                with(|fs| fs.open.insert(obj, OpenFile { path: full, node: n, pos: 0, cursor: 0, host, listing: None }));
                 let h = new_handle(&mut lock(), obj);
                 mem::w32(handle_ptr, h);
                 set_iosb(iosb, STATUS_SUCCESS, 1);
@@ -365,6 +433,18 @@ fn open_file(handle_ptr: u32, oa: u32, iosb: u32, disposition: u32, options: u32
     }
     set_iosb(iosb, st, 0);
     st
+}
+
+/// The host file of a translated disc path, opened for reading.
+fn host_file(full: &str) -> Option<Arc<std::fs::File>> {
+    let root = with(|fs| fs.disc.clone())?;
+    let rel = disc_rel(full)?;
+    std::fs::File::open(disc_find(&root, &rel)?.0).ok().map(Arc::new)
+}
+
+/// The part of a translated path below the disc device.
+fn disc_rel(full: &str) -> Option<String> {
+    ["\\Device\\CdRom0", "\\Device\\Cdrom0"].iter().find(|d| same_prefix(full, d)).map(|d| full[d.len()..].to_string())
 }
 
 /// Called by NtClose before the handle is dropped.
@@ -381,11 +461,35 @@ fn file_of(handle: u32) -> Option<u32> {
 fn read_file(c: &runtime::PPCContext) -> u32 {
     let (handle, event, iosb, buf, len, off_ptr) = (c.arg(3), c.arg(4), c.arg(7), c.arg(8), c.arg(9) as u64, c.arg(10));
     let Some(obj) = file_of(handle) else { return STATUS_INVALID_HANDLE };
-    let Some(flash) = with(|fs| fs.flash.clone()) else { return STATUS_NO_SUCH_DEVICE };
-    let (node, pos) = with(|fs| {
+    let (node, pos, host) = with(|fs| {
         let f = &fs.open[&obj];
-        (f.node, if off_ptr != 0 { mem::r64(off_ptr) } else { f.pos })
+        (f.node, if off_ptr != 0 { mem::r64(off_ptr) } else { f.pos }, f.host.clone())
     });
+    if let (Node::Host { size, .. }, Some(file)) = (node, host) {
+        let st = if pos >= size {
+            set_iosb(iosb, STATUS_END_OF_FILE, 0);
+            STATUS_END_OF_FILE
+        } else {
+            use std::os::unix::fs::FileExt;
+            let n = len.min(size - pos) as usize;
+            let mut data = vec![0u8; n];
+            let got = file.read_at(&mut data, pos).unwrap_or(0);
+            if std::env::var_os("WN_FSTRACE").is_some() {
+                eprintln!("[fs] read {:?} pos {pos:#x} len {len:#x} -> {buf:#x}..{:#x}", with(|fs| fs.open[&obj].path.clone()), u64::from(buf) + got as u64);
+            }
+            mem::write_bytes(buf, &data[..got]);
+            with(|fs| fs.open.get_mut(&obj).unwrap().pos = pos + got as u64);
+            set_iosb(iosb, STATUS_SUCCESS, got as u32);
+            STATUS_SUCCESS
+        };
+        if event != 0 {
+            if let Some(e) = resolve(&lock(), event) {
+                sync::event_set(e);
+            }
+        }
+        return st;
+    }
+    let Some(flash) = with(|fs| fs.flash.clone()) else { return STATUS_NO_SUCH_DEVICE };
     let Node::File(i) = node else { return STATUS_INVALID_PARAMETER };
     let data = match flash.contents(i) {
         Ok(d) => d,
@@ -430,12 +534,15 @@ fn network_open_info(out: u32, attrs: u32, size: u64) {
 /// NtQueryInformationFile(handle, iosb, info, length, class).
 fn query_information(handle: u32, iosb: u32, info: u32, length: u32, class: u32) -> u32 {
     let Some(obj) = file_of(handle) else { return STATUS_INVALID_HANDLE };
-    let Some(flash) = with(|fs| fs.flash.clone()) else { return STATUS_NO_SUCH_DEVICE };
+    let flash = with(|fs| fs.flash.clone());
+    if flash.is_none() && !matches!(with(|fs| fs.open[&obj].node), Node::Host { .. }) {
+        return STATUS_NO_SUCH_DEVICE;
+    }
     let (node, pos) = with(|fs| {
         let f = &fs.open[&obj];
         (f.node, f.pos)
     });
-    let (attrs, size) = node_attrs(Some(&flash), node);
+    let (attrs, size) = node_attrs(flash.as_deref(), node);
     let need = match class {
         4 => 0x28,
         5 => 0x18,
@@ -530,12 +637,42 @@ fn query_volume(iosb: u32, info: u32, length: u32, class: u32) -> u32 {
 fn query_directory(c: &runtime::PPCContext) -> u32 {
     let (handle, iosb, info, length, class, filter, restart) = (c.arg(3), c.arg(7), c.arg(8), c.arg(9), c.arg(10), c.arg(11), c.arg(12));
     let Some(obj) = file_of(handle) else { return STATUS_INVALID_HANDLE };
-    let Some(flash) = with(|fs| fs.flash.clone()) else { return STATUS_NO_SUCH_DEVICE };
-    let Node::Dir(dir) = with(|fs| fs.open[&obj].node) else { return STATUS_NOT_A_DIRECTORY };
+    let node = with(|fs| fs.open[&obj].node);
     if class != 1 && class != 12 {
         return STATUS_INVALID_INFO_CLASS;
     }
-    let kids = flash.children(dir);
+    // The entries of the directory as `(name shown, is_directory, size)`, flash or disc.
+    let kids: Vec<(String, bool, u64)> = match node {
+        Node::Dir(dir) => {
+            let Some(flash) = with(|fs| fs.flash.clone()) else { return STATUS_NO_SUCH_DEVICE };
+            flash
+                .children(dir)
+                .into_iter()
+                .map(|k| {
+                    let e = &flash.entries[k];
+                    let shown = e.name.get(FLASH_PREFIX.len()..).filter(|_| dir.is_none()).unwrap_or(&e.name).to_string();
+                    (shown, e.is_directory, if e.is_directory { 0 } else { u64::from(e.size) })
+                })
+                .collect()
+        }
+        Node::Host { dir: true, .. } => {
+            let cached = with(|fs| fs.open[&obj].listing.clone());
+            match cached {
+                Some(l) => l,
+                None => {
+                    let root = with(|fs| fs.disc.clone());
+                    let path = with(|fs| fs.open[&obj].path.clone());
+                    let l = match (root, disc_rel(&path)) {
+                        (Some(root), Some(rel)) => disc_find(&root, &rel).map(|d| disc_listing(&d.0)).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    with(|fs| fs.open.get_mut(&obj).unwrap().listing = Some(l.clone()));
+                    l
+                }
+            }
+        }
+        _ => return STATUS_NOT_A_DIRECTORY,
+    };
     let want = (filter != 0).then(|| ansi(filter)).filter(|s| !s.is_empty() && s != "*");
     let mut cur = with(|fs| {
         let f = fs.open.get_mut(&obj).unwrap();
@@ -545,8 +682,7 @@ fn query_directory(c: &runtime::PPCContext) -> u32 {
         f.cursor
     });
     while cur < kids.len() {
-        let e = &flash.entries[kids[cur]];
-        let shown = e.name.get(FLASH_PREFIX.len()..).filter(|_| dir.is_none()).unwrap_or(&e.name).to_string();
+        let (shown, is_dir, fsize) = &kids[cur];
         let ok = want.as_ref().is_none_or(|w| shown.eq_ignore_ascii_case(w));
         cur += 1;
         if !ok {
@@ -562,8 +698,8 @@ fn query_directory(c: &runtime::PPCContext) -> u32 {
             for k in 0..4 {
                 mem::w64(info + 8 + k * 8, FILE_TIME);
             }
-            let attrs = if e.is_directory { ATTR_DIRECTORY | ATTR_READONLY } else { ATTR_NORMAL | ATTR_READONLY };
-            let size = if e.is_directory { 0 } else { u64::from(e.size) };
+            let attrs = if *is_dir { ATTR_DIRECTORY | ATTR_READONLY } else { ATTR_NORMAL | ATTR_READONLY };
+            let size = *fsize;
             mem::w64(info + 0x28, size);
             mem::w64(info + 0x30, size.div_ceil(0x1000) * 0x1000);
             mem::w32(info + 0x38, attrs);
@@ -629,6 +765,29 @@ crate::exports! { EXPORTS;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disc_is_a_read_only_host_directory() {
+        let dir = std::env::temp_dir().join(format!("wn-disc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::write(dir.join("Default.xex"), b"hello disc").unwrap();
+        std::fs::write(dir.join("Sub").join("a.dat"), b"x").unwrap();
+        assert!(matches!(resolve_path("\\Device\\Cdrom0\\default.xex"), Target::NoDevice));
+        mount_disc(&dir).unwrap();
+        for p in ["\\Device\\CdRom0\\default.xex", "\\Device\\cdrom0\\DEFAULT.XEX", "\\Device\\Cdrom0\\sub\\A.DAT"] {
+            let Ok((None, Node::Host { dir: false, size }, _)) = locate(p) else { panic!("{p}") };
+            assert!(size > 0);
+        }
+        assert!(matches!(locate("\\Device\\Cdrom0"), Ok((None, Node::Host { dir: true, .. }, _))));
+        assert!(matches!(locate("\\Device\\Cdrom0\\nope.xex"), Err(STATUS_OBJECT_NAME_NOT_FOUND)));
+        assert!(matches!(locate("\\Device\\Cdrom0\\..\\x"), Err(STATUS_OBJECT_NAME_NOT_FOUND)));
+        let (root, rel) = (with(|fs| fs.disc.clone()).unwrap(), disc_rel("\\Device\\CdRom0\\Sub").unwrap());
+        assert_eq!(disc_listing(&disc_find(&root, &rel).unwrap().0), vec![("a.dat".to_string(), false, 1)]);
+        assert_eq!(disc_listing(&root).iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["Default.xex", "Sub"]);
+        assert_eq!(host_file("\\Device\\CdRom0\\default.xex").unwrap().metadata().unwrap().len(), 10);
+        with(|fs| fs.disc = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn installer_files_are_not_flash_files() {
