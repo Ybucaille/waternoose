@@ -1019,7 +1019,33 @@ pub fn microcode_len(words: &[u32]) -> usize {
     3 * end.max(bound.min(n))
 }
 
+/// Where the microcode of a vertex shader starts in a buffer that may begin with a literal pool: Far Cry 3's
+/// shader objects point at the pool (vec4 constants, copied to the top of the constant file) when the shader
+/// has literals, at the code otherwise, and keep no size for it. Tries each 4-word boundary and keeps the first
+/// where the code decodes and exports a position. Returns `(literal words, code words)`.
+pub fn locate_vertex_microcode(window: &[u32]) -> Option<(usize, usize)> {
+    (0..=window.len().min(0x100).saturating_sub(3)).step_by(4).find_map(|lit| {
+        let n = microcode_len(&window[lit..]);
+        let code = window.get(lit..lit + n).filter(|_| n > 0)?;
+        Program::decode(code, ShaderKind::Vertex).ok().filter(Program::writes_position)?;
+        Some((lit, n))
+    })
+}
+
 impl Program {
+    /// True when some instruction exports to the position register.
+    pub fn writes_position(&self) -> bool {
+        let kind = self.kind;
+        self.instrs.iter().flatten().any(|i| match i {
+            Instr::Alu(a) => {
+                a.export
+                    && (a.vector_result(kind).is_ok_and(|r| r.target == Target::Position && r.mask != 0)
+                        || a.scalar_result(kind).is_ok_and(|r| r.target == Target::Position && r.mask != 0))
+            }
+            _ => false,
+        })
+    }
+
     /// Decodes microcode words. Fails on any word that has no defined meaning:
     /// an undefined ALU or fetch opcode, an undefined enum value, a clause that
     /// runs past the end, or an instruction reached both as ALU and as fetch.
@@ -1141,6 +1167,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn finds_vertex_microcode_behind_a_literal_pool() {
+        // fetch + three ALU triplets with an exec of each kind (position export in the second)
+        let code = [
+            0x1001_1003, 0x1200, 0xc200_0000, 0x2004, 0x1200, 0xc400_0000, 0x2006, 0x2200, 0, 0x05f8_0000, 0x0039_3fc8, 3,
+            0xc803_0000, 0x00b0_b01a, 0x8b00_4848, 0xc88b_c03e, 0x00b0_b000, 0xe200_0000, 0x2440_8000, 0x6c, 0xe200_0080,
+            0xc803_8000, 0x00b0_b0b0, 0x8b00_1819,
+        ];
+        assert_eq!(locate_vertex_microcode(&code), Some((0, 24)));
+        let mut pooled = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbf80_0000, 0x4000_0000, 0, 0];
+        pooled.extend(code);
+        pooled.extend([0; 40]);
+        assert_eq!(locate_vertex_microcode(&pooled), Some((16, 24)));
+        assert_eq!(locate_vertex_microcode(&[0; 64]), None);
+    }
 
     #[test]
     fn decodes_control_flow_pair() {

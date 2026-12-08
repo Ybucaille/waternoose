@@ -77,6 +77,9 @@ struct Gen<'a> {
     interp_out: BTreeMap<u32, u8>,
     color_out: BTreeMap<u32, u8>,
     position_written: bool,
+    depth_written: bool,
+    /// Fetch constant of the last full vertex fetch (what a mini fetch reuses).
+    last_full_fetch: Option<u32>,
     point_size_written: bool,
 }
 
@@ -142,6 +145,8 @@ impl<'a> Gen<'a> {
             interp_out: BTreeMap::new(),
             color_out: BTreeMap::new(),
             position_written: false,
+            depth_written: false,
+            last_full_fetch: None,
             point_size_written: false,
         }
     }
@@ -204,20 +209,59 @@ impl<'a> Gen<'a> {
     }
 
     fn program(&mut self, p: &Program) -> Result<()> {
-        'cf: for (i, c) in p.cf.iter().enumerate() {
+        // Forward jumps are lowered to a pending target: `jmp` holds the control-flow index being skipped to
+        // (0: running), every clause runs only while it is 0, and a label clears it on arrival.
+        let mut targets = BTreeSet::new();
+        for (i, c) in p.cf.iter().enumerate() {
+            if let CfOp::Jump { address, .. } = c.op {
+                if address as usize <= i || address as usize > p.cf.len() {
+                    return unsupported("backward or out of range jump");
+                }
+                targets.insert(address as usize);
+            }
+        }
+        let jumps = !targets.is_empty();
+        for (i, c) in p.cf.iter().enumerate() {
+            if targets.contains(&i) {
+                self.line(format!("if (jmp == {i}) jmp = 0;"));
+            }
             match c.op {
                 CfOp::Nop | CfOp::Alloc { .. } => {}
+                CfOp::Jump { address, cond } => {
+                    let when = match cond {
+                        JumpCond::Always => "true".to_string(),
+                        JumpCond::Predicate { condition } => (if condition { "p0" } else { "!p0" }).to_string(),
+                        JumpCond::Bool { .. } => return unsupported("conditional jump on a boolean constant"),
+                    };
+                    self.line(format!("if (jmp == 0 && {when}) jmp = {address};"));
+                }
                 CfOp::Exec(e) => {
-                    if e.cond != ExecCond::Always {
-                        return unsupported(format!("conditional exec ({})", c.kind_name()));
+                    let mut guards = Vec::new();
+                    if jumps {
+                        guards.push("jmp == 0".to_string());
+                    }
+                    match e.cond {
+                        ExecCond::Always => {}
+                        ExecCond::Predicate { condition } => guards.push((if condition { "p0" } else { "!p0" }).to_string()),
+                        ExecCond::Bool { .. } => return unsupported(format!("conditional exec ({})", c.kind_name())),
+                    }
+                    let open = !guards.is_empty();
+                    if open {
+                        self.line(format!("if ({}) {{", guards.join(" && ")));
                     }
                     for k in 0..e.count {
                         let a = (e.address + k) as usize;
                         let Some(Some(ins)) = p.instrs.get(a) else { return err(format!("cf {i}: no instruction at {a}")) };
                         self.instruction(a, ins)?;
                     }
-                    if e.end {
-                        break 'cf;
+                    if e.end && jumps {
+                        self.line("return;");
+                    }
+                    if open {
+                        self.line("}");
+                    }
+                    if e.end && !jumps && !open {
+                        break;
                     }
                 }
                 _ => return unsupported(format!("control flow {}", c.kind_name())),
@@ -267,9 +311,16 @@ impl<'a> Gen<'a> {
         if v.predicated {
             return unsupported("predicated vfetch");
         }
-        if v.is_mini {
-            return unsupported("vfetch_mini");
-        }
+        // A mini fetch reads the vertex of the previous full fetch (same fetch constant, same stride).
+        let fetch_constant = if v.is_mini {
+            match self.last_full_fetch {
+                Some(c) => c,
+                None => return unsupported("vfetch_mini before any full fetch"),
+            }
+        } else {
+            self.last_full_fetch = Some(v.fetch_constant);
+            v.fetch_constant
+        };
         let location = self.attrs.len() as u32;
         let swizzle: String = v
             .dest_swizzle
@@ -279,16 +330,13 @@ impl<'a> Gen<'a> {
                 FetchDest::Comp(c) => c.ch(),
             })
             .collect();
-        self.attrs.push(VertexAttr { location, instr: index, fetch_constant: v.fetch_constant, dest: v.dest, swizzle });
+        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle });
         self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vin_{location}"), "")
     }
 
     fn texture_fetch(&mut self, t: &TextureFetch) -> Result<()> {
         if t.op != TexOp::Fetch {
             return unsupported(format!("texture fetch operation {:?}", t.op));
-        }
-        if t.predicated {
-            return unsupported("predicated tfetch");
         }
         if t.dimension == Dimension::Cube {
             return unsupported("cube map fetch");
@@ -322,7 +370,7 @@ impl<'a> Gen<'a> {
         } else {
             format!("texture({sampler}, {coord})")
         };
-        self.line("{");
+        self.open_block(t.predicated, t.pred_condition);
         self.line(format!("  vec4 tx = {sample};"));
         self.fetch_store(t.dest, t.dest_rel, &t.dest_swizzle, "tx", "  ")?;
         self.line("}");
@@ -334,9 +382,6 @@ impl<'a> Gen<'a> {
     // -----------------------------------------------------------------
 
     fn alu(&mut self, a: &Alu) -> Result<()> {
-        if a.predicated {
-            return unsupported("predicated ALU instruction");
-        }
         let kind = self.kind;
         let (vnop, snop) = (a.vector_is_default_nop(kind), a.scalar_is_default_nop(kind));
         if vnop && snop {
@@ -344,7 +389,7 @@ impl<'a> Gen<'a> {
         }
         let vres = a.vector_result(kind)?;
         let sres = a.scalar_result(kind)?;
-        self.line("{");
+        self.open_block(a.predicated, a.pred_condition);
         // Read every source before anything is written.
         let mut vexpr = None;
         if !vnop && vres.mask != 0 {
@@ -404,6 +449,15 @@ impl<'a> Gen<'a> {
         }
         self.line("}");
         Ok(())
+    }
+
+    /// Opens a block: plain, or running only when the predicate has the given value.
+    fn open_block(&mut self, predicated: bool, condition: bool) {
+        match (predicated, condition) {
+            (false, _) => self.line("{"),
+            (true, true) => self.line("if (p0) {"),
+            (true, false) => self.line("if (!p0) {"),
+        }
     }
 
     fn vector_expr(&mut self, op: VectorOp, v: &[&str]) -> Result<String> {
@@ -467,6 +521,17 @@ impl<'a> Gen<'a> {
             ScalarOp::Addsc0 | ScalarOp::Addsc1 => format!("{a} + {b}"),
             ScalarOp::Subsc0 | ScalarOp::Subsc1 => format!("{a} - {b}"),
             ScalarOp::RetainPrev => return Ok(None),
+            // Set the predicate from the comparison with zero; the result is 0.0 when it holds, 1.0 otherwise.
+            ScalarOp::SetpEq | ScalarOp::SetpNe | ScalarOp::SetpGt | ScalarOp::SetpGe => {
+                let cmp = match op {
+                    ScalarOp::SetpEq => "==",
+                    ScalarOp::SetpNe => "!=",
+                    ScalarOp::SetpGt => ">",
+                    _ => ">=",
+                };
+                self.line(format!("  p0 = {a} {cmp} 0.0;"));
+                "(p0 ? 0.0 : 1.0)".to_string()
+            }
             other => return unsupported(format!("scalar opcode {}", other.name())),
         }))
     }
@@ -497,14 +562,20 @@ impl<'a> Gen<'a> {
                 self.point_size_written = true;
                 "gl_PointSize".into()
             }
-            Target::Depth => return unsupported("depth export"),
+            Target::Depth => {
+                if mask & !1 != 0 {
+                    return unsupported("depth export of other components than x");
+                }
+                self.depth_written = true;
+                "gl_FragDepth".into()
+            }
             Target::ExportAddress | Target::ExportData => return unsupported("memory export"),
         })
     }
 
     fn store_vector(&mut self, r: &AluResult) -> Result<()> {
         let t = self.target(r, r.mask)?;
-        let scalar_target = r.target == Target::PointSize;
+        let scalar_target = matches!(r.target, Target::PointSize | Target::Depth);
         let varying: u8 = (0..4).filter(|&k| r.mask >> k & 1 != 0 && !matches!(r.comps[k], Sw::Zero | Sw::One)).fold(0, |m, k| m | 1 << k);
         if varying != 0 {
             let m = mask_text(varying);
@@ -531,7 +602,7 @@ impl<'a> Gen<'a> {
 
     fn store_scalar(&mut self, r: &AluResult) -> Result<()> {
         let t = self.target(r, r.mask)?;
-        if r.target == Target::PointSize {
+        if matches!(r.target, Target::PointSize | Target::Depth) {
             self.line(format!("  {t} = sr;"));
             return Ok(());
         }
@@ -633,9 +704,12 @@ impl<'a> Gen<'a> {
         if !ps {
             s.push_str("    r0.x = float(gl_VertexIndex);\n");
         }
-        s.push_str("    float ps = 0.0;\n");
+        s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n");
         if self.position_written {
             s.push_str("    gl_Position = vec4(0.0);\n");
+        }
+        if self.depth_written {
+            s.push_str("    gl_FragDepth = gl_FragCoord.z;\n");
         }
         for &i in self.interp_out.keys() {
             let _ = writeln!(s, "    o{i} = vec4(0.0);");
@@ -822,8 +896,49 @@ mod tests {
         let w = alu_words(18, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
         let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
         assert!(e.0.contains("unsupported") && e.0.contains("cube"), "{e}");
-        let w = alu_words(NOP_VECTOR, 27, false, 1, 0, 1, 0b0001, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let w = alu_words(NOP_VECTOR, 31, false, 1, 0, 1, 0b0001, [&src(true, 0), &src(true, 0), &src(true, 0)]);
         let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
-        assert!(e.0.contains("setp_eq"), "{e}");
+        assert!(e.0.contains("setp_inv"), "{e}");
+    }
+
+    #[test]
+    fn predicates_set_by_setp_guard_later_instructions() {
+        let setp = alu_words(NOP_VECTOR, 29, false, 1, 0, 1, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]); // setp_gt r0.x
+        let mut guarded = alu_words(0, NOP_SCALAR, false, 2, 0b1111, 0, 0, [&src(true, 0), &src(true, 1), &src(true, 0)]);
+        guarded[1] |= 1 << 28 | 1 << 27; // (p0)
+        let mut inverted = guarded;
+        inverted[1] &= !(1 << 27); // (!p0)
+        let t = translate_alus(ShaderKind::Pixel, &[setp, guarded, inverted], &[]).unwrap();
+        assert!(t.glsl.contains("p0 = (r0.w) > 0.0;"), "{}", t.glsl);
+        assert!(t.glsl.contains("if (p0) {") && t.glsl.contains("if (!p0) {"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn pixel_shader_exports_depth() {
+        let w = alu_words(0, NOP_SCALAR, true, 61, 0b0001, 0, 0, [&src(true, 0), &src(true, 1), &src(true, 0)]);
+        let t = translate_alus(ShaderKind::Pixel, &[w], &[]).unwrap();
+        assert!(t.glsl.contains("gl_FragDepth = gl_FragCoord.z;") && t.glsl.contains("gl_FragDepth = vr.x;"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn forward_jumps_skip_clauses_until_their_label() {
+        let alu = program(ShaderKind::Pixel, &[alu_words(0, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)])]).instrs[1].clone().unwrap();
+        let exec = Exec { cond: ExecCond::Always, address: 0, count: 1, sequence: 0, end: false, predicate_clean: true, yield_: false };
+        let cf = |op| Cf { op, abs_addressing: false };
+        let mut p = Program {
+            kind: ShaderKind::Pixel,
+            cf: vec![
+                cf(CfOp::Jump { address: 2, cond: JumpCond::Predicate { condition: false } }),
+                cf(CfOp::Exec(exec)),
+                cf(CfOp::Exec(Exec { end: true, ..exec })),
+            ],
+            instrs: vec![Some(alu)],
+        };
+        let t = translate_parts(ShaderKind::Pixel, &p, &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("if (jmp == 0 && !p0) jmp = 2;"), "{}", t.glsl);
+        assert!(t.glsl.contains("if (jmp == 2) jmp = 0;"), "{}", t.glsl);
+        assert!(t.glsl.contains("if (jmp == 0) {"), "{}", t.glsl);
+        p.cf[0] = cf(CfOp::Jump { address: 0, cond: JumpCond::Always });
+        assert!(translate_parts(ShaderKind::Pixel, &p, &ctab(), &[], &[]).is_err());
     }
 }
