@@ -445,7 +445,8 @@ impl Gpu {
     pub fn end_tiling(&mut self, dest: u32) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
-        if self.r.tiling.take().is_none() {
+        if self.r.tiling.take().is_none() || dest == 0 {
+            // no tiling in progress, or nothing to resolve to (the frame is presented from the tiles)
             return Ok(());
         }
         self.copy_to_texture(TILE_COLOUR, dest, None)
@@ -455,6 +456,9 @@ impl Gpu {
     pub fn resolve(&mut self, st: &State, dest: u32, src: Option<Rect>) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
+        if dest == 0 {
+            return Ok(());
+        }
         let (c, _) = self.target_keys(st)?;
         self.copy_to_texture(c, dest, src)
     }
