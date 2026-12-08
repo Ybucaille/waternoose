@@ -295,13 +295,28 @@ fn same_prefix(path: &str, prefix: &str) -> bool {
         && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'\\')
 }
 
+/// The names a link answers to: a DOS device link (`\??\GAME:`) is also reached as `\GAME:` and `GAME:`, the
+/// forms titles build their paths with (`\game:\sound.dat`).
+fn link_names(name: &str) -> Vec<&str> {
+    let mut v = vec![name];
+    for dir in ["\\??\\", "\\System??\\"] {
+        if let Some(rest) = name.get(..dir.len()).filter(|d| d.eq_ignore_ascii_case(dir)).map(|_| &name[dir.len()..]) {
+            if rest.ends_with(':') {
+                v.push(&name[dir.len() - 1..]);
+                v.push(rest);
+            }
+        }
+    }
+    v
+}
+
 /// Applies the link table to a path until no link matches.
 pub fn translate(path: &str) -> String {
     let mut p = path.to_string();
     with(|fs| {
         for _ in 0..8 {
-            let Some((name, target)) = fs.links.iter().find(|(n, _)| same_prefix(&p, n)) else { break };
-            p = format!("{target}{}", &p[name.len()..]);
+            let Some((len, target)) = fs.links.iter().find_map(|(n, t)| link_names(n).into_iter().find(|a| same_prefix(&p, a)).map(|a| (a.len(), t))) else { break };
+            p = format!("{target}{}", &p[len..]);
         }
     });
     p
@@ -861,6 +876,9 @@ mod tests {
         assert_eq!(create_link("\\??\\Test:", "\\Device\\Harddisk0\\Partition1"), 0);
         assert_eq!(create_link("\\??\\test:", "\\x"), STATUS_OBJECT_NAME_COLLISION);
         assert_eq!(translate("\\??\\TEST:\\a\\b"), "\\Device\\Harddisk0\\Partition1\\a\\b");
+        // titles also name the device without the `\??` directory
+        assert_eq!(translate("\\test:\\a"), "\\Device\\Harddisk0\\Partition1\\a");
+        assert_eq!(translate("TEST:\\a"), "\\Device\\Harddisk0\\Partition1\\a");
         assert!(matches!(resolve_path("\\??\\Test:\\a"), Target::NoDevice));
         assert!(matches!(resolve_path("\\Device\\Mu0\\x"), Target::NoDevice));
         assert!(matches!(resolve_path("\\Foo\\x"), Target::Missing));
