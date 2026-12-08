@@ -941,4 +941,51 @@ mod tests {
         p.cf[0] = cf(CfOp::Jump { address: 0, cond: JumpCond::Always });
         assert!(translate_parts(ShaderKind::Pixel, &p, &ctab(), &[], &[]).is_err());
     }
+
+    fn tfetch(dimension: Dimension) -> Program {
+        let t = TextureFetch {
+            op: TexOp::Fetch,
+            predicated: false,
+            pred_condition: false,
+            fetch_constant: 2,
+            dest: 1,
+            dest_rel: false,
+            dest_swizzle: [FetchDest::Comp(Sw::X), FetchDest::Comp(Sw::Y), FetchDest::Comp(Sw::Z), FetchDest::Comp(Sw::W)],
+            src: 0,
+            src_rel: false,
+            src_swizzle: [Sw::X, Sw::Y, Sw::Z],
+            dimension,
+            fetch_valid_only: false,
+            unnormalized: false,
+            mag: Filter::UseFetchConst,
+            min: Filter::UseFetchConst,
+            mip: Filter::UseFetchConst,
+            aniso: Aniso::Disabled,
+            vol_mag: Filter::UseFetchConst,
+            vol_min: Filter::UseFetchConst,
+            use_computed_lod: true,
+            use_register_lod: false,
+            use_register_gradients: false,
+            lod_bias: 0.0,
+            offset: [0.0; 3],
+        };
+        let exec = Exec { cond: ExecCond::Always, address: 0, count: 1, sequence: 0, end: true, predicate_clean: true, yield_: false };
+        Program { kind: ShaderKind::Pixel, cf: vec![Cf { op: CfOp::Exec(exec), abs_addressing: false }], instrs: vec![Some(Instr::TextureFetch(t))] }
+    }
+
+    #[test]
+    fn samplers_are_declared_with_the_dimension_of_the_fetch() {
+        for (dim, image, call, comps) in [
+            (Dimension::D2, "texture2D", "sampler2D(tex2, smp2)", "vec2(r0.x, r0.y)"),
+            (Dimension::D3, "texture3D", "sampler3D(tex2, smp2)", "vec3(r0.x, r0.y, r0.z)"),
+        ] {
+            let t = translate_parts(ShaderKind::Pixel, &tfetch(dim), &ctab(), &[], &[]).unwrap();
+            assert!(t.glsl.contains(&format!("uniform {image} tex2;")), "{}", t.glsl);
+            assert!(t.glsl.contains("uniform sampler smp2;"), "{}", t.glsl);
+            assert!(t.glsl.contains(&format!("texture({call}, {comps})")), "{}", t.glsl);
+            assert!(t.meta.contains(&format!("fetch_constant=2 dimension={dim:?}")), "{}", t.meta);
+        }
+        let e = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::Cube), &ctab(), &[], &[]).unwrap_err();
+        assert!(e.0.contains("cube"), "{e}");
+    }
 }

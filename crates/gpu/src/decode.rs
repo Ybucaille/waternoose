@@ -71,6 +71,8 @@ pub struct TextureFetch {
     pub base: u32,
     pub width: u32,
     pub height: u32,
+    /// Slices of a 3D texture (dword 2 bits 22-31 + 1), faces of a cube (6), else 1.
+    pub depth: u32,
     /// Swizzle of dword 3 (xyzw, 3 bits each: 0..3 = x y z w, 4 = 0, 5 = 1, 7 = keep).
     pub swizzle: [u8; 4],
     pub mag: Filter,
@@ -89,6 +91,13 @@ pub struct TextureFetch {
 impl TextureFetch {
     pub fn decode(w: [u32; 6]) -> TextureFetch {
         let sw = (w[3] >> 1) & 0xFFF;
+        let dimension = (w[5] >> 9) & 3;
+        // A 3D texture packs 11 + 11 + 10 bits of size in dword 2, the others 13 + 13 (+ stack depth).
+        let (width, height, depth) = if dimension == 2 {
+            ((w[2] & 0x7FF) + 1, ((w[2] >> 11) & 0x7FF) + 1, (w[2] >> 22) + 1)
+        } else {
+            ((w[2] & 0x1FFF) + 1, ((w[2] >> 13) & 0x1FFF) + 1, if dimension == 3 { 6 } else { 1 })
+        };
         TextureFetch {
             kind: w[0] & 3,
             clamp: [Address::from_bits(w[0] >> 10), Address::from_bits(w[0] >> 13), Address::from_bits(w[0] >> 16)],
@@ -97,8 +106,9 @@ impl TextureFetch {
             format: w[1] & 0x3F,
             endian: (w[1] >> 6) & 3,
             base: (w[1] >> 12) << 12,
-            width: (w[2] & 0x1FFF) + 1,
-            height: ((w[2] >> 13) & 0x1FFF) + 1,
+            width,
+            height,
+            depth,
             swizzle: [(sw & 7) as u8, ((sw >> 3) & 7) as u8, ((sw >> 6) & 7) as u8, ((sw >> 9) & 7) as u8],
             mag: Filter::from_bits(w[3] >> 19),
             min: Filter::from_bits(w[3] >> 21),
@@ -106,7 +116,7 @@ impl TextureFetch {
             aniso: (w[3] >> 25) & 7,
             mip_min: (w[4] >> 2) & 0xF,
             mip_max: (w[4] >> 6) & 0xF,
-            dimension: (w[5] >> 9) & 3,
+            dimension,
             packed_mips: (w[5] >> 11) & 1 != 0,
             mip_base: (w[5] >> 12) << 12,
         }
@@ -412,6 +422,19 @@ mod tests {
         assert_eq!(f.dimension, 1);
         assert_eq!(f.mip_base, 0x3000);
         assert_eq!(texel_bytes(f.format), Some(4));
+    }
+
+    #[test]
+    fn volume_texture_header_packs_three_sizes() {
+        // A linear 96x16x96 8_8_8_8 volume as FC3's colour grading creates it: 11 + 11 + 10 bits of size.
+        let f = TextureFetch::decode([0x0100_0002, 0xe625_f086, 0x17c0_785f, 0x0000_0c14, 0, 0x400]);
+        assert_eq!((f.dimension, f.width, f.height, f.depth), (2, 96, 16, 96));
+        assert!(!f.tiled);
+        assert_eq!((f.format, f.pitch), (6, 128));
+        // A 2D texture keeps its 13 + 13 bit sizes and one slice; a cube has six faces.
+        let f = TextureFetch::decode([2, 6, 127 | (63 << 13), 0, 0, 1 << 9]);
+        assert_eq!((f.dimension, f.width, f.height, f.depth), (1, 128, 64, 1));
+        assert_eq!(TextureFetch::decode([2, 6, 31 | (31 << 13), 0, 0, 3 << 9]).depth, 6);
     }
 
     #[test]

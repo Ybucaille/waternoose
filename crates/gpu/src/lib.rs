@@ -9,6 +9,7 @@ pub mod decode;
 pub(crate) mod draw;
 pub mod native;
 mod res;
+pub mod tiling;
 pub mod shaders;
 mod vk;
 

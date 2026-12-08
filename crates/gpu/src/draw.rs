@@ -7,6 +7,7 @@ use crate::bind::State;
 use crate::d3d17559 as t;
 use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
 use crate::res::Kind;
+use crate::tiling;
 use crate::vk::Gpu;
 use ash::vk;
 use runtime::mem;
@@ -16,6 +17,8 @@ use std::collections::HashMap;
 const TILE_COLOUR: u32 = 0xFFFF_0001;
 const TILE_DEPTH: u32 = 0xFFFF_0002;
 const DUMMY: u32 = 0xFFFF_0003;
+/// A 1x1x1 white volume bound where a shader samples a 3D texture and the guest's is missing or not 3D.
+const DUMMY_3D: u32 = 0xFFFF_0004;
 /// Tile colour images of render targets 1..3 (`TILE_COLOUR_N + i`).
 const TILE_COLOUR_N: u32 = 0xFFFF_0010;
 /// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
@@ -84,9 +87,9 @@ pub struct Renderer {
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     pipelines: HashMap<PipeKey, vk::Pipeline>,
-    samplers: HashMap<(u32, u32, u32, u32), vk::Sampler>,
+    samplers: HashMap<(u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
-    cpu_hash: HashMap<u32, u64>,
+    pub(crate) cpu_hash: HashMap<u32, u64>,
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
     pub(crate) resolved_base: HashMap<u32, u32>,
@@ -675,45 +678,65 @@ impl Gpu {
         self.r.resolved_base.insert(base, dest);
     }
 
+    /// The 1x1 (and 1x1x1) white fallback images, created on first use.
     fn dummy(&mut self) -> Result<(), String> {
-        if self.images.contains_key(&DUMMY) {
+        if self.images.contains_key(&DUMMY_3D) {
             return Ok(());
         }
-        self.ensure_image(DUMMY, 1, 1, vk::Format::R8G8B8A8_UNORM, Kind::Texture { tiled: true, format: 6 })?;
-        self.end_rendering();
-        self.transition(DUMMY, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        // SAFETY: recording, image in TRANSFER_DST.
-        unsafe { self.device.cmd_clear_color_image(self.cmd, self.images[&DUMMY].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0; 4] }, &[sub]) };
+        for (key, volume) in [(DUMMY, false), (DUMMY_3D, true)] {
+            self.ensure_image_3d(key, (1, 1, 1), vk::Format::R8G8B8A8_UNORM, Kind::Texture { tiled: true, format: 6, volume })?;
+            self.end_rendering();
+            self.transition(key, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            // SAFETY: recording, image in TRANSFER_DST.
+            unsafe { self.device.cmd_clear_color_image(self.cmd, self.images[&key].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0; 4] }, &[sub]) };
+        }
         Ok(())
     }
 
-    /// Uploads a CPU-filled linear texture when its bytes changed (hash), leaving it in TRANSFER_DST.
+    /// Uploads a texture the guest filled (linear or tiled, 2D or volume) when its bytes changed (hash),
+    /// leaving it in TRANSFER_DST. Only the base level is read.
     fn upload_cpu_texture(&mut self, obj: u32, f: &TextureFetch) -> Result<(), String> {
-        let bpp = decode::texel_bytes(f.format).ok_or("unknown texel size")? as usize;
-        if matches!(f.format, 18..=20) {
-            return Err(format!("texture {obj:#x}: compressed CPU texture not handled"));
+        let (bw, bh, bpb) = tiling::block_info(f.format).ok_or_else(|| format!("texture {obj:#x}: unknown texel size of format {}", f.format))?;
+        let volume = f.dimension == 2;
+        let (wb, hb, d) = (f.width.div_ceil(bw), f.height.div_ceil(bh), if volume { f.depth } else { 1 });
+        let out_len = wb as usize * hb as usize * d as usize * bpb as usize;
+        if out_len > (RING_SIZE / 2) {
+            return Err(format!("texture {obj:#x}: {}x{}x{} format {} (pitch {}, dimension {}) is implausible, not uploaded", f.width, f.height, d, f.format, f.pitch, f.dimension));
         }
-        let (w, h) = (f.width as usize, f.height as usize);
-        let pitch = (f.pitch as usize).max(w);
+        if volume && f.tiled {
+            return Err(format!("texture {obj:#x}: tiled 3D texture ({}x{}x{}) not handled", f.width, f.height, d));
+        }
+        let pitch_b = (f.pitch / bw).max(wb);
+        let slice_rows = hb.next_multiple_of(32);
+        let src_len = if f.tiled {
+            tiling::tiled_size(wb, hb, bpb)
+        } else {
+            (((d as usize - 1) * slice_rows as usize + hb as usize - 1) * pitch_b as usize + wb as usize) * bpb as usize
+        };
         // D3D stores the guest address of the data (a physical view) in the base field.
         let addr = if f.base >= 0xA000_0000 { f.base } else { mem::physical_to_view(f.base, 0) };
-        let src = guest_bytes(addr, pitch * bpp * (h - 1) + w * bpp);
-        let hash = hash_bytes(src) ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52;
+        let src = guest_bytes(addr, src_len);
+        let hash = hash_bytes(src) ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52 ^ u64::from(f.width) << 20 ^ u64::from(f.height) << 8 ^ u64::from(d);
         if self.r.cpu_hash.get(&obj) == Some(&hash) {
             return Ok(());
         }
-        let off = self.ring_alloc(w * h * bpp, 16)?;
-        let dst = self.ring_slice(off, w * h * bpp);
-        for y in 0..h {
-            swap_copy(&mut dst[y * w * bpp..(y + 1) * w * bpp], &src[y * pitch * bpp..y * pitch * bpp + w * bpp], f.endian);
+        // Endianness is a property of the memory words: swap first, then rearrange.
+        let mut words = vec![0u8; src_len];
+        swap_copy(&mut words, src, f.endian);
+        let off = self.ring_alloc(out_len, 16)?;
+        let dst = self.ring_slice(off, out_len);
+        if f.tiled {
+            tiling::untile_2d(&words, dst, wb, hb, bpb);
+        } else {
+            tiling::linear_3d(&words, dst, (wb, hb, d), pitch_b, slice_rows, bpb);
         }
         self.end_rendering();
         self.transition(obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let region = vk::BufferImageCopy::default()
             .buffer_offset(off as u64)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(vk::Extent3D { width: w as u32, height: h as u32, depth: 1 });
+            .image_extent(vk::Extent3D { width: f.width, height: f.height, depth: d });
         // SAFETY: recording, image in TRANSFER_DST, region inside the ring.
         unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
         self.r.cpu_hash.insert(obj, hash);
@@ -730,7 +753,7 @@ impl Gpu {
         let m = vk::ComponentMapping { r: swizzle(code[0], C::R), g: swizzle(code[1], C::G), b: swizzle(code[2], C::B), a: swizzle(code[3], C::A) };
         let ci = vk::ImageViewCreateInfo::default()
             .image(img.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(if img.is_volume() { vk::ImageViewType::TYPE_3D } else { vk::ImageViewType::TYPE_2D })
             .format(img.format)
             .components(m)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
@@ -742,7 +765,7 @@ impl Gpu {
 
     fn sampler(&mut self, f: &TextureFetch) -> Result<vk::Sampler, String> {
         let flt = |x: Filter| if x == Filter::Point { 0 } else { 1 };
-        let key = (flt(f.mag), flt(f.min), f.clamp[0] as u32, f.clamp[1] as u32);
+        let key = (flt(f.mag), flt(f.min), f.clamp[0] as u32, f.clamp[1] as u32, f.clamp[2] as u32);
         if let Some(s) = self.r.samplers.get(&key) {
             return Ok(*s);
         }
@@ -753,7 +776,7 @@ impl Gpu {
             .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
             .address_mode_u(address_mode(f.clamp[0]))
             .address_mode_v(address_mode(f.clamp[1]))
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(address_mode(f.clamp[2]))
             .max_lod(0.0);
         // SAFETY: valid device.
         let s = unsafe { self.device.create_sampler(&ci, None) }.map_err(vkerr)?;
@@ -1028,9 +1051,12 @@ impl Gpu {
         for s in &samplers {
             let slot = s.fetch_constant;
             let obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            // A shader declaring a 3D texture needs a volume view, and a 2D one a plane: a mismatch gets the fallback.
+            let want_volume = s.dimension == "D3";
             let dummy = |me: &mut Gpu| -> Result<Bound, String> {
-                let view = me.sample_view(DUMMY, None)?;
-                me.transition(DUMMY, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                let key = if want_volume { DUMMY_3D } else { DUMMY };
+                let view = me.sample_view(key, None)?;
+                me.transition(key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 Ok(Bound { slot, view, sampler: me.r.default_sampler })
             };
             if obj == 0 {
@@ -1038,16 +1064,25 @@ impl Gpu {
                 continue;
             }
             let fc = decode::read_fetch_constant(dev, slot);
+            if std::env::var_os("WN_TEX_LOG").is_some() {
+                let h = decode::read_texture_header(obj);
+                eprintln!("[tex] slot {slot} obj {obj:#x} dim {} {}x{}x{} fmt {} tiled {} pitch {} base {:#x} mipbase {:#x} packed {} fcdim {} fcsize {}x{}x{}", h.dimension, h.width, h.height, h.depth, h.format, h.tiled, h.pitch, h.base, h.mip_base, h.packed_mips, fc.dimension, fc.width, fc.height, fc.depth);
+            }
             if let Err(e) = self.texture_image(obj) {
                 crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
                 bound.push(dummy(self)?);
                 continue;
             }
-            let (tiled, resolved) = {
+            let (is_volume, resolved) = {
                 let i = &self.images[&obj];
-                (matches!(i.kind, Kind::Texture { tiled: true, .. }), i.resolved)
+                (i.is_volume(), i.resolved)
             };
-            if !tiled && !resolved {
+            if is_volume != want_volume {
+                crate::native::warn_once(&format!("texture {obj:#x} is {} but the shader samples a {} (slot {slot})", if is_volume { "3D" } else { "2D" }, if want_volume { "3D texture" } else { "2D texture" }));
+                bound.push(dummy(self)?);
+                continue;
+            }
+            if !resolved {
                 let hdr = decode::read_texture_header(obj);
                 if let Err(e) = self.upload_cpu_texture(obj, &hdr) {
                     crate::native::warn_once(&e);
@@ -1055,7 +1090,7 @@ impl Gpu {
             }
             self.end_rendering_if_layout_differs(obj, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             self.transition(obj, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            let use_swz = !tiled && !self.images[&obj].resolved;
+            let use_swz = !self.images[&obj].resolved;
             let view = self.sample_view(obj, use_swz.then_some(fc.swizzle))?;
             let sampler = self.sampler(&fc)?;
             bound.push(Bound { slot, view, sampler });

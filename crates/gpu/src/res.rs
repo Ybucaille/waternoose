@@ -12,7 +12,8 @@ use ash::vk;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A texture: `tiled` is the Xenos layout of its guest data, `format` the `TextureFormat` code.
-    Texture { tiled: bool, format: u32 },
+    /// `volume` is a 3D texture (its image is `TYPE_3D`, `depth` slices deep).
+    Texture { tiled: bool, format: u32, volume: bool },
     Colour { samples: u32 },
     Depth { samples: u32 },
 }
@@ -29,6 +30,8 @@ pub struct GpuImage {
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
+    /// Slices of a volume texture, 1 otherwise.
+    pub depth: u32,
     pub format: vk::Format,
     pub kind: Kind,
     /// Samples per pixel actually used (the header's count, or 1 when the device lacks it or `WN_NO_MSAA` is set).
@@ -49,8 +52,12 @@ impl GpuImage {
         }
     }
 
-    fn matches(&self, w: u32, h: u32, f: vk::Format, k: Kind) -> bool {
-        (self.width, self.height, self.format, self.kind) == (w, h, f, k)
+    fn matches(&self, (w, h, d): (u32, u32, u32), f: vk::Format, k: Kind) -> bool {
+        (self.width, self.height, self.depth, self.format, self.kind) == (w, h, d, f, k)
+    }
+
+    pub fn is_volume(&self) -> bool {
+        matches!(self.kind, Kind::Texture { volume: true, .. })
     }
 }
 
@@ -146,7 +153,11 @@ impl Gpu {
     pub fn texture_image(&mut self, obj: u32) -> Result<&GpuImage, String> {
         let f: TextureFetch = decode::read_texture_header(obj);
         let fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
-        self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format })
+        match f.dimension {
+            2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true }),
+            3 => Err(format!("texture {obj:#x}: cube textures are not handled ({}x{} format {})", f.width, f.height, f.format)),
+            _ => self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false }),
+        }
     }
 
     /// The image of the surface object at `obj` (`CreateRenderTarget`), colour or depth-stencil.
@@ -187,15 +198,23 @@ impl Gpu {
     }
 
     pub(crate) fn ensure_image(&mut self, obj: u32, w: u32, h: u32, format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
-        if self.images.get(&obj).is_some_and(|i| i.matches(w, h, format, kind)) {
+        self.ensure_image_3d(obj, (w, h, 1), format, kind)
+    }
+
+    pub(crate) fn ensure_image_3d(&mut self, obj: u32, size: (u32, u32, u32), format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
+        let (w, h, d) = size;
+        if self.images.get(&obj).is_some_and(|i| i.matches(size, format, kind)) {
             return Ok(&self.images[&obj]);
         }
         if let Some(old) = self.images.remove(&obj) {
             if std::env::var_os("WN_GPU_IMGLOG").is_some() { eprintln!("[gpu] image {obj:#x} recreated: old {}x{} {:?} {:?} -> {w}x{h} {format:?} {kind:?}", old.width, old.height, old.format, old.kind); }
             // The old image may still be referenced by recorded work: freed after the frame's fence.
             self.garbage.push(old);
+            // Its contents are gone: the next upload must not be skipped as unchanged.
+            self.r.cpu_hash.remove(&obj);
         }
         let depth = matches!(kind, Kind::Depth { .. });
+        let volume = matches!(kind, Kind::Texture { volume: true, .. });
         let samples = match kind {
             Kind::Colour { samples } | Kind::Depth { samples } => self.supported_samples(samples),
             Kind::Texture { .. } => 1,
@@ -203,7 +222,7 @@ impl Gpu {
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         if depth {
             usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        } else if !is_compressed(format) {
+        } else if !is_compressed(format) && !volume {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
         let aspect = if depth { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::COLOR };
@@ -214,9 +233,9 @@ impl Gpu {
                 .device
                 .create_image(
                     &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
+                        .image_type(if volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                         .format(format)
-                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .extent(vk::Extent3D { width: w, height: h, depth: d })
                         .mip_levels(1)
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::from_raw(samples))
@@ -234,13 +253,13 @@ impl Gpu {
             let view = self
                 .device
                 .create_image_view(
-                    &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(if volume { vk::ImageViewType::TYPE_3D } else { vk::ImageViewType::TYPE_2D }).format(format).subresource_range(
                         vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
                     ),
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, format, kind, samples }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, depth: d, format, kind, samples }
         };
         self.images.insert(obj, img);
         Ok(&self.images[&obj])
