@@ -25,13 +25,21 @@ Facts below come from `dumpcheck`, `recomp-cli --report` and `sigs` on `default.
 - **Disc files.** Dunia 2 archives: `*.fat` (index) + `*.dat` (data) pairs (`common`, `startup`, `ige`, `shadersobj`,
   `sound`, `sound_<language>`, `worlds/…` 4.3 GB), `UplayBrowser.xex` + `.dat`, `UplayMedia`, `AvatarAssetPack`, `nxeart`.
   The game reads them through `Nt*File` on its `game:` device (*inferred*: the usual XDK layout).
-- **Direct3D.** XDK newer than 17559, yet `sigs` against the boot animation matches 57 of 62 entries (level 0) and both
-  device slots (`VdGlobalDevice` `0x82000914`, `VdGlobalXamDevice` `0x82000918`). Not matched: `SetPixelShaderConstantF`,
-  `CreatePixelShader`, `CreateVertexShader`, `DrawVerticesUP` (missing) and `SetRenderTarget` (5 692 candidates).
-- **Shaders.** Dunia keeps its compiled shaders in `shadersobj*.dat` (*inferred* from the names), not in the XEX, so the
-  offline pass of `tools/run/src/shaders.rs` (which scans the image) finds few or none. Translating GPU microcode when the
-  game creates a shader, with a disk cache, is allowed: the rule against JIT is about CPU code.
-
+- **Direct3D.** XDK newer than 17559, yet `sigs` against the boot animation matches 59 of 62 entries and both device
+  slots (`VdGlobalDevice` `0x82000914`, `VdGlobalXamDevice` `0x82000918`). `SetRenderTarget` (`0x83662730`) is a lone
+  `b SetRenderTarget_internal`, told apart by its callee; `SetPixelShaderConstantF` (`0x8365DF38`) by cutting the
+  reference body at its first `blr`. Truly absent: `CreatePixelShader`, `CreateVertexShader` and `DrawVerticesUP` are
+  inlined in the game (its callers build the object and call the helpers `0x8365E980`/`0x8365E9C0`; `DrawVerticesUP`
+  is `BeginVertices` plus a copy at the call site). The D3D shims are on in the game role.
+- **Shader objects (21173).** `Set{Pixel,Vertex}Shader` receive an object with type word at +0 (`7` pixel, `6` vertex)
+  and no container to find in the game's data: the microcode is copied to GPU memory, pointer at +0x18 (pixel) or +0x20
+  (vertex). A pixel object keeps its container's header, state and info blocks (no constant table) from +0x28, which
+  give the literal and code sizes; a vertex object keeps nothing (code length from its control flow, info block empty).
+  The state block holds PM4 words the runtime patches at bind time (do not hash it). `crates/gpu` reads the object when
+  it is bound and translates at run time (cache `<shader dir>/rt/`).
+- **Shaders.** Dunia builds its shaders from its data files, not the XEX (the offline pass finds none). Run-time
+  translation works for most pixel shaders; open: vertex shaders without position export (literals or info needed,
+  *to check*), scalar `setp_*` opcodes and depth export are `unsupported` in `crates/xenos`.
 ## 2. Running it
 
 - **Build.** `default.so` is 3.4 times dash: split the C into enough files, at most 2 clang jobs, `free -g` first (14 GB
