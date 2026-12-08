@@ -2,6 +2,8 @@
 //! kernel, played through PulseAudio/PipeWire on a writer thread (so the guest's audio thread never blocks
 //! on the sound server). With `mute`, or no sound server, frames are counted and dropped.
 //!
+//! Frames of the several render drivers are summed per period (`DriverMixer`).
+//!
 //! Environment: `WN_AUDIO_STATS=1` logs frames submitted and the peak level once per second;
 //! `WN_XAUDIO_WAV=<path>` records the stream (16-bit stereo) to a WAV file, patched once per second.
 
@@ -30,6 +32,60 @@ pub fn start() {
         let _ = std::thread::Builder::new().name("xaudio-out".into()).spawn(move || writer(rx));
         Mutex::new(tx)
     });
+}
+
+/// Several render drivers (clients of the guest's XAudio engine) each submit their own frame every period;
+/// the console's mixer plays them together, so their frames are summed (not played one after the other).
+#[derive(Default)]
+pub struct DriverMixer {
+    queues: Vec<(u32, std::collections::VecDeque<Vec<f32>>)>,
+}
+
+impl DriverMixer {
+    /// A queue longer than this means the other drivers have stopped: play without waiting for them.
+    const LAG: usize = 4;
+    const MAX: usize = 16;
+
+    /// Queues one interleaved stereo frame of `driver`; returns the summed frames now complete.
+    pub fn push(&mut self, driver: u32, frame: Vec<f32>) -> Vec<Vec<f32>> {
+        let i = self.queues.iter().position(|q| q.0 == driver).unwrap_or_else(|| {
+            self.queues.push((driver, Default::default()));
+            self.queues.len() - 1
+        });
+        let q = &mut self.queues[i].1;
+        q.push_back(frame);
+        if q.len() > Self::MAX {
+            q.pop_front();
+        }
+        let mut out = Vec::new();
+        loop {
+            let ready = self.queues.iter().filter(|q| !q.1.is_empty()).count();
+            let lagging = self.queues.iter().any(|q| q.1.len() > Self::LAG);
+            if ready == 0 || (ready < self.queues.len() && !lagging) {
+                return out;
+            }
+            let mut sum: Vec<f32> = Vec::new();
+            for q in self.queues.iter_mut().filter_map(|q| q.1.pop_front()) {
+                if sum.len() < q.len() {
+                    sum.resize(q.len(), 0.0);
+                }
+                for (a, b) in sum.iter_mut().zip(&q) {
+                    *a = (*a + b).clamp(-1.0, 1.0);
+                }
+            }
+            out.push(sum);
+        }
+    }
+}
+
+static MIXER: Mutex<Option<DriverMixer>> = Mutex::new(None);
+
+/// Queues one stereo frame of render driver `driver`, mixed with the other drivers' frames.
+pub fn submit_driver(driver: u32, samples: Vec<f32>) {
+    let done = MIXER.lock().unwrap().get_or_insert_with(Default::default).push(driver, samples);
+    for f in done {
+        submit_stereo(f);
+    }
 }
 
 /// Queues interleaved stereo samples; dropped when the writer is more than ~250 ms behind.
@@ -176,6 +232,22 @@ fn open() -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drivers_are_summed_not_interleaved() {
+        let mut m = DriverMixer::default();
+        // A lone driver plays at once; once a second one is known, frames wait for their peer and are summed.
+        assert_eq!(m.push(1, vec![0.25, 0.5]).len(), 1);
+        assert!(m.push(2, vec![0.25, 0.0]).is_empty());
+        assert_eq!(m.push(1, vec![0.0, 0.0]).len(), 1);
+        assert!(m.push(1, vec![0.1]).is_empty());
+        let out = m.push(2, vec![0.2]);
+        assert_eq!(out.len(), 1);
+        assert!((out[0][0] - 0.3).abs() < 1e-6);
+        // If one driver goes silent, the other is not held back for ever.
+        let played: usize = (0..8).map(|_| m.push(1, vec![0.1]).len()).sum();
+        assert!(played >= 4);
+    }
 
     #[test]
     fn downmix_centre_goes_to_both() {

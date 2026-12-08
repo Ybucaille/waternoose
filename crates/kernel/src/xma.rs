@@ -5,6 +5,9 @@
 //! A host thread polls those registers, decodes the packets of the enabled contexts with libavcodec's
 //! `xma2` decoder and writes big-endian 16-bit PCM into each context's output ring.
 //!
+//! Diagnostic: `WN_XMA_WAV=<dir>` appends what `drain` writes to the rings of each context to
+//! `<dir>/ctx<id>_<hz>_<channels>.raw` (signed 16-bit little-endian, interleaved; `ffmpeg -f s16le -ar <hz> -ac <n>`).
+//!
 //! The context layout follows what the open source Xenia emulator documents (reimplemented here).
 //! Granularity is a packet: the input read offset advances by whole packets, and a loop restarts at the
 //! packet holding the loop start (the sub-packet frame position is not honoured).
@@ -283,12 +286,17 @@ fn drain(addr: u32, c: &Context, s: &mut Slot) {
         return;
     }
     let (mut w, r) = (c.out_write(), c.out_read());
+    if trace() {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        eprintln!("[xma] t={}ms drain r={r} w={w} pending={}", T0.get_or_init(std::time::Instant::now).elapsed().as_millis(), s.pending.len());
+    }
     let ring = mem::physical_to_view(c.0[7], 0);
     let mut done = 0usize;
     while s.pending.len() - done >= BLOCK as usize && (w + 1) % blocks != r {
         let dst = mem::ptr(ring + w * BLOCK);
         // SAFETY: the ring is the guest's output buffer of `blocks * 256` bytes.
         unsafe { std::ptr::copy_nonoverlapping(s.pending[done..].as_ptr(), dst, BLOCK as usize) };
+        dump(addr, c, &s.pending[done..done + BLOCK as usize]);
         done += BLOCK as usize;
         w = (w + 1) % blocks;
     }
@@ -298,6 +306,17 @@ fn drain(addr: u32, c: &Context, s: &mut Slot) {
         if trace() {
             eprintln!("[xma] {addr:#x}: {} bytes to the ring, write offset {w}", done);
         }
+    }
+}
+
+fn dump(addr: u32, c: &Context, be: &[u8]) {
+    use std::io::Write;
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("WN_XMA_WAV").map(Into::into)) else { return };
+    let le: Vec<u8> = be.chunks(2).flat_map(|p| [p[1], p[0]]).collect();
+    let name = format!("ctx{addr:x}_{}_{}.raw", c.hz(), c.is_stereo() + 1);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)) {
+        let _ = f.write_all(&le);
     }
 }
 

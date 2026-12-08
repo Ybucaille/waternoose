@@ -135,13 +135,13 @@ const FRAME_CHANNELS: usize = 6;
 
 /// `XAudioSubmitRenderDriverFrame(driver, frame)`: `frame` points to 6 channels (planar: FL FR C LFE BL BR) of
 /// 256 big-endian `f32` samples each; downmixed to stereo and handed to the host output.
-fn audio_submit(_driver: u32, frame: u32) {
+fn audio_submit(driver: u32, frame: u32) {
     if frame == 0 {
         return;
     }
     let n = FRAME_SAMPLES * FRAME_CHANNELS;
     let src: Vec<f32> = (0..n as u32).map(|i| f32::from_bits(mem::r32(frame + i * 4))).collect();
-    audio::out::submit_stereo(audio::out::downmix_51(&src));
+    audio::out::submit_driver(driver, audio::out::downmix_51(&src));
 }
 
 fn audio_unregister(driver: u32) {
