@@ -717,7 +717,64 @@ fn query_directory(c: &runtime::PPCContext) -> u32 {
     STATUS_NO_MORE_FILES
 }
 
+/// NtOpenSymbolicLinkObject(handle*, object_attributes*): the handle names a link of the table.
+fn open_link(handle_ptr: u32, oa: u32) -> u32 {
+    let name = object_path(oa);
+    if std::env::var_os("WN_FSTRACE").is_some() {
+        eprintln!("[fs] open link {name:?}");
+    }
+    let Some(full) = with(|fs| fs.links.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(n, _)| n.clone())) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let obj = mem::sys_alloc(0x20, 0x10);
+    sync::init_header(obj, sync::T_NOTIFICATION_EVENT, 1);
+    with(|fs| fs.open.insert(obj, OpenFile { path: full, node: Node::Device, pos: 0, cursor: 0, host: None, listing: None }));
+    let h = new_handle(&mut lock(), obj);
+    mem::w32(handle_ptr, h);
+    STATUS_SUCCESS
+}
+
+/// NtQuerySymbolicLinkObject(handle, ANSI_STRING* target, ULONG* length): the target one link deep.
+fn query_link(handle: u32, out: u32, len_ptr: u32) -> u32 {
+    let Some(obj) = file_of(handle) else { return STATUS_INVALID_HANDLE };
+    let name = with(|fs| fs.open[&obj].path.clone());
+    let Some(target) = with(|fs| fs.links.iter().find(|(n, _)| *n == name).map(|(_, t)| t.clone())) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+    if len_ptr != 0 {
+        mem::w32(len_ptr, target.len() as u32);
+    }
+    if out == 0 || (mem::r16(out + 2) as usize) < target.len() {
+        return 0xC000_0023; // STATUS_BUFFER_TOO_SMALL
+    }
+    mem::write_bytes(mem::r32(out + 4), target.as_bytes());
+    mem::w16(out, target.len() as u16);
+    STATUS_SUCCESS
+}
+
+/// RtlUnicodeStringToAnsiString(ANSI_STRING* dest, UNICODE_STRING* src, BOOLEAN allocate): code points above 0xFF
+/// become `?`.
+fn unicode_to_ansi(dest: u32, src: u32, allocate: bool) -> u32 {
+    let n = (mem::r16(src) / 2) as usize;
+    let buf = mem::r32(src + 4);
+    let bytes: Vec<u8> = (0..n).map(|i| u8::try_from(mem::r16(buf + 2 * i as u32)).unwrap_or(b'?')).collect();
+    if allocate {
+        let p = mem::sys_alloc(n as u32 + 1, 1);
+        mem::w16(dest + 2, n as u16 + 1);
+        mem::w32(dest + 4, p);
+    } else if (mem::r16(dest + 2) as usize) < n {
+        return 0xC000_0023;
+    }
+    mem::write_bytes(mem::r32(dest + 4), &bytes);
+    mem::w16(dest, n as u16);
+    if (mem::r16(dest + 2) as usize) > n {
+        mem::w8(mem::r32(dest + 4) + n as u32, 0);
+    }
+    STATUS_SUCCESS
+}
+
 crate::exports! { EXPORTS;
+    0x00e0, xboxkrnl_00e0, "NtOpenSymbolicLinkObject", |c| { let r = open_link(c.arg(3), c.arg(4)); c.ret(r) };
+    0x00ec, xboxkrnl_00ec, "NtQuerySymbolicLinkObject", |c| { let r = query_link(c.arg(3), c.arg(4), c.arg(5)); c.ret(r) };
+    0x0142, xboxkrnl_0142, "RtlUnicodeStringToAnsiString", |c| { let r = unicode_to_ansi(c.arg(3), c.arg(4), c.arg(5) & 0xff != 0); c.ret(r) };
     0x00d2, xboxkrnl_00d2, "NtCreateFile", |c| {
         // handle*, access, object_attributes*, iosb*, allocation*, attributes, share, disposition, options
         let r = open_file(c.arg(3), c.arg(5), c.arg(6), c.arg(10), c.arg(11));
