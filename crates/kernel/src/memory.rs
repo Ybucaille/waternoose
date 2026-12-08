@@ -108,7 +108,7 @@ fn allocate_virtual_inner(base_ptr: u32, size_ptr: u32, alloc_type: u32, protect
         };
     }
     let size = size.div_ceil(page_size) * page_size;
-    match mem::vmem_alloc(0, size, 0x10000.max(page_size)) {
+    match mem::vmem_alloc_pages(0, size, 0x10000.max(page_size), page_size >= 0x10000) {
         Some(a) => insert(&mut r, a, size, page_size, commit.then_some(prot), base_ptr, size_ptr),
         None => STATUS_NO_MEMORY,
     }
@@ -297,6 +297,15 @@ mod tests {
         assert_eq!(free_virtual(p, p + 4, MEM_RELEASE), 0);
         assert_eq!(query_virtual(base, q), 0);
         assert_eq!(mem::r32(q + 16), MEM_FREE);
+    }
+
+    #[test]
+    fn large_page_reservations_live_in_the_64k_heap() {
+        mem::init().unwrap();
+        let (_, small, _) = call_alloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT);
+        let (_, large, _) = call_alloc(0, 0x1000, MEM_RESERVE | MEM_COMMIT | X_MEM_LARGE_PAGES);
+        assert!((0x1000_0000..0x4000_0000).contains(&small), "{small:#x}");
+        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large % 0x10000 == 0, "{large:#x}");
     }
 
     fn call_alloc(base: u32, size: u32, ty: u32) -> (u32, u32, u32) {

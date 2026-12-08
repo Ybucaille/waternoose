@@ -19,14 +19,17 @@ pub const MMIO_WINDOWS: [(u32, u32); 2] = [(0x7FC8_0000, 0x8_0000), (0x7FEA_0000
 
 /// Kernel structures (PCRs, thread objects, variables) live here.
 const SYS_RANGE: (u32, u32) = (0x0001_0000, 0x0FFF_0000);
-/// Guest virtual allocations and stacks.
-const VMEM_RANGE: (u32, u32) = (0x1000_0000, 0x6000_0000);
+/// Guest virtual allocations and stacks with 4 KiB pages (Xenia's `v00000000` heap, below `0x4000_0000`).
+const VMEM_RANGE: (u32, u32) = (0x1000_0000, 0x4000_0000);
+/// Guest virtual allocations with 64 KiB pages (`v40000000`): a title tells the two heaps apart by address.
+const VMEM64_RANGE: (u32, u32) = (0x4000_0000, 0x7C00_0000);
 /// Physical pages (offsets in the memfd). The first 64 KiB stay unused.
 const PHYS_RANGE: (u32, u32) = (0x0001_0000, (PHYS_SIZE as u32) - 0x0001_0000);
 
 struct Allocators {
     sys: RangeAlloc,
     vmem: RangeAlloc,
+    vmem64: RangeAlloc,
     phys: RangeAlloc,
 }
 
@@ -44,6 +47,7 @@ pub fn init() -> Result<(), String> {
         Mutex::new(Allocators {
             sys: RangeAlloc::new(SYS_RANGE.0, SYS_RANGE.1 - SYS_RANGE.0),
             vmem: RangeAlloc::new(VMEM_RANGE.0, VMEM_RANGE.1 - VMEM_RANGE.0),
+            vmem64: RangeAlloc::new(VMEM64_RANGE.0, VMEM64_RANGE.1 - VMEM64_RANGE.0),
             phys: RangeAlloc::new(PHYS_RANGE.0, PHYS_RANGE.1),
         })
     });
@@ -179,15 +183,23 @@ pub fn sys_alloc(size: u32, align: u32) -> u32 {
     a
 }
 
-/// Guest virtual allocation: `at = 0` picks an address. Returns the base.
+/// Guest virtual allocation from the 4 KiB-page heap: `at = 0` picks an address. Returns the base.
 pub fn vmem_alloc(at: u32, size: u32, align: u32) -> Option<u32> {
+    vmem_alloc_pages(at, size, align, false)
+}
+
+/// As [`vmem_alloc`]; `large` picks the 64 KiB-page heap (addresses from `0x4000_0000`). A fixed `at`
+/// selects the heap it lies in.
+pub fn vmem_alloc_pages(at: u32, size: u32, align: u32, large: bool) -> Option<u32> {
     let size = (size + PAGE - 1) & !(PAGE - 1);
     let a = {
         let mut g = allocs();
         if at != 0 {
-            g.vmem.alloc_at(at, size).then_some(at)?
+            let heap = if at >= VMEM64_RANGE.0 { &mut g.vmem64 } else { &mut g.vmem };
+            heap.alloc_at(at, size).then_some(at)?
         } else {
-            g.vmem.alloc(size, align.max(0x10000))?
+            let heap = if large { &mut g.vmem64 } else { &mut g.vmem };
+            heap.alloc(size, align.max(0x10000))?
         }
     };
     commit(a, size);
@@ -197,12 +209,13 @@ pub fn vmem_alloc(at: u32, size: u32, align: u32) -> Option<u32> {
 pub fn vmem_free(at: u32, size: u32) {
     let size = (size + PAGE - 1) & !(PAGE - 1);
     decommit(at, size);
-    allocs().vmem.free(at, size);
+    let mut g = allocs();
+    if at >= VMEM64_RANGE.0 { g.vmem64.free(at, size) } else { g.vmem.free(at, size) }
 }
 
 /// True when `ea` lies in a range handed out by [`vmem_alloc`] (approximation: inside the range).
 pub fn in_vmem(ea: u32) -> bool {
-    (VMEM_RANGE.0..VMEM_RANGE.1).contains(&ea)
+    (VMEM_RANGE.0..VMEM64_RANGE.1).contains(&ea)
 }
 
 /// Allocates physical memory; returns `(physical offset)`. The caller picks a view.
@@ -266,6 +279,19 @@ mod tests {
         assert_eq!(physical_address(PHYS_VIEWS[1] + p), p);
         phys_free(p, 0x1000);
         assert_eq!(r32(PHYS_VIEWS[0] + p), 0);
+    }
+
+    #[test]
+    fn large_pages_come_from_the_64k_heap() {
+        init().unwrap();
+        let small = vmem_alloc(0, 0x2000, 0x1000).unwrap();
+        let large = vmem_alloc_pages(0, 0x20000, 0x10000, true).unwrap();
+        assert!((0x1000_0000..0x4000_0000).contains(&small));
+        assert!((0x4000_0000..0x7C00_0000).contains(&large) && large % 0x10000 == 0);
+        vmem_free(small, 0x2000);
+        vmem_free(large, 0x20000);
+        assert_eq!(vmem_alloc_pages(large, 0x20000, 0x10000, false), Some(large));
+        vmem_free(large, 0x20000);
     }
 
     #[test]
