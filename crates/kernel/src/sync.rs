@@ -174,18 +174,35 @@ fn describe(a: u32) -> String {
 }
 
 /// Threads blocked in a kernel wait: `(thread name, objects, since)`.
-type Waiter = (String, Vec<u32>, Instant, u32);
+type Waiter = (String, Vec<u32>, Instant, u32, u32);
 
 static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// Guest return address of the kernel wait the thread is entering (for the wait report).
     static WAIT_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Guest stack pointer at that wait (for the call chain in the wait report).
+    static WAIT_SP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Records the guest call site of the wait the current thread is about to start.
-pub fn set_wait_site(lr: u32) {
+pub fn set_wait_site(lr: u32, sp: u32) {
     WAIT_SITE.set(lr);
+    WAIT_SP.set(sp);
+}
+
+/// Guest call chain (return addresses, innermost first) from stack pointer `sp`, following the back chain.
+pub fn guest_call_chain(mut sp: u32, depth: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for _ in 0..depth {
+        let bc = runtime::mem::r32(sp);
+        if bc <= sp || bc == 0 {
+            break;
+        }
+        out.push(runtime::mem::r32(bc.wrapping_sub(8)));
+        sp = bc;
+    }
+    out
 }
 
 /// Number of threads blocked in a kernel wait or sleeping (guest threads at rest).
@@ -213,10 +230,14 @@ pub fn wait_for_quiet(calm: Duration, limit: Duration) -> bool {
 pub fn wait_report() -> String {
     let w = WAITERS.lock().unwrap();
     let mut s = format!("[kernel] {} thread(s) blocked in a kernel wait\n", w.len());
-    for (name, objs, since, site) in w.iter() {
+    for (name, objs, since, site, sp) in w.iter() {
         let list: Vec<String> = objs.iter().map(|&o| describe(o)).collect();
         let on = if list.is_empty() { "a sleep".to_string() } else { list.join(" | ") };
         s.push_str(&format!("  {name} for {:.1} s at {} on {on}\n", since.elapsed().as_secs_f64(), crate::modules::describe_address(*site)));
+        if std::env::var_os("WN_WAIT_STACK").is_some() {
+            let chain: Vec<String> = guest_call_chain(*sp, 8).into_iter().map(crate::modules::describe_address).collect();
+            s.push_str(&format!("      stack: {}\n", chain.join(" ")));
+        }
     }
     s
 }
@@ -225,7 +246,7 @@ pub struct WaitMark;
 impl WaitMark {
     pub fn new(objs: &[u32]) -> WaitMark {
         let name = std::thread::current().name().unwrap_or("?").to_string();
-        WAITERS.lock().unwrap().push((name, objs.to_vec(), Instant::now(), WAIT_SITE.get()));
+        WAITERS.lock().unwrap().push((name, objs.to_vec(), Instant::now(), WAIT_SITE.get(), WAIT_SP.get()));
         WaitMark
     }
 }
@@ -471,11 +492,11 @@ crate::exports! { EXPORTS;
         c.ret(STATUS_SUCCESS);
     };
     0x00b0, xboxkrnl_00b0, "KeWaitForSingleObject", |c| {
-        set_wait_site(c.lr as u32);
+        set_wait_site(c.lr as u32, c.r[1] as u32);
         wait_for_export(c, &[c.arg(3)], false, read_timeout(c.arg(7)), c.arg(6) != 0);
     };
     0x00fd, xboxkrnl_00fd, "NtWaitForSingleObjectEx", |c| {
-        set_wait_site(c.lr as u32);
+        set_wait_site(c.lr as u32, c.r[1] as u32);
         let obj = resolve(&lock(), c.arg(3));
         match obj {
             Some(o) => wait_for_export(c, &[o], false, read_timeout(c.arg(6)), c.arg(5) != 0),
@@ -484,7 +505,7 @@ crate::exports! { EXPORTS;
     };
     // NtWaitForMultipleObjectsEx(count, handles*, wait_type (0 all, 1 any), mode, alertable, timeout*)
     0x00fe, xboxkrnl_00fe, "NtWaitForMultipleObjectsEx", |c| {
-        set_wait_site(c.lr as u32);
+        set_wait_site(c.lr as u32, c.r[1] as u32);
         let n = c.arg(3) as usize;
         let g = lock();
         let objs: Option<Vec<u32>> = (0..n).map(|i| resolve(&g, mem::r32(c.arg(4) + 4 * i as u32))).collect();
@@ -495,7 +516,7 @@ crate::exports! { EXPORTS;
         }
     };
     0x00af, xboxkrnl_00af, "KeWaitForMultipleObjects", |c| {
-        set_wait_site(c.lr as u32);
+        set_wait_site(c.lr as u32, c.r[1] as u32);
         let n = c.arg(3) as usize;
         let objs: Vec<u32> = (0..n).map(|i| mem::r32(c.arg(4) + 4 * i as u32)).collect();
         wait_for_export(c, &objs, c.arg(5) == 0, read_timeout(c.arg(9)), c.arg(8) != 0);

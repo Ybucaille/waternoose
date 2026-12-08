@@ -24,6 +24,21 @@ pub fn tracing() -> bool {
 pub fn trace_call(name: &str, c: &runtime::PPCContext) {
     let t = std::thread::current();
     eprintln!("[k {}] {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) lr={:#x}", t.name().unwrap_or("?"), c.r[3] as u32, c.r[4] as u32, c.r[5] as u32, c.r[6] as u32, c.r[7] as u32, c.r[8] as u32, c.r[9] as u32, c.lr as u32);
+    if matches!(name, "NtSetEvent" | "NtWaitForSingleObjectEx" | "NtResetEvent" | "NtPulseEvent" | "NtClearEvent") {
+        let obj = crate::sync::resolve(&crate::sync::lock(), c.r[3] as u32);
+        eprintln!("[k {}] H {name} {:#x} = {:#x}", t.name().unwrap_or("?"), c.r[3] as u32, obj.unwrap_or(0));
+    }
+    if name.contains("Wait") && std::env::var_os("WN_KTRACE_STACK").is_some() {
+        let mut sp = c.r[1] as u32;
+        let mut chain = String::new();
+        for _ in 0..8 {
+            let bc = runtime::mem::r32(sp);
+            if bc <= sp || bc == 0 { break; }
+            chain.push_str(&format!(" {}", crate::modules::describe_address(runtime::mem::r32(bc.wrapping_sub(8)))));
+            sp = bc;
+        }
+        eprintln!("[k {}]   stack:{chain}", t.name().unwrap_or("?"));
+    }
 }
 
 pub fn trace_ret(name: &str, c: &runtime::PPCContext) {
