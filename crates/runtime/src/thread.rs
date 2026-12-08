@@ -60,6 +60,31 @@ thread_local! {
     static CURRENT: RefCell<Option<Blocks>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static CTX: std::cell::Cell<*const PPCContext> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Records the calling thread's guest context so the fault handler can print its registers.
+pub fn set_context(c: &PPCContext) {
+    CTX.with(|p| p.set(c));
+}
+
+/// One-line dump of the calling thread's guest registers (best effort, read from a signal handler).
+pub fn register_dump() -> Option<String> {
+    let p = CTX.with(|p| p.get());
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is the live context of this thread (set at thread start; the context outlives it).
+    let c = unsafe { &*p };
+    let mut s = format!("r1={:#x}", c.r[1]);
+    for i in 3..=10 {
+        s += &format!(" r{i}={:#x}", c.r[i]);
+    }
+    s += &format!(" lr={:#x} ctr={:#x}", c.lr, c.ctr);
+    Some(s)
+}
+
 /// The blocks of the calling guest thread.
 pub fn current() -> Option<Blocks> {
     CURRENT.with(|c| *c.borrow())
@@ -133,6 +158,7 @@ where
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
         TIDS.lock().unwrap().push((tid, std::thread::current().name().unwrap_or("?").to_string()));
         let mut ctx = make_context(&b);
+        set_context(&ctx);
         f(&mut ctx);
     })
 }

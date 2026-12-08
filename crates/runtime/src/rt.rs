@@ -140,6 +140,9 @@ extern "C" fn on_segv(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut 
     let guest = addr.wrapping_sub(mem::GUEST_BASE);
     let cur = thread::current();
     backtrace();
+    if let Some(regs) = thread::register_dump() {
+        eprintln!("    guest registers: {regs}");
+    }
     if guest < mem::RESERVATION {
         fatal(&format!("access fault at guest address {guest:#010x} (host {addr:#x}); thread blocks {cur:x?}"));
     }
