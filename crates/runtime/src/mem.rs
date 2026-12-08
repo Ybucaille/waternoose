@@ -211,6 +211,12 @@ pub fn phys_alloc(size: u32, align: u32) -> Option<u32> {
     allocs().phys.alloc(size, align.max(PAGE))
 }
 
+/// As [`phys_alloc`], with the physical address in `[min, max]` (inclusive).
+pub fn phys_alloc_between(size: u32, align: u32, min: u32, max: u32) -> Option<u32> {
+    let size = (size + PAGE - 1) & !(PAGE - 1);
+    allocs().phys.alloc_between(size, align.max(PAGE), min, max)
+}
+
 pub fn phys_free(phys: u32, size: u32) {
     let size = (size + PAGE - 1) & !(PAGE - 1);
     unsafe { std::ptr::write_bytes(ptr(PHYS_VIEWS[0] + phys), 0, size as usize) };

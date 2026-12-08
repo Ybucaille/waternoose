@@ -16,11 +16,17 @@ impl RangeAlloc {
 
     /// Allocates `size` bytes aligned to `align` (a power of two).
     pub fn alloc(&mut self, size: u32, align: u32) -> Option<u32> {
+        self.alloc_between(size, align, 0, u32::MAX)
+    }
+
+    /// As [`alloc`](Self::alloc), inside `[min, max]` (inclusive): the first fitting place.
+    pub fn alloc_between(&mut self, size: u32, align: u32, min: u32, max: u32) -> Option<u32> {
         let (size, align) = (size.max(1), align.max(1));
         let hit = self.free.iter().find_map(|(&s, &len)| {
-            let a = (s + align - 1) & !(align - 1);
-            let pad = a - s;
-            (len >= pad && len - pad >= size).then_some((s, len, a))
+            let a = ((s.max(min) as u64 + align as u64 - 1) & !(align as u64 - 1)) as u32;
+            let (pad, end) = (a.wrapping_sub(s), a as u64 + size as u64);
+            (a >= s && (a as u64) < s as u64 + len as u64 && end <= s as u64 + len as u64 && end - 1 <= max as u64 && len >= pad)
+                .then_some((s, len, a))
         })?;
         let (s, len, a) = hit;
         self.free.remove(&s);
@@ -78,6 +84,15 @@ impl RangeAlloc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alloc_inside_a_window() {
+        let mut a = RangeAlloc::new(0x1000, 0x100000);
+        assert_eq!(a.alloc_between(0x2000, 0x1000, 0x8000, 0xbfff), Some(0x8000));
+        assert_eq!(a.alloc_between(0x2000, 0x1000, 0x8000, 0xbfff), Some(0xa000));
+        assert_eq!(a.alloc_between(0x1000, 0x1000, 0x8000, 0xbfff), None);
+        assert_eq!(a.alloc_between(0x1000, 0x1000, 0x20000, 0xffff_ffff), Some(0x20000));
+    }
 
     #[test]
     fn alloc_align_free_merge() {

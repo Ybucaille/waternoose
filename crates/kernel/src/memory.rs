@@ -230,6 +230,11 @@ fn query_virtual_inner(addr: u32, out: u32) -> u32 {
 
 /// MmAllocatePhysicalMemoryEx(type, size, protect, min, max, alignment): returns a guest address.
 pub fn allocate_physical(size: u32, protect: u32, alignment: u32) -> u32 {
+    allocate_physical_between(size, protect, alignment, 0, u32::MAX)
+}
+
+/// As [`allocate_physical`], at a physical address in `[min, max]`.
+pub fn allocate_physical_between(size: u32, protect: u32, alignment: u32, min: u32, max: u32) -> u32 {
     let (page, view) = if protect & X_MEM_LARGE_PAGES != 0 {
         (0x10000, 0)
     } else if protect & X_MEM_16MB_PAGES != 0 {
@@ -239,7 +244,8 @@ pub fn allocate_physical(size: u32, protect: u32, alignment: u32) -> u32 {
     };
     let size = size.div_ceil(page) * page;
     let align = alignment.max(page);
-    match mem::phys_alloc(size, align) {
+    // The window is honoured (a title that asks for `[a, a + size)` takes its next pages from there).
+    match mem::phys_alloc_between(size, align, min, max) {
         Some(p) => {
             let addr = mem::physical_to_view(p, view);
             REGIONS.lock().unwrap().phys.insert(addr, (p, size));
@@ -259,7 +265,7 @@ crate::exports! { EXPORTS;
     0x00cc, xboxkrnl_00cc, "NtAllocateVirtualMemory", |c| { let r = allocate_virtual(c.arg(3), c.arg(4), c.arg(5), c.arg(6)); c.ret(r) };
     0x00dc, xboxkrnl_00dc, "NtFreeVirtualMemory", |c| { let r = free_virtual(c.arg(3), c.arg(4), c.arg(5)); c.ret(r) };
     0x00ee, xboxkrnl_00ee, "NtQueryVirtualMemory", |c| { let r = query_virtual(c.arg(3), c.arg(4)); c.ret(r) };
-    0x00ba, xboxkrnl_00ba, "MmAllocatePhysicalMemoryEx", |c| { let r = allocate_physical(c.arg(4), c.arg(5), c.arg(8)); c.ret(r) };
+    0x00ba, xboxkrnl_00ba, "MmAllocatePhysicalMemoryEx", |c| { let r = allocate_physical_between(c.arg(4), c.arg(5), c.arg(8), c.arg(6), c.arg(7)); c.ret(r) };
     0x00bd, xboxkrnl_00bd, "MmFreePhysicalMemory", |c| free_physical(c.arg(4));
     0x00be, xboxkrnl_00be, "MmGetPhysicalAddress", |c| { let r = mem::physical_address(c.arg(3)); c.ret(r) };
 }
