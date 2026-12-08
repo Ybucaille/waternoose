@@ -35,7 +35,10 @@ pub fn init() -> Result<(), String> {
     runtime::mem::init()?;
     runtime::rt::install_fault_handler();
     runtime::rt::set_import_namer(|lib, ord| (lib.starts_with("xboxkrnl")).then(|| exports::name_of(ord)).flatten());
-    runtime::rt::set_fatal_hook(|| eprintln!("{}", summary()));
+    runtime::rt::set_fatal_hook(|| {
+        eprint!("{}", sync::wait_report());
+        eprintln!("{}", summary());
+    });
     vars::init();
     xma::init();
     Ok(())
