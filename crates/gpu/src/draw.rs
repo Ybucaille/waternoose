@@ -600,11 +600,11 @@ impl Gpu {
             return Ok(*p);
         }
         let vs = self.shaders.get(&key.vs).ok_or("vs")?.module;
-        let ps = self.shaders.get(&key.ps).ok_or("ps")?.module;
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main"),
-        ];
+        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
+        if key.ps != 0 {
+            let ps = self.shaders.get(&key.ps).ok_or("ps")?.module;
+            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main"));
+        }
         let binds: Vec<_> = key.bindings.iter().map(|&(b, s)| vk::VertexInputBindingDescription { binding: b, stride: s, input_rate: vk::VertexInputRate::VERTEX }).collect();
         let attrs: Vec<_> = key.attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription { location: l, binding: b, format: vk::Format::from_raw(f), offset: o }).collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
@@ -634,7 +634,7 @@ impl Gpu {
         }
         let b = key.blend;
         let enabled = b != 0;
-        let mask = vk::ColorComponentFlags::from_raw(key.colour_mask & 0xF);
+        let mask = if key.ps == 0 { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::from_raw(key.colour_mask & 0xF) };
         let att = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(mask)
             .blend_enable(enabled)
@@ -674,10 +674,15 @@ impl Gpu {
     pub fn draw(&mut self, st: &State, dev: u32, prim: u32, src: Source) -> Result<(), String> {
         self.ensure_recording()?;
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
-        let psh = self.shaders.get(&st.ps_container()).ok_or("pixel shader not loaded")?;
-        let (vs_addr, ps_addr) = (vsh.address, psh.address);
+        let vs_addr = vsh.address;
         let vattrs = vsh.meta.vertex_attrs.clone();
-        let samplers = psh.meta.samplers.clone();
+        // No pixel shader bound (`SetPixelShader(NULL)`): depth-only pass, nothing is written to the colour target.
+        let (ps_addr, samplers) = if st.ps == 0 {
+            (0, Vec::new())
+        } else {
+            let psh = self.shaders.get(&st.ps_container()).ok_or("pixel shader not loaded")?;
+            (psh.address, psh.meta.samplers.clone())
+        };
         let elements = st.elements(st.decl).ok_or("no vertex declaration")?.to_vec();
         let (topology, quad) = match prim {
             1 => (vk::PrimitiveTopology::POINT_LIST, false),

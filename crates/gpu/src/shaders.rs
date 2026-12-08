@@ -176,11 +176,13 @@ fn read_object(obj: u32) -> Option<ObjectShader> {
             let ptr = read_words(obj + 0x20, 1)?[0];
             // the code is as long as its control flow says; read the largest window that is mapped
             let window = [0x1000usize, 0x800, 0x400, 0x200, 0x100, 0x80].into_iter().find_map(|n| read_words(ptr, n))?;
-            let n = xenos::ucode::microcode_len(&window);
-            if n == 0 {
-                return None;
-            }
-            Some(ObjectShader { kind: xenos::ShaderKind::Vertex, info: vec![0, 4 * n as u32], literals: Vec::new(), ucode: window[..n].to_vec() })
+            let (lit, n) = xenos::ucode::locate_vertex_microcode(&window)?;
+            Some(ObjectShader {
+                kind: xenos::ShaderKind::Vertex,
+                info: vec![4 * lit as u32, 4 * n as u32],
+                literals: window[..lit].to_vec(),
+                ucode: window[lit..lit + n].to_vec(),
+            })
         }
         _ => None,
     }
