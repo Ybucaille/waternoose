@@ -13,6 +13,7 @@ pub mod fmt;
 pub mod input;
 pub mod memory;
 pub mod misc;
+pub mod pm4;
 pub mod modules;
 pub mod sync;
 pub mod threads;

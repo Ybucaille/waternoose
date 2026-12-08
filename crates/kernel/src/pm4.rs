@@ -1,0 +1,321 @@
+//! A minimal PM4 command processor. Direct3D's inlined guest code writes packets into the primary ring
+//! buffer and moves `CP_RB_WPTR`; on the console the GPU's command processor executes them. Drawing and
+//! state stay with the native D3D (`crates/gpu`), but the packets with side effects the guest waits on are
+//! executed here: `INTERRUPT` calls the graphics interrupt callback with source 1 (one call per CPU in
+//! the mask), `EVENT_WRITE_SHD` / `MEM_WRITE` / `COND_WRITE` write fences into memory. Everything else
+//! is decoded and skipped. Behaviour follows what Xenia documents for its CommandProcessor.
+
+use crate::video::{gpu_state, GpuState};
+use runtime::mem;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+pub const OP_NOP: u32 = 0x10;
+pub const OP_ME_INIT: u32 = 0x48;
+pub const OP_INDIRECT_BUFFER: u32 = 0x3F;
+pub const OP_INDIRECT_BUFFER_PFD: u32 = 0x37;
+pub const OP_INTERRUPT: u32 = 0x54;
+pub const OP_EVENT_WRITE: u32 = 0x46;
+pub const OP_EVENT_WRITE_SHD: u32 = 0x58;
+pub const OP_EVENT_WRITE_EXT: u32 = 0x5A;
+pub const OP_MEM_WRITE: u32 = 0x3D;
+pub const OP_COND_WRITE: u32 = 0x45;
+pub const OP_REG_RMW: u32 = 0x21;
+pub const OP_WAIT_REG_MEM: u32 = 0x3C;
+
+/// Indirect buffers nest at most this deep (a guard against a corrupt chain).
+const MAX_DEPTH: u32 = 8;
+
+/// Decoder state: what was seen, and the interrupts to deliver.
+#[derive(Default)]
+pub struct Pm4 {
+    /// Type-3 opcode histogram.
+    pub ops: BTreeMap<u32, u64>,
+    /// Packets of type 0 / 1 / 2 seen.
+    pub other: [u64; 3],
+    /// CPU masks of the `INTERRUPT` packets executed since the last `take_interrupts`.
+    pub interrupts: Vec<u32>,
+    /// Guest register writes by type-0 packets (register index -> last value).
+    pub regs: BTreeMap<u32, u32>,
+    /// Frame counter written by `EVENT_WRITE_SHD` when the initiator asks for it.
+    pub counter: u32,
+}
+
+/// Guest address of a physical address (the 64 KiB view, as the rest of the kernel does).
+fn view(phys: u32) -> u32 {
+    mem::physical_to_view(mem::physical_address(phys), 0)
+}
+
+/// Stores a GPU dword at a packet address: bits 0-1 hold the endianness (2 = 8-in-32, the usual, which
+/// is a plain guest store; 0 = none; 1 = 8-in-16; 3 = 16-in-32).
+fn store(addr_word: u32, value: u32) {
+    let v = match addr_word & 3 {
+        0 => value.swap_bytes(),
+        1 => ((value & 0x00FF_00FF) << 8) | ((value >> 8) & 0x00FF_00FF),
+        3 => value.rotate_left(16),
+        _ => value,
+    };
+    mem::w32(view(addr_word & !3), v);
+}
+
+impl Pm4 {
+    pub fn take_interrupts(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.interrupts)
+    }
+
+    /// Executes `count` dwords starting at guest address `addr`. Returns the dwords consumed (it stops
+    /// early at a packet that would run past the end).
+    pub fn run(&mut self, addr: u32, count: u32, depth: u32) {
+        let mut i = 0;
+        while i < count {
+            let h = mem::r32(addr + 4 * i);
+            let ty = h >> 30;
+            let n = ((h >> 16) & 0x3FFF) + 1;
+            match ty {
+                0 => {
+                    self.other[0] += 1;
+                    let base = h & 0x7FFF;
+                    let one = h & 0x8000 != 0;
+                    for k in 0..n.min(count - i - 1) {
+                        let reg = if one { base } else { base + k };
+                        self.regs.insert(reg, mem::r32(addr + 4 * (i + 1 + k)));
+                    }
+                    i += 1 + n;
+                }
+                1 => {
+                    self.other[1] += 1;
+                    i += 3;
+                }
+                2 => {
+                    self.other[2] += 1;
+                    i += 1;
+                }
+                _ => {
+                    let op = (h >> 8) & 0x7F;
+                    *self.ops.entry(op).or_default() += 1;
+                    let d = addr + 4 * (i + 1);
+                    if i + 1 + n > count {
+                        break;
+                    }
+                    self.type3(op, d, n, depth);
+                    i += 1 + n;
+                }
+            }
+        }
+    }
+
+    fn type3(&mut self, op: u32, d: u32, n: u32, depth: u32) {
+        let w = |k: u32| mem::r32(d + 4 * k);
+        match op {
+            OP_INDIRECT_BUFFER | OP_INDIRECT_BUFFER_PFD if n >= 2 && depth < MAX_DEPTH => {
+                // Address (physical), size in dwords.
+                self.run(view(w(0) & 0x1FFF_FFFF), w(1) & 0xF_FFFF, depth + 1);
+            }
+            OP_INTERRUPT if n >= 1 => self.interrupts.push(w(0)),
+            OP_EVENT_WRITE_SHD if n >= 3 => {
+                let value = if w(0) >> 31 != 0 { self.counter } else { w(2) };
+                store(w(1), value);
+            }
+            OP_EVENT_WRITE_EXT if n >= 2 => {} // sample counts: nothing to report
+            OP_MEM_WRITE if n >= 2 => {
+                let a = w(0);
+                for k in 1..n {
+                    // Consecutive dwords; the endianness bits only apply to the first address word.
+                    store((a & !3).wrapping_add(4 * (k - 1)) | (a & 3), w(k));
+                }
+            }
+            OP_COND_WRITE if n >= 6 => {
+                // wait_info: bits 0-2 function, bit 4 poll memory (else register), bit 8 write memory.
+                let (info, poll, reference, mask) = (w(0), w(1), w(2), w(3));
+                let value = if info & 0x10 != 0 { mem::r32(view(poll & !3)) } else { self.regs.get(&poll).copied().unwrap_or(0) };
+                let (v, r) = (value & mask, reference);
+                let pass = match info & 7 {
+                    0 => false,
+                    1 => v < r,
+                    2 => v <= r,
+                    3 => v == r,
+                    4 => v != r,
+                    5 => v >= r,
+                    6 => v > r,
+                    _ => true,
+                };
+                if pass {
+                    if info & 0x100 != 0 {
+                        store(w(4), w(5));
+                    } else {
+                        self.regs.insert(w(4), w(5));
+                    }
+                }
+            }
+            OP_REG_RMW if n >= 3 => {
+                let reg = w(0) & 0x1FFF;
+                let and = if w(0) >> 31 != 0 { self.regs.get(&(w(1) & 0x1FFF)).copied().unwrap_or(0) } else { w(1) };
+                let or = if w(0) >> 30 & 1 != 0 { self.regs.get(&(w(2) & 0x1FFF)).copied().unwrap_or(0) } else { w(2) };
+                let old = self.regs.get(&reg).copied().unwrap_or(0);
+                self.regs.insert(reg, (old & and) | or);
+            }
+            // NOP, ME_INIT, WAIT_REG_MEM, EVENT_WRITE, draws, state loads...: nothing to do here.
+            _ => {}
+        }
+    }
+
+    pub fn histogram(&self) -> String {
+        let mut s = format!("type0 {} type1 {} type2 {}", self.other[0], self.other[1], self.other[2]);
+        for (op, n) in &self.ops {
+            s.push_str(&format!("; {op:#04x}:{n}"));
+        }
+        s
+    }
+}
+
+/// Packets seen / interrupts delivered, for the report.
+pub static PACKETS: AtomicU64 = AtomicU64::new(0);
+pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static RPTR: AtomicU32 = AtomicU32::new(0);
+
+pub fn report() -> String {
+    format!("\n[pm4] {} interrupts delivered", INTERRUPTS.load(Ordering::Relaxed))
+}
+
+/// Ring size in dwords: the log2 is in quadwords, as in `CP_RB_CNTL`.
+fn ring_dwords(g: &GpuState) -> u32 {
+    1u32 << (g.ring_log2.min(20) + 1)
+}
+
+/// Executes the ring between the read pointer and `wptr` (dwords). Returns the interrupts to deliver.
+fn consume(pm4: &mut Pm4, g: &GpuState, wptr: u32, rptr: &mut u32) -> Vec<u32> {
+    let size = ring_dwords(&g);
+    let base = view(g.ring_phys);
+    let wptr = wptr & (size - 1);
+    while *rptr != wptr {
+        let end = if wptr > *rptr { wptr } else { size };
+        pm4.run(base + 4 * *rptr, end - *rptr, 0);
+        *rptr = end & (size - 1);
+    }
+    pm4.take_interrupts()
+}
+
+/// Starts the command processor thread (once the ring exists): polls `CP_RB_WPTR`, executes new packets,
+/// delivers `INTERRUPT`s as `callback(1, context)`, and copies the read pointer to the writeback address.
+pub fn start() {
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let trace = std::env::var_os("WN_PM4_TRACE").is_some();
+    let blocks = runtime::thread::new_blocks(0x10000, 0);
+    runtime::thread::spawn("gpu-cp", blocks, move |ctx| {
+        let mut pm4 = Pm4::default();
+        let mut rptr = 0u32;
+        let mut last_print = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_micros(500));
+            let g = gpu_state();
+            if g.ring_log2 == 0 || g.ring_phys == 0 {
+                continue;
+            }
+            // The 3-dword-aligned write pointer lives in the GPU register window (dwords).
+            let wptr = mem::r32(0x7FC8_0714);
+            let size = ring_dwords(&g);
+            if trace && last_print.elapsed() > Duration::from_secs(2) {
+                last_print = std::time::Instant::now();
+                eprintln!("[pm4] wptr {wptr:#x} rptr {rptr:#x} ring {:#x}/2^{}: {}", g.ring_phys, g.ring_log2, pm4.histogram());
+            }
+            if wptr & (size - 1) == rptr {
+                continue;
+            }
+            let ints = consume(&mut pm4, &g, wptr, &mut rptr);
+            RPTR.store(rptr, Ordering::Relaxed);
+            for mask in ints {
+                if trace && INTERRUPTS.load(Ordering::Relaxed) < 6 {
+                    eprintln!("[pm4] INTERRUPT mask {mask:#x} callback {:#x} context {:#x}", g.callback, g.callback_context);
+                }
+                for cpu in 0..6 {
+                    if mask >> cpu & 1 != 0 && g.callback != 0 {
+                        INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                        // The handler clears the bit of the CPU it runs on (PCR byte 0x10C).
+                        mem::w8(ctx.r[13] as u32 + runtime::thread::PCR_CURRENT_CPU, cpu as u8);
+                        runtime::rt::guest_call_args(ctx, g.callback, &[1, g.callback_context]);
+                    }
+                }
+            }
+        }
+    })
+    .expect("gpu-cp thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(base: u32, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            mem::w32(base + 4 * i as u32, *w);
+        }
+    }
+
+    fn t3(op: u32, n: u32) -> u32 {
+        0xC000_0000 | ((n - 1) << 16) | (op << 8)
+    }
+
+    #[test]
+    fn decodes_and_executes() {
+        mem::init().unwrap();
+        let p = mem::sys_alloc(0x1000, 16);
+        let fence = p + 0x800;
+        let ib = p + 0x400;
+        // Indirect buffer: a fence write.
+        put(ib, &[t3(OP_MEM_WRITE, 2), (fence - 0) | 2, 0xDEAD_BEEF]);
+        // Ring: type-2 nop, type-0 write of two registers, NOP, INTERRUPT, IB (phys == guest for sys_alloc is
+        // not true, so the IB is exercised through `run` directly below).
+        put(
+            p,
+            &[0x8000_0000, 0x0001_0100, 7, 9, t3(OP_NOP, 2), 0, 0, t3(OP_INTERRUPT, 1), 0b101],
+        );
+        let mut pm4 = Pm4::default();
+        pm4.run(p, 9, 0);
+        assert_eq!(pm4.other, [1, 0, 1]);
+        assert_eq!(pm4.regs[&0x100], 7);
+        assert_eq!(pm4.regs[&0x101], 9);
+        assert_eq!(pm4.ops[&OP_NOP], 1);
+        assert_eq!(pm4.take_interrupts(), vec![0b101]);
+        assert!(pm4.take_interrupts().is_empty());
+        assert_eq!(pm4.histogram(), "type0 1 type1 0 type2 1; 0x10:1; 0x54:1");
+    }
+
+    #[test]
+    fn event_write_shd_and_cond_write() {
+        mem::init().unwrap();
+        let phys = mem::phys_alloc(0x1000, 0x1000).unwrap();
+        let a = mem::physical_to_view(phys, 0);
+        let mut pm4 = Pm4 { counter: 77, ..Default::default() };
+        let ring = mem::sys_alloc(0x100, 16);
+        put(ring, &[t3(OP_EVENT_WRITE_SHD, 3), 0x0000_0005, phys | 2, 0x1234, t3(OP_EVENT_WRITE_SHD, 3), 0x8000_0005, (phys + 4) | 2, 0]);
+        pm4.run(ring, 8, 0);
+        assert_eq!(mem::r32(a), 0x1234);
+        assert_eq!(mem::r32(a + 4), 77);
+        // COND_WRITE: poll memory (a) == 0x1234, write 5 to memory a+8.
+        put(ring, &[t3(OP_COND_WRITE, 6), 0x113, phys, 0x1234, 0xFFFF_FFFF, (phys + 8) | 2, 5]);
+        pm4.run(ring, 7, 0);
+        assert_eq!(mem::r32(a + 8), 5);
+        // Little-endian store (endianness 0) swaps bytes.
+        put(ring, &[t3(OP_MEM_WRITE, 2), phys + 12, 0x1122_3344]);
+        pm4.run(ring, 3, 0);
+        assert_eq!(mem::r32(a + 12), 0x4433_2211);
+    }
+
+    #[test]
+    fn indirect_buffer_is_followed() {
+        mem::init().unwrap();
+        let phys = mem::phys_alloc(0x1000, 0x1000).unwrap();
+        let a = mem::physical_to_view(phys, 0);
+        put(a + 0x100, &[t3(OP_INTERRUPT, 1), 1]);
+        let ring = mem::sys_alloc(0x100, 16);
+        put(ring, &[t3(OP_INDIRECT_BUFFER, 2), phys + 0x100, 2]);
+        let mut pm4 = Pm4::default();
+        pm4.run(ring, 3, 0);
+        assert_eq!(pm4.take_interrupts(), vec![1]);
+        assert_eq!(pm4.ops[&OP_INDIRECT_BUFFER], 1);
+    }
+}

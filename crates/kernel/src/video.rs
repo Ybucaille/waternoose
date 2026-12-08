@@ -162,6 +162,7 @@ crate::exports! { EXPORTS;
         g.callback_context = c.arg(4);
         drop(g);
         start_vblank();
+        crate::pm4::start();
     };
     0x025b, xboxkrnl_025b, "VdSwap", |c| swap(c.arg(3));
 }

@@ -154,6 +154,7 @@ pub fn summary() -> String {
         s.push_str(&format!("  {o:04x} {n:<44} {c}\n"));
     }
     s.push_str(&crate::video::report());
+    s.push_str(&crate::pm4::report());
     s.push('\n');
     s
 }
