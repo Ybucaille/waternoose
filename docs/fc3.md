@@ -47,13 +47,37 @@ Facts below come from `dumpcheck`, `recomp-cli --report` and `sigs` on `default.
 - **Kernel and xam growth.** FC3's imports not yet provided are listed at load (a missing export aborts with its name);
   stubs log their first call, as before.
 
-## 3. Validation
+## 3. Fibers
+
+Found at step 2 (2026-12-08). Dunia runs its jobs on its own fibers: `f_8237E408` makes one context per worker,
+`f_8362B0E0` converts the thread (context stored at kthread+0x164), `f_8362B1C0` creates a fiber (stack from
+`MmCreateKernelStack`), `f_8362B300`/`f_8363CE50` switch: save the non-volatile registers into the current context,
+load the target's, then tail-call `KeSetCurrentStackPointers` (xboxkrnl #`0x9B`). Xenia's version sets r1, the stack
+bounds of the kthread and the PCR, then resumes the guest at `lr`. A recompiled function cannot "resume at lr": the
+current fiber's host frames are live on the host stack.
+
+Design: **one host coroutine per guest fiber, keyed by its guest stack**, generic in the kernel (no game addresses).
+- `KeSetCurrentStackPointers(sp, …, stack base, limit)` sets the guest bounds as Xenia does, then: the calling
+  coroutine is suspended under the guest stack it was running on; if a coroutine is suspended under the target stack,
+  it is resumed (it returns from its own `KeSetCurrentStackPointers` call, which is exactly where its guest code left
+  off); otherwise a new coroutine starts the guest at `lr` with the registers the switcher loaded. The first stack of a
+  host thread is its own (no coroutine to create).
+- Registers: the switcher has loaded the target's registers into the running `PPCContext` before the call; the resumed
+  side must see them (copy the context into the resumed coroutine's if each has its own, keep the thread's r13).
+  First check whether the generated C keeps registers in the context across calls or in C locals.
+- Threads: check first whether a fiber is ever resumed on another host thread than the one that suspended it (log the
+  thread per switch). If never, one host coroutine library (e.g. `corosensei`) per thread is enough; if it happens,
+  thread-locals (runtime context pointer, kernel thread state) must be handed over at each switch.
+- Doubt to settle on the way: at the first switch, r3 = ctx[48] read 0 although `f_8362B1C0` stores r10 there.
+- Fibers ending (`ExitThread` in a fiber, deletion) and their stacks (`MmDeleteKernelStack`) free the coroutine.
+
+## 4. Validation
 
 Oracle: a capture of the Xbox 360 version's start (publisher logos, Bink intro, title screen, main menu) to fetch into
 `cache/oracle/` (never in git), compared as the dashboard was (layout, colours, timing). Until then, the logs and frame
 dumps (`--dump-frames`).
 
-## 4. Steps
+## 5. Steps
 
 Each step ends with a run (`CLAUDE.md`).
 1. **Build and launch.** `default.so`, role `game`, `\Device\CdRom0` on the host directory, xam launching the disc title.
