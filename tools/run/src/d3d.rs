@@ -87,7 +87,17 @@ fn kind_of(name: &str) -> Kind {
 /// - `BaseTexture_GetTailBaseLevel`: a 2-instruction getter (ambiguous: hundreds of identical bodies).
 /// - `BeginVertices`/`EndVertices`: XUI's text path (dash); xam's copy of `BeginVertices` does not match, and
 ///   xam draws nothing with them.
-const OPTIONAL: [&str; 4] = ["SetPixelShaderConstantF", "BaseTexture_GetTailBaseLevel", "BeginVertices", "EndVertices"];
+/// - `CreatePixelShader`/`CreateVertexShader`/`DrawVerticesUP`: inlined in the XDK 21173 build of Far Cry 3 (the
+///   game calls the helpers they used to call); `docs/fc3.md`.
+const OPTIONAL: [&str; 7] = [
+    "SetPixelShaderConstantF",
+    "BaseTexture_GetTailBaseLevel",
+    "BeginVertices",
+    "EndVertices",
+    "CreatePixelShader",
+    "CreateVertexShader",
+    "DrawVerticesUP",
+];
 
 /// Which calls the trace counts and logs: the animation's code (`In`) or whatever is not D3D's own (`Outside`).
 #[derive(Clone)]

@@ -224,7 +224,6 @@ pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
     if kernel::link_anchor() == 0 {
         return fail("no kernel exports");
     }
-    // The game's own D3D is not shimmed yet (`docs/fc3.md` step 3): `sigs` cannot place every entry of its build.
     let game = opt.disc.is_some();
     // The role names the title module: its `.so` and the module registered with the kernel.
     let title_name = if game { "default" } else { "dash" };
@@ -301,7 +300,7 @@ pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
-    let dash = match load(dash_path, title_name, rebuild, (!game).then_some(&reference), opt.trace_d3d) {
+    let dash = match load(dash_path, title_name, rebuild, Some(&reference), opt.trace_d3d) {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
