@@ -6,7 +6,8 @@
 //! an address, and the displacements of the loads and stores based on such a register (a global hoisted by `lis`).
 //! A function ends at its `.pdata` end; leaf functions have no record and end at the padding after them, the next
 //! `.pdata` start or (reference side) the next entry. Small functions that stay ambiguous are told apart by their
-//! distance, in functions, from a uniquely matched entry.
+//! distance, in functions, from a uniquely matched entry, or by the entries they branch to (`SetRenderTarget` is
+//! `b SetRenderTarget_internal`).
 
 use recomp::image::Image;
 use std::collections::HashMap;
@@ -209,6 +210,11 @@ fn words(img: &Image, start: u32, end: u32) -> Option<Vec<u32>> {
     (start..end).step_by(4).map(|a| img.word(a)).collect()
 }
 
+/// Target of the `b`/`bl` at `at` (relative forms only).
+fn branch_target(at: u32, w: u32) -> Option<u32> {
+    (w >> 26 == 18 && w & 2 == 0).then(|| at.wrapping_add((((w & 0x03FF_FFFC) as i32) << 6 >> 6) as u32))
+}
+
 /// Result of looking one entry up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
@@ -318,22 +324,59 @@ pub fn match_module(reference: &Image, module: &Image) -> Result<Table, Error> {
             .ok_or_else(|| Error::Reference(name.into()))?;
         let tiny = reference.pdata.binary_search_by_key(&addr, |r| r.0).is_err();
         let (mut f, mut level) = (Found::Missing, 0);
-        // whole bodies first, then (for functions without `.pdata`) bodies cut at the first terminator
+        // whole bodies first, then (for functions without `.pdata`) bodies cut at a terminator: the reference
+        // body may run into the next function (no padding) that the module has laid out differently. Longest cut first.
+        let cuts: Vec<usize> = if tiny {
+            (0..body.len()).filter(|&n| is_terminator(body[n])).map(|n| n + 1).rev().collect()
+        } else {
+            Vec::new()
+        };
         'search: for (ix, base) in [(&index, 0), (&short, 2)] {
             if base == 2 && !tiny {
                 continue;
             }
             for lv in 0..2u8 {
-                match ix[lv as usize].get(&hash(&mask(&body, lv))) {
-                    Some(c) if c.len() == 1 => (f, level) = (Found::Unique(c[0]), base + lv),
-                    Some(c) => (f, level) = (Found::Ambiguous(c.clone()), base + lv),
-                    None => continue,
+                let tries: Vec<&[u32]> = if base == 0 { vec![&body[..]] } else { cuts.iter().map(|&n| &body[..n]).collect() };
+                for t in tries {
+                    match ix[lv as usize].get(&hash(&mask(t, lv))) {
+                        Some(c) if c.len() == 1 => (f, level) = (Found::Unique(c[0]), base + lv),
+                        Some(c) => (f, level) = (Found::Ambiguous(c.clone()), base + lv),
+                        None => continue,
+                    }
+                    break 'search;
                 }
-                break 'search;
             }
         }
         found.push((name, f));
         levels.push(level);
+    }
+    // A small function that only forwards (`b entry`) or calls entries is told apart by its callees: the module's
+    // copy must branch, at the same word, to the module's address of the entry the reference branches to.
+    let matched: HashMap<u32, u32> = ENTRIES
+        .iter()
+        .zip(&found)
+        .filter_map(|(&(_, ra), (_, f))| if let Found::Unique(m) = f { Some((ra, *m)) } else { None })
+        .collect();
+    for (&(_, ra), (_, f)) in ENTRIES.iter().zip(found.iter_mut()) {
+        let Found::Ambiguous(c) = f.clone() else { continue };
+        let Some(end) = end_of(reference, ra) else { continue };
+        let calls: Vec<(u32, u32)> = (ra..end)
+            .step_by(4)
+            .filter_map(|a| Some((a - ra, matched.get(&branch_target(a, reference.word(a)?)?).copied()?)))
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let keep: Vec<u32> = c
+            .iter()
+            .copied()
+            .filter(|&m| calls.iter().all(|&(off, t)| module.word(m + off).and_then(|w| branch_target(m + off, w)) == Some(t)))
+            .collect();
+        match keep[..] {
+            [a] => *f = Found::Unique(a),
+            [] => {}
+            _ => *f = Found::Ambiguous(keep),
+        }
     }
     // Small functions (a few instructions) are not unique by their code. Their position relative to a uniquely
     // matched entry (same number of functions apart in both builds) picks the candidate among the ambiguous ones.
@@ -521,6 +564,26 @@ mod tests {
         let t = table("xam");
         check(&t, &[("Swap", 0x8184_1890), ("BlockUntilFence", 0x8184_3658), ("BlockUntilIdle", 0x8184_4BA0)]);
         assert_eq!(t.device_global(), Ok(0x815F_09A8));
+    }
+
+    #[test]
+    #[ignore = "needs dumps/fc3"]
+    fn fc3_addresses() {
+        // XDK 21173: `CreatePixelShader`, `CreateVertexShader` and `DrawVerticesUP` are inlined in the game
+        let p = format!("{}/../../dumps/fc3/Far.Cry.3.EUR.X360-ZTM/default.xex", env!("CARGO_MANIFEST_DIR"));
+        let game = Image::from_xex(&std::fs::read(p).unwrap()).unwrap();
+        let t = match_module(&load("$flash_bootanim.xex", "bootanim"), &game).unwrap();
+        check(&t, &[("Swap", 0x8365_9608), ("SetRenderTarget", 0x8366_2730), ("SetPixelShaderConstantF", 0x8365_DF38)]);
+        let missing: Vec<_> = t.found.iter().filter(|(_, f)| *f == Found::Missing).map(|(n, _)| *n).collect();
+        assert_eq!(missing, ["CreatePixelShader", "CreateVertexShader", "DrawVerticesUP"]);
+    }
+
+    #[test]
+    fn branch_targets_decode_relative_forms_only() {
+        assert_eq!(branch_target(0x1000, 0x4BFF_F998), Some(0x1000 - 1640)); // b .-1640
+        assert_eq!(branch_target(0x1000, 0x4800_0101), Some(0x1100)); // bl .+256
+        assert_eq!(branch_target(0x1000, 0x4800_0102), None); // absolute
+        assert_eq!(branch_target(0x1000, 0x4E80_0020), None); // blr
     }
 
     #[test]
