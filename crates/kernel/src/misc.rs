@@ -116,7 +116,8 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
         // The client builds the object its callback reads after this call returns: the driver waits for the
         // other threads to be at rest (the client's init is over) before its first request, 3 s at most.
         std::thread::sleep(Duration::from_millis(50));
-        crate::sync::wait_for_quiet(Duration::from_millis(50), Duration::from_secs(3));
+        let max = std::env::var("WN_AUDIO_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+        crate::sync::wait_for_quiet(Duration::from_millis(50), Duration::from_millis(max));
         loop {
         std::thread::sleep(Duration::from_micros(5333));
         let live = AUDIO_CLIENTS.lock().unwrap().get(index as usize).is_some_and(|c| c.0 != 0);
