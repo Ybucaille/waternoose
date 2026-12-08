@@ -101,6 +101,7 @@ pub fn all() -> Vec<&'static Export> {
         crate::video::EXPORTS,
         crate::video::STUBS,
         crate::xam_stubs::XAM_STUBS,
+        crate::game_stubs::GAME_STUBS,
         crate::xam_support::EXPORTS,
         crate::xecrypt::EXPORTS,
     ]
