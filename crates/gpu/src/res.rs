@@ -68,6 +68,8 @@ pub fn texture_format(code: u32) -> Option<vk::Format> {
         18 => F::BC1_RGBA_UNORM_BLOCK,
         19 => F::BC2_UNORM_BLOCK,
         20 => F::BC3_UNORM_BLOCK,
+        // 22/23: depth-stencil resolve targets (24_8, 24_8_FLOAT), read back as one float per texel.
+        22 | 23 => F::R32_SFLOAT,
         24 => F::R16_UNORM,
         25 => F::R16G16_UNORM,
         26 => F::R16G16B16A16_UNORM,
@@ -77,8 +79,31 @@ pub fn texture_format(code: u32) -> Option<vk::Format> {
         36 => F::R32_SFLOAT,
         37 => F::R32G32_SFLOAT,
         38 => F::R32G32B32A32_SFLOAT,
+        // EDRAM resolve targets: 8_8_8_8_GAMMA (53), 2_10_10_10_FLOAT (54, held in 16-bit floats).
+        53 => F::R8G8B8A8_UNORM,
+        54 => F::R16G16B16A16_SFLOAT,
         _ => return None,
     })
+}
+
+/// Vulkan format of a colour render target from its `RB_COLOR_INFO` format (bits 16-19, `ColorRenderTargetFormat`):
+/// 0 8_8_8_8, 1 8_8_8_8_GAMMA, 2 2_10_10_10, 3 2_10_10_10_FLOAT, 4 16_16, 5 16_16_16_16, 6 16_16_FLOAT,
+/// 7 16_16_16_16_FLOAT, 8 2_10_10_10_unknown, 10 32_FLOAT, 11 32_32_FLOAT. The fixed-point 16-bit formats
+/// are held as unorm (the matching texture formats 25/26 are unorm), 2_10_10_10_FLOAT as 16-bit floats (no
+/// Vulkan equivalent, and Resolve to texture 54 uses the same format). Unknown codes fall back to 8_8_8_8.
+pub fn colour_format(code: u32) -> vk::Format {
+    use vk::Format as F;
+    match code {
+        2 | 8 => F::A2B10G10R10_UNORM_PACK32,
+        3 => F::R16G16B16A16_SFLOAT,
+        4 => F::R16G16_UNORM,
+        5 => F::R16G16B16A16_UNORM,
+        6 => F::R16G16_SFLOAT,
+        7 => F::R16G16B16A16_SFLOAT,
+        10 => F::R32_SFLOAT,
+        11 => F::R32G32_SFLOAT,
+        _ => F::R8G8B8A8_UNORM,
+    }
 }
 
 /// Vulkan format of a vertex declaration element (`VertexFormat` code).
@@ -101,6 +126,17 @@ pub fn vertex_format(code: u32) -> Option<vk::Format> {
     })
 }
 
+/// Size in bytes of one texel or vertex element of `f` (the vertex formats of `vertex_format`).
+pub fn format_bytes(f: vk::Format) -> usize {
+    use vk::Format as F;
+    match f {
+        F::R32G32B32_SFLOAT => 12,
+        F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT => 16,
+        F::R32G32_SFLOAT | F::R32G32_UINT | F::R16G16B16A16_SNORM | F::R16G16B16A16_SFLOAT => 8,
+        _ => 4,
+    }
+}
+
 fn is_compressed(f: vk::Format) -> bool {
     matches!(f, vk::Format::BC1_RGBA_UNORM_BLOCK | vk::Format::BC2_UNORM_BLOCK | vk::Format::BC3_UNORM_BLOCK)
 }
@@ -120,7 +156,7 @@ impl Gpu {
             let fmt = self.depth_format();
             self.ensure_image(obj, h.width, h.height, fmt, Kind::Depth { samples: h.samples() })
         } else {
-            self.ensure_image(obj, h.width, h.height, vk::Format::R8G8B8A8_UNORM, Kind::Colour { samples: h.samples() })
+            self.ensure_image(obj, h.width, h.height, colour_format(h.colour_format()), Kind::Colour { samples: h.samples() })
         }
     }
 
@@ -232,5 +268,24 @@ mod tests {
         assert_eq!(vertex_format(57), Some(vk::Format::R32G32B32_SFLOAT));
         assert_eq!(vertex_format(37), Some(vk::Format::R32G32_SFLOAT));
         assert_eq!(vertex_format(1), None);
+        // EDRAM resolve targets and depth read-backs.
+        assert_eq!(texture_format(54), Some(vk::Format::R16G16B16A16_SFLOAT));
+        assert_eq!(texture_format(23), Some(vk::Format::R32_SFLOAT));
+        assert_eq!(texture_format(53), Some(vk::Format::R8G8B8A8_UNORM));
+    }
+
+    #[test]
+    fn colour_formats() {
+        use vk::Format as F;
+        let t = [(0, F::R8G8B8A8_UNORM), (1, F::R8G8B8A8_UNORM), (2, F::A2B10G10R10_UNORM_PACK32), (3, F::R16G16B16A16_SFLOAT),
+                 (4, F::R16G16_UNORM), (5, F::R16G16B16A16_UNORM), (6, F::R16G16_SFLOAT), (7, F::R16G16B16A16_SFLOAT),
+                 (10, F::R32_SFLOAT), (11, F::R32G32_SFLOAT), (15, F::R8G8B8A8_UNORM)];
+        for (c, f) in t {
+            assert_eq!(colour_format(c), f, "code {c}");
+        }
+        // The format of a Resolve to a float texture matches the surface's, so no conversion is needed.
+        assert_eq!(colour_format(6), texture_format(31).unwrap());
+        assert_eq!(colour_format(10), texture_format(36).unwrap());
+        assert_eq!(colour_format(5), texture_format(26).unwrap());
     }
 }

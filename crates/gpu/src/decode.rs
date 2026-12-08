@@ -154,6 +154,10 @@ impl SurfaceHeader {
     pub fn samples(&self) -> u32 {
         1 << ((self.surface_info >> 16) & 3)
     }
+    /// `RB_COLOR_INFO` colour format (bits 16-19), see `res::colour_format`.
+    pub fn colour_format(&self) -> u32 {
+        (self.color_info >> 16) & 0xF
+    }
     /// EDRAM pitch in pixels (`RB_SURFACE_INFO` bits 0-13).
     pub fn pitch(&self) -> u32 {
         self.surface_info & 0x3FFF
@@ -321,6 +325,10 @@ impl Shadows {
         !(s == 1 && d == 0 && o == 0 && sa == 1 && da == 0 && oa == 0)
     }
     /// Colour write mask of render target 0 (bit 0 R .. bit 3 A).
+    pub fn color_mask(&self) -> u32 {
+        self.color_mask
+    }
+    /// Colour write mask of render target 0.
     pub fn color_mask0(&self) -> u32 {
         self.color_mask & 0xF
     }

@@ -141,7 +141,7 @@ pub fn swap(c: &mut PPCContext) {
         let seg = SEGMENT_STATE.load(Ordering::Relaxed);
         let mask = if seg != 0 { mem::r32(d + seg) } else { 0 };
         eprintln!(
-            "[gpu] Swap #{frame} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x}",
+            "[gpu] Swap #{frame} front={front:#x} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x}",
             std::thread::current().name().unwrap_or("?"),
             c.lr as u32,
             mem::r32(d + t::DEV_NEXT_FENCE)
@@ -474,7 +474,7 @@ pub fn resolve(c: &mut PPCContext) {
     let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
     let rect = read_rects(1, u(c.r[5])).first().copied();
     with_gpu("Resolve", |g, st| {
-        g.resolve(st, dest, rect)?;
+        g.resolve(st, flags, dest, rect)?;
         // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL (unused by the animation, flags are 0).
         if flags & 0x300 != 0 {
             g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z)?;

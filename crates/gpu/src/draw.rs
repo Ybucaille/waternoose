@@ -16,8 +16,12 @@ use std::collections::HashMap;
 const TILE_COLOUR: u32 = 0xFFFF_0001;
 const TILE_DEPTH: u32 = 0xFFFF_0002;
 const DUMMY: u32 = 0xFFFF_0003;
+/// Tile colour images of render targets 1..3 (`TILE_COLOUR_N + i`).
+const TILE_COLOUR_N: u32 = 0xFFFF_0010;
+/// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
+const RESOLVE_TMP: u32 = 0xFFFF_0004;
 
-const RING_SIZE: usize = 24 << 20;
+const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
 const UBO_SIZE: usize = 4096;
 
@@ -25,9 +29,25 @@ fn vkerr(e: vk::Result) -> String {
     format!("{e:?}")
 }
 
+/// The colour attachments of a rendering instance: image keys of render targets 0..n.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cols {
+    k: [u32; 4],
+    n: usize,
+}
+
+impl Cols {
+    fn one(k: u32) -> Cols {
+        Cols { k: [k, 0, 0, 0], n: 1 }
+    }
+    fn keys(&self) -> &[u32] {
+        &self.k[..self.n]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Active {
-    colour: u32,
+    colour: Cols,
     depth: Option<u32>,
     area: (u32, u32),
 }
@@ -47,7 +67,8 @@ struct PipeKey {
     bindings: Vec<(u32, u32)>,
     topology: i32,
     blend: u32,
-    colour_mask: u32,
+    /// Format and write mask (`RB_COLOR_MASK` nibble) of each colour attachment.
+    colours: Vec<(i32, u32)>,
     depth: Option<(bool, bool, u32)>,
     cull: (bool, bool, bool),
     samples: u32,
@@ -66,6 +87,9 @@ pub struct Renderer {
     samplers: HashMap<(u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
     cpu_hash: HashMap<u32, u64>,
+    /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
+    /// present another (a front buffer) that aliases the same memory.
+    pub(crate) resolved_base: HashMap<u32, u32>,
     active: Option<Active>,
     tiling: Option<Tiling>,
 }
@@ -80,7 +104,8 @@ impl Renderer {
                         vk::BufferUsageFlags::VERTEX_BUFFER
                             | vk::BufferUsageFlags::INDEX_BUFFER
                             | vk::BufferUsageFlags::UNIFORM_BUFFER
-                            | vk::BufferUsageFlags::TRANSFER_SRC,
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
                     ),
                     None,
                 )
@@ -125,6 +150,7 @@ impl Renderer {
                 samplers: HashMap::new(),
                 default_sampler,
                 cpu_hash: HashMap::new(),
+                resolved_base: HashMap::new(),
                 active: None,
                 tiling: None,
             })
@@ -293,20 +319,45 @@ impl Gpu {
     }
 
     /// The colour/depth keys the next draw or clear renders into.
-    fn target_keys(&mut self, st: &State) -> Result<(u32, Option<u32>), String> {
+    fn target_keys(&mut self, st: &State) -> Result<(Cols, Option<u32>), String> {
         if self.r.tiling.is_some() {
-            // The tile pair stands for the whole frame in EDRAM: same sample count as the surface being tiled.
+            // The tile set stands for the whole frame in EDRAM: same sample count and formats as the surfaces being tiled.
             let samples = if st.render_targets[0] != 0 { decode::read_surface_header(st.render_targets[0]).samples() } else { 1 };
-            self.ensure_image(TILE_COLOUR, 1280, 720, vk::Format::R8G8B8A8_UNORM, Kind::Colour { samples })?;
+            let mut cols = Cols { k: [0; 4], n: 0 };
+            for (i, &o) in st.render_targets.iter().enumerate() {
+                if o == 0 && i > 0 {
+                    break;
+                }
+                let fmt = if o == 0 { vk::Format::R8G8B8A8_UNORM } else { crate::res::colour_format(decode::read_surface_header(o).colour_format()) };
+                let key = if i == 0 { TILE_COLOUR } else { TILE_COLOUR_N + i as u32 };
+                self.ensure_image(key, 1280, 720, fmt, Kind::Colour { samples })?;
+                cols.k[i] = key;
+                cols.n += 1;
+            }
             let df = self.depth_format();
             self.ensure_image(TILE_DEPTH, 1280, 720, df, Kind::Depth { samples })?;
-            return Ok((TILE_COLOUR, Some(TILE_DEPTH)));
+            return Ok((cols, Some(TILE_DEPTH)));
         }
         let rt = st.render_targets[0];
         if rt == 0 {
             return Err("no render target".into());
         }
         self.surface_image(rt, false)?;
+        let mut cols = Cols::one(rt);
+        for &o in &st.render_targets[1..] {
+            if o == 0 {
+                break;
+            }
+            // Attachments of one rendering instance share a sample count and (here) a size.
+            self.surface_image(o, false)?;
+            let (a, b) = (&self.images[&rt], &self.images[&o]);
+            if (a.samples, a.width, a.height) != (b.samples, b.width, b.height) {
+                crate::native::warn_once(&format!("render target {o:#x} differs from {rt:#x} in size or samples: dropped"));
+                break;
+            }
+            cols.k[cols.n] = o;
+            cols.n += 1;
+        }
         let depth = if st.depth != 0 {
             self.surface_image(st.depth, true)?;
             // Attachments of one rendering instance share a sample count.
@@ -319,22 +370,32 @@ impl Gpu {
         } else {
             None
         };
-        Ok((rt, depth))
+        Ok((cols, depth))
     }
 
     /// Opens a rendering instance on (`colour`, `depth`) unless already open there.
-    fn begin_target(&mut self, colour: u32, depth: Option<u32>) -> Result<(), String> {
+    fn begin_target(&mut self, colour: Cols, depth: Option<u32>) -> Result<(), String> {
         if let Some(a) = self.r.active {
             if a.colour == colour && a.depth == depth {
                 return Ok(());
             }
         }
         self.end_rendering();
-        self.transition(colour, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        let (cw, ch, cview) = {
-            let i = &self.images[&colour];
-            (i.width, i.height, i.view)
+        let (cw, ch) = {
+            let i = &self.images[&colour.k[0]];
+            (i.width, i.height)
         };
+        let mut ca = Vec::new();
+        for &k in colour.keys() {
+            self.transition(k, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            ca.push(
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(self.images[&k].view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE),
+            );
+        }
         let (mut w, mut h) = (cw, ch);
         let dview = depth.map(|d| {
             self.transition(d, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -342,11 +403,6 @@ impl Gpu {
             (w, h) = (w.min(i.width), h.min(i.height));
             i.view
         });
-        let ca = [vk::RenderingAttachmentInfo::default()
-            .image_view(cview)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
         let da = dview.map(|v| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(v)
@@ -385,11 +441,13 @@ impl Gpu {
         let mut att = Vec::new();
         if do_colour {
             let ch = |s: u32| ((colour >> s) & 0xFF) as f32 / 255.0;
-            att.push(vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                color_attachment: 0,
-                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [ch(16), ch(8), ch(0), ch(24)] } },
-            });
+            for i in 0..a.colour.n as u32 {
+                att.push(vk::ClearAttachment {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    color_attachment: i,
+                    clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [ch(16), ch(8), ch(0), ch(24)] } },
+                });
+            }
         }
         if do_depth && a.depth.is_some() {
             att.push(vk::ClearAttachment {
@@ -452,15 +510,76 @@ impl Gpu {
         self.copy_to_texture(TILE_COLOUR, dest, None)
     }
 
-    /// `Resolve`: the current colour surface (source rectangle, or the destination's extent) into `dest`.
-    pub fn resolve(&mut self, st: &State, dest: u32, src: Option<Rect>) -> Result<(), String> {
+    /// `Resolve(flags)`: a colour surface (`D3DRESOLVE_RENDERTARGET0..3` = index 0..3 in the low two bits), or the
+    /// depth surface when `D3DRESOLVE_DEPTHSTENCIL` (4) is set, from the source rectangle (or the destination's
+    /// extent) into `dest`, converting formats when they differ.
+    pub fn resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
         if dest == 0 {
             return Ok(());
         }
+        if flags & 0x4 != 0 {
+            if self.r.tiling.is_some() {
+                self.target_keys(st)?;
+                return self.resolve_depth(TILE_DEPTH, dest, src);
+            }
+            if st.depth == 0 {
+                return Err("depth resolve without a depth surface".into());
+            }
+            self.surface_image(st.depth, true)?;
+            return self.resolve_depth(st.depth, dest, src);
+        }
         let (c, _) = self.target_keys(st)?;
-        self.copy_to_texture(c, dest, src)
+        let idx = (flags & 3) as usize;
+        if idx >= c.n {
+            return Err(format!("resolve of render target {idx}, only {} bound", c.n));
+        }
+        self.copy_to_texture(c.k[idx], dest, src)
+    }
+
+    /// Depth read-back: the depth aspect copied through the ring into a texture of 32-bit floats.
+    fn resolve_depth(&mut self, depth: u32, dest: u32, rect: Option<Rect>) -> Result<(), String> {
+        self.texture_image(dest)?;
+        let (dw, dh, dfmt) = {
+            let d = &self.images[&dest];
+            (d.width, d.height, d.format)
+        };
+        let (sw, sh, sfmt, samples, simg) = {
+            let s = &self.images[&depth];
+            (s.width, s.height, s.format, s.samples, s.image)
+        };
+        if dfmt != vk::Format::R32_SFLOAT || sfmt != vk::Format::D32_SFLOAT_S8_UINT || samples > 1 {
+            return Err(format!("depth resolve {depth:#x} {sfmt:?} x{samples} into {dest:#x} {dfmt:?} not handled"));
+        }
+        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh));
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let off = self.ring_alloc(w as usize * h as usize * 4, 16)?;
+        self.transition(depth, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let layers = |a| vk::ImageSubresourceLayers { aspect_mask: a, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let down = vk::BufferImageCopy::default()
+            .buffer_offset(off as u64)
+            .image_subresource(layers(vk::ImageAspectFlags::DEPTH))
+            .image_offset(vk::Offset3D { x: l as i32, y: tp as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let up = vk::BufferImageCopy::default()
+            .buffer_offset(off as u64)
+            .image_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let dimg = self.images[&dest].image;
+        let ring = self.r.ring;
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // SAFETY: recording outside a rendering instance, layouts set above, region inside the ring.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[down]);
+            self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            self.device.cmd_copy_buffer_to_image(self.cmd, ring, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[up]);
+        }
+        self.note_resolved(dest);
+        Ok(())
     }
 
     fn copy_to_texture(&mut self, src_key: u32, dest: u32, rect: Option<Rect>) -> Result<(), String> {
@@ -473,16 +592,12 @@ impl Gpu {
             let s = &self.images[&src_key];
             (s.width, s.height, s.format, s.image)
         };
-        if sfmt != dfmt {
-            return Err(format!("resolve {src_key:#x} {sfmt:?} into {dest:#x} {dfmt:?}: formats differ"));
-        }
-        let (l, tp, w, h) = match rect {
-            Some((l, tp, r, b)) => (l.max(0) as u32, tp.max(0) as u32, (r - l).max(0) as u32, (b - tp).max(0) as u32),
-            None => (0, 0, dw, dh),
-        };
-        let (w, h) = (w.min(sw.saturating_sub(l)).min(dw), h.min(sh.saturating_sub(tp)).min(dh));
+        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh));
         if w == 0 || h == 0 {
             return Ok(());
+        }
+        if sfmt != dfmt {
+            return self.blit_to_texture(src_key, dest, (l, tp, w, h));
         }
         self.transition(src_key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -505,8 +620,59 @@ impl Gpu {
                 self.device.cmd_copy_image(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
             }
         }
-        self.images.get_mut(&dest).unwrap().resolved = true;
+        self.note_resolved(dest);
         Ok(())
+    }
+
+    /// Resolve with a conversion (`sfmt` differs from the texture's): a nearest-neighbour blit, after a
+    /// multisample resolve into a single-sample copy when needed.
+    fn blit_to_texture(&mut self, src_key: u32, dest: u32, (l, tp, w, h): (u32, u32, u32, u32)) -> Result<(), String> {
+        let (sfmt, dfmt, samples, (sw, sh)) = {
+            let (s, d) = (&self.images[&src_key], &self.images[&dest]);
+            (s.format, d.format, s.samples, (s.width, s.height))
+        };
+        for f in [sfmt, dfmt] {
+            // SAFETY: valid instance and physical device.
+            let p = unsafe { self.instance.get_physical_device_format_properties(self.phys, f) };
+            let need = if f == sfmt { vk::FormatFeatureFlags::BLIT_SRC } else { vk::FormatFeatureFlags::BLIT_DST };
+            if !p.optimal_tiling_features.contains(need) {
+                return Err(format!("resolve {src_key:#x} {sfmt:?} into {dest:#x} {dfmt:?}: blit not supported"));
+            }
+        }
+        let mut src = src_key;
+        if samples > 1 {
+            self.ensure_image(RESOLVE_TMP, sw, sh, sfmt, Kind::Colour { samples: 1 })?;
+            self.transition(src_key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            self.transition(RESOLVE_TMP, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let r = vk::ImageResolve { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: layers, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: sw, height: sh, depth: 1 } };
+            // SAFETY: recording outside a rendering instance, layouts set above.
+            unsafe { self.device.cmd_resolve_image(self.cmd, self.images[&src_key].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.images[&RESOLVE_TMP].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[r]) };
+            src = RESOLVE_TMP;
+        }
+        self.transition(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let off = |x: u32, y: u32| vk::Offset3D { x: x as i32, y: y as i32, z: 1 };
+        let blit = vk::ImageBlit {
+            src_subresource: layers,
+            src_offsets: [vk::Offset3D { x: l as i32, y: tp as i32, z: 0 }, off(l + w, tp + h)],
+            dst_subresource: layers,
+            dst_offsets: [vk::Offset3D::default(), off(w, h)],
+        };
+        // SAFETY: recording outside a rendering instance, layouts set above.
+        unsafe {
+            self.device.cmd_blit_image(self.cmd, self.images[&src].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.images[&dest].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::NEAREST);
+        }
+        self.note_resolved(dest);
+        Ok(())
+    }
+
+    /// Marks texture `dest` as holding rendered pixels and records which memory it stands for.
+    fn note_resolved(&mut self, dest: u32) {
+        self.images.get_mut(&dest).unwrap().resolved = true;
+        let base = decode::read_texture_header(dest).base;
+        self.r.resolved_base.insert(base, dest);
     }
 
     fn dummy(&mut self) -> Result<(), String> {
@@ -634,8 +800,15 @@ impl Gpu {
         }
         let b = key.blend;
         let enabled = b != 0;
-        let mask = if key.ps == 0 { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::from_raw(key.colour_mask & 0xF) };
-        let att = [vk::PipelineColorBlendAttachmentState::default()
+        let att: Vec<_> = key
+            .colours
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, m))| {
+                let mask = if key.ps == 0 { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::from_raw(m & 0xF) };
+                // Only RB_BLENDCONTROL0 is tracked: the other targets of a MRT draw are written unblended.
+                let (enabled, b) = if i == 0 { (enabled, b) } else { (false, 0) };
+                vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(mask)
             .blend_enable(enabled)
             .src_color_blend_factor(blend_factor(b & 0x1F))
@@ -643,11 +816,13 @@ impl Gpu {
             .dst_color_blend_factor(blend_factor((b >> 8) & 0x1F))
             .src_alpha_blend_factor(blend_factor((b >> 16) & 0x1F))
             .alpha_blend_op(blend_op((b >> 21) & 7))
-            .dst_alpha_blend_factor(blend_factor((b >> 24) & 0x1F))];
+            .dst_alpha_blend_factor(blend_factor((b >> 24) & 0x1F))
+            })
+            .collect();
         let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
         let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let cfmt = [vk::Format::R8G8B8A8_UNORM];
+        let cfmt: Vec<vk::Format> = key.colours.iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
         let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
         if let Some(d) = depth_fmt {
             ri = ri.depth_attachment_format(d).stencil_attachment_format(d);
@@ -684,19 +859,20 @@ impl Gpu {
             (psh.address, psh.meta.samplers.clone())
         };
         let elements = st.elements(st.decl).ok_or("no vertex declaration")?.to_vec();
-        let (topology, quad) = match prim {
-            1 => (vk::PrimitiveTopology::POINT_LIST, false),
-            2 => (vk::PrimitiveTopology::LINE_LIST, false),
-            3 => (vk::PrimitiveTopology::LINE_STRIP, false),
-            4 | 8 => (vk::PrimitiveTopology::TRIANGLE_LIST, false),
-            5 => (vk::PrimitiveTopology::TRIANGLE_FAN, false),
-            6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, false),
-            13 => (vk::PrimitiveTopology::TRIANGLE_LIST, true),
+        let (topology, quad, rect) = match prim {
+            1 => (vk::PrimitiveTopology::POINT_LIST, false, false),
+            2 => (vk::PrimitiveTopology::LINE_LIST, false, false),
+            3 => (vk::PrimitiveTopology::LINE_STRIP, false, false),
+            4 => (vk::PrimitiveTopology::TRIANGLE_LIST, false, false),
+            5 => (vk::PrimitiveTopology::TRIANGLE_FAN, false, false),
+            6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, false, false),
+            8 => (vk::PrimitiveTopology::TRIANGLE_LIST, false, true),
+            13 => (vk::PrimitiveTopology::TRIANGLE_LIST, true, false),
             p => return Err(format!("primitive type {p}")),
         };
 
         // Vertex range and indices.
-        let (first_vertex, vcount, indices): (u32, u32, Option<Vec<u16>>) = match src {
+        let (first_vertex, mut vcount, indices): (u32, u32, Option<Vec<u16>>) = match src {
             Source::Streams { start, count } => (start, count, None),
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
@@ -768,6 +944,36 @@ impl Gpu {
         let mut bindings: Vec<(u32, u32)> = stream_off.iter().map(|(&s, &(_, stride))| (s, stride)).collect();
         bindings.sort_unstable();
 
+        // A rectangle list gives three corners per rectangle; the fourth is built here (see `extrapolate`).
+        if rect {
+            let nrect = (vcount / 3) as usize;
+            for &(s, stride) in &bindings {
+                let stride = stride as usize;
+                let (off, _) = stream_off[&s];
+                let raw = self.ring_slice(off, nrect * 3 * stride).to_vec();
+                let els: Vec<(vk::Format, usize)> = attrs.iter().filter(|a| a.1 == s).map(|a| (vk::Format::from_raw(a.2), a.3 as usize)).collect();
+                let new_off = self.ring_alloc(nrect * 4 * stride, 16)?;
+                let out = self.ring_slice(new_off, nrect * 4 * stride);
+                for r in 0..nrect {
+                    let v = |k: usize| &raw[(r * 3 + k) * stride..(r * 3 + k + 1) * stride];
+                    let o = r * 4 * stride;
+                    for k in 0..3 {
+                        out[o + k * stride..o + (k + 1) * stride].copy_from_slice(v(k));
+                    }
+                    // Unknown attribute bytes of the fourth vertex: those of the third.
+                    out[o + 3 * stride..o + 4 * stride].copy_from_slice(v(2));
+                    for &(f, eo) in &els {
+                        let n = crate::res::format_bytes(f);
+                        if eo + n <= stride {
+                            let (a, b, c) = (&v(0)[eo..eo + n], &v(1)[eo..eo + n], &v(2)[eo..eo + n]);
+                            extrapolate(f, a, b, c, &mut out[o + 3 * stride + eo..o + 3 * stride + eo + n]);
+                        }
+                    }
+                }
+                stream_off.insert(s, (new_off, stride as u32));
+            }
+            vcount = nrect as u32 * 4;
+        }
         // Index data: the draw's own indices, or a triangle list for a quad list.
         let (idx_off, idx_count, vertex_offset): (Option<usize>, u32, i32) = if let Some(idx) = &indices {
             let off = self.ring_alloc(idx.len() * 2, 4)?;
@@ -776,6 +982,19 @@ impl Gpu {
                 d[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
             }
             (Some(off), idx.len() as u32, -(min_index as i32))
+        } else if rect {
+            let rects = vcount / 4;
+            let off = self.ring_alloc(rects as usize * 12, 4)?;
+            let d = self.ring_slice(off, rects as usize * 12);
+            for q in 0..rects as u16 {
+                // Corners 0 (top left), 1 (top right), 2 (bottom left), 3 (opposite 0): two triangles.
+                for (k, v) in [0u16, 1, 2, 1, 3, 2].iter().enumerate() {
+                    let x = (q * 4 + v).to_le_bytes();
+                    let o = (q as usize * 6 + k) * 2;
+                    d[o..o + 2].copy_from_slice(&x);
+                }
+            }
+            (Some(off), rects * 6, 0)
         } else if quad {
             let quads = vcount / 4;
             let off = self.ring_alloc(quads as usize * 12, 4)?;
@@ -853,10 +1072,10 @@ impl Gpu {
             bindings: bindings.clone(),
             topology: topology.as_raw(),
             blend: if sh.blend_enabled() { sh.blend_control0 } else { 0 },
-            colour_mask: sh.color_mask0(),
+            colours: ckey.keys().iter().enumerate().map(|(i, k)| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF)).collect(),
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             cull: sh.cull(),
-            samples: self.images[&ckey].samples,
+            samples: self.images[&ckey.k[0]].samples,
         };
         let pipe = self.pipeline(&key, depth_fmt)?;
         self.begin_target(ckey, dkey)?;
@@ -966,9 +1185,110 @@ mod tests {
     }
 
     #[test]
+    fn rect_list_fourth_corner() {
+        let le = |v: [f32; 3]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut out = [0u8; 12];
+        extrapolate(vk::Format::R32G32B32_SFLOAT, &le([-1.0, 1.0, 0.0]), &le([1.0, 1.0, 0.0]), &le([-1.0, -1.0, 0.0]), &mut out);
+        assert_eq!(out.to_vec(), le([1.0, -1.0, 0.0]));
+        let h = |v: [f32; 2]| v.iter().flat_map(|x| f32_to_half(*x).to_le_bytes()).collect::<Vec<u8>>();
+        let mut o2 = [0u8; 4];
+        extrapolate(vk::Format::R16G16_SFLOAT, &h([0.0, 1.0]), &h([1.0, 1.0]), &h([0.0, 0.0]), &mut o2);
+        assert_eq!(o2.to_vec(), h([1.0, 0.0]));
+        assert_eq!(half_to_f32(f32_to_half(0.0625)), 0.0625);
+        assert_eq!(half_to_f32(f32_to_half(-3.5)), -3.5);
+        let mut o3 = [0u8; 4];
+        extrapolate(vk::Format::R8G8B8A8_UNORM, &[0, 0, 0, 255], &[255, 0, 0, 255], &[0, 255, 0, 255], &mut o3);
+        assert_eq!(o3, [255, 255, 0, 255]);
+    }
+
+    #[test]
     fn blend_codes() {
         assert_eq!(blend_factor(6), vk::BlendFactor::SRC_ALPHA);
         assert_eq!(blend_factor(7), vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
         assert_eq!(blend_op(4), vk::BlendOp::REVERSE_SUBTRACT);
+    }
+}
+
+/// The fourth corner of a Xenos rectangle list from the first three: `b + c - a` per component (the
+/// rectangle's corners are `a`, `b` and `c` with `a` the one shared by both edges). Formats that cannot be
+/// interpolated linearly keep `c`'s bytes (the caller pre-fills them).
+fn extrapolate(f: vk::Format, a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) {
+    use vk::Format as F;
+    let f32s = |x: &[u8]| -> Vec<f32> { x.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    match f {
+        F::R32_SFLOAT | F::R32G32_SFLOAT | F::R32G32B32_SFLOAT | F::R32G32B32A32_SFLOAT => {
+            let (a, b, c) = (f32s(a), f32s(b), f32s(c));
+            for (i, o) in out.chunks_mut(4).enumerate() {
+                o.copy_from_slice(&(b[i] + c[i] - a[i]).to_le_bytes());
+            }
+        }
+        F::R16G16_SFLOAT | F::R16G16B16A16_SFLOAT => {
+            let h = |x: &[u8]| -> Vec<f32> { x.chunks(2).map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
+            let (a, b, c) = (h(a), h(b), h(c));
+            for (i, o) in out.chunks_mut(2).enumerate() {
+                o.copy_from_slice(&f32_to_half(b[i] + c[i] - a[i]).to_le_bytes());
+            }
+        }
+        F::R16G16_SNORM | F::R16G16B16A16_SNORM => {
+            for (i, o) in out.chunks_mut(2).enumerate() {
+                let g = |x: &[u8]| i32::from(i16::from_le_bytes([x[2 * i], x[2 * i + 1]]));
+                o.copy_from_slice(&((g(b) + g(c) - g(a)).clamp(-32767, 32767) as i16).to_le_bytes());
+            }
+        }
+        F::R8G8B8A8_UNORM => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (i32::from(b[i]) + i32::from(c[i]) - i32::from(a[i])).clamp(0, 255) as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 0x1F, h & 0x3FF);
+    let v = match e {
+        0 => f32::from(m) * 2f32.powi(-24),
+        31 => if m == 0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + f32::from(m) / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    };
+    if s == 1 { -v } else { v }
+}
+
+fn f32_to_half(v: f32) -> u16 {
+    let s = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = v.abs();
+    if a.is_nan() {
+        return 0x7E00;
+    }
+    if a >= 65520.0 {
+        return s | 0x7C00;
+    }
+    if a < 2f32.powi(-14) {
+        return s | (a * 2f32.powi(24)).round() as u16;
+    }
+    let e = a.log2().floor() as i32;
+    let m = ((a / 2f32.powi(e) - 1.0) * 1024.0).round() as u32;
+    s | (((e + 15) as u32) << 10).wrapping_add(m) as u16
+}
+
+/// Source rectangle of a Resolve (or the destination's extent) clipped to both images: left, top, width, height.
+fn clip_rect(rect: Option<Rect>, (sw, sh): (u32, u32), (dw, dh): (u32, u32)) -> (u32, u32, u32, u32) {
+    let (l, tp, w, h) = match rect {
+        Some((l, tp, r, b)) => (l.max(0) as u32, tp.max(0) as u32, (r - l).max(0) as u32, (b - tp).max(0) as u32),
+        None => (0, 0, dw, dh),
+    };
+    (l, tp, w.min(sw.saturating_sub(l)).min(dw), h.min(sh.saturating_sub(tp)).min(dh))
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    #[test]
+    fn clipping() {
+        assert_eq!(clip_rect(None, (640, 352), (320, 176)), (0, 0, 320, 176));
+        assert_eq!(clip_rect(Some((600, 300, 700, 400)), (640, 352), (320, 176)), (600, 300, 40, 52));
+        assert_eq!(clip_rect(Some((-5, 0, 10, 10)), (640, 352), (320, 176)), (0, 0, 15, 10));
+        assert_eq!(clip_rect(Some((700, 0, 800, 10)), (640, 352), (640, 352)).2, 0);
     }
 }

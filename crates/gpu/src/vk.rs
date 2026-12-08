@@ -405,6 +405,9 @@ impl Gpu {
 
         self.ensure_recording()?;
         self.end_rendering();
+        // The front buffer's header may alias the memory of the texture the game resolved into.
+        let aliased = (front_obj != 0).then(|| crate::decode::read_texture_header(front_obj).base).and_then(|b| self.r.resolved_base.get(&b).copied());
+        let front_obj = aliased.filter(|k| self.images.contains_key(k)).unwrap_or(front_obj);
         let key = if self.images.contains_key(&front_obj) {
             self.last_front = front_obj;
             front_obj
