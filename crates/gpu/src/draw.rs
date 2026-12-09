@@ -48,6 +48,15 @@ impl Cols {
     }
 }
 
+/// A full-target clear folded into the load ops of the rendering instance it opens: colour (all attachments),
+/// depth and stencil values, each `None` when that part is not cleared.
+#[derive(Clone, Copy)]
+struct ClearOp {
+    colour: Option<[f32; 4]>,
+    depth: Option<f32>,
+    stencil: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Active {
     colour: Cols,
@@ -551,7 +560,11 @@ impl Gpu {
                 let b = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-                self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[b], &[], &[]);
+                // Attachment writes only (store ops land in these stages); the dependency chain from earlier
+                // transfers goes through the layout barriers, whose destination is ALL_COMMANDS.
+                let writes = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                let uses = writes | vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER;
+                self.device.cmd_pipeline_barrier(self.cmd, writes, uses, vk::DependencyFlags::empty(), &[b], &[], &[]);
             }
         }
     }
@@ -640,9 +653,15 @@ impl Gpu {
 
     /// Opens a rendering instance on (`colour`, `depth`) unless already open there.
     fn begin_target(&mut self, colour: Cols, depth: Option<u32>) -> Result<(), String> {
+        self.begin_target_clearing(colour, depth, None).map(|_| ())
+    }
+
+    /// As `begin_target`; `clear` is applied as load ops when a new instance is opened (returns `true`): the
+    /// attachment contents are then never read from memory. Otherwise the caller clears inside the open instance.
+    fn begin_target_clearing(&mut self, colour: Cols, depth: Option<u32>, clear: Option<ClearOp>) -> Result<bool, String> {
         if let Some(a) = self.r.active {
             if a.colour == colour && a.depth == depth {
-                return Ok(());
+                return Ok(false);
             }
         }
         self.end_rendering();
@@ -665,7 +684,8 @@ impl Gpu {
                 vk::RenderingAttachmentInfo::default()
                     .image_view(self.images[&k].view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .load_op(if clear.is_some_and(|c| c.colour.is_some()) { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: clear.and_then(|c| c.colour).unwrap_or([0.0; 4]) } })
                     .store_op(vk::AttachmentStoreOp::STORE),
             );
         }
@@ -676,19 +696,26 @@ impl Gpu {
             (w, h) = (w.min(i.width), h.min(i.height));
             i.view
         });
-        let da = dview.map(|v| {
+        let ds_att = |v: vk::ImageView, z: Option<f32>, st: Option<u32>| {
+            let (op, val) = match (z, st) {
+                (None, None) => (vk::AttachmentLoadOp::LOAD, vk::ClearDepthStencilValue::default()),
+                (z, st) => (vk::AttachmentLoadOp::CLEAR, vk::ClearDepthStencilValue { depth: z.unwrap_or(0.0), stencil: st.unwrap_or(0) }),
+            };
             vk::RenderingAttachmentInfo::default()
                 .image_view(v)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
+                .load_op(op)
+                .clear_value(vk::ClearValue { depth_stencil: val })
                 .store_op(vk::AttachmentStoreOp::STORE)
-        });
+        };
+        let da = dview.map(|v| ds_att(v, clear.and_then(|c| c.depth), None));
+        let sa = dview.map(|v| ds_att(v, None, clear.and_then(|c| c.stencil)));
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } })
             .layer_count(1)
             .color_attachments(&ca);
-        if let Some(d) = da.as_ref() {
-            info = info.depth_attachment(d).stencil_attachment(d);
+        if let (Some(d), Some(st)) = (da.as_ref(), sa.as_ref()) {
+            info = info.depth_attachment(d).stencil_attachment(st);
         }
         // SAFETY: recording, no open rendering instance, attachments in the layouts given.
         unsafe { self.device.cmd_begin_rendering(self.cmd, &info) };
@@ -700,20 +727,33 @@ impl Gpu {
             p.draws = 0;
         }
         self.r.active = Some(Active { colour, depth, area: (w, h) });
-        Ok(())
+        Ok(true)
     }
 
     /// `Clear(flags, colour, z)`: D3DCLEAR_TARGET 0xF, ZBUFFER 0x10, STENCIL 0x20 (360 values).
     pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: u32, z: f32, stencil: u32) -> Result<(), String> {
         self.ensure_recording()?;
         let (c, d) = self.target_keys(st)?;
-        self.begin_target(c, d)?;
+        let full = rects.is_empty() && (flags & 0xF == 0xF || flags & 0xF == 0 || c.n == 0);
+        let op = full.then(|| ClearOp {
+            colour: (flags & 0xF != 0).then(|| Self::clear_colour(colour)),
+            depth: (flags & 0x10 != 0 && d.is_some()).then_some(z.clamp(0.0, 1.0)),
+            stencil: (flags & 0x20 != 0 && d.is_some()).then_some(stencil & 0xFF),
+        });
+        if self.begin_target_clearing(c, d, op)? && op.is_some() {
+            return Ok(());
+        }
         if flags & 0xF != 0 && flags & 0xF != 0xF {
             // A per-channel clear would need a masked draw; the animation only clears all channels or none.
             crate::native::warn_once(&format!("Clear: partial colour channels {:#x} cleared as a whole", flags & 0xF));
         }
         self.clear_attachments(rects, flags & 0xF != 0, flags & 0x30, colour, z, stencil);
         Ok(())
+    }
+
+    fn clear_colour(colour: u32) -> [f32; 4] {
+        let ch = |s: u32| ((colour >> s) & 0xFF) as f32 / 255.0;
+        [ch(16), ch(8), ch(0), ch(24)]
     }
 
     fn clear_attachments(&mut self, rects: &[Rect], do_colour: bool, ds: u32, colour: u32, z: f32, stencil: u32) {
@@ -780,8 +820,8 @@ impl Gpu {
         }
         self.r.tiling = Some(Tiling { rect: u });
         let (c, d) = self.target_keys(st)?;
-        self.begin_target(c, d)?;
-        if clear {
+        let op = clear.then(|| ClearOp { colour: Some(Self::clear_colour(colour)), depth: Some(z.clamp(0.0, 1.0)), stencil: Some(stencil & 0xFF) });
+        if !self.begin_target_clearing(c, d, op)? && clear {
             self.clear_attachments(&[], true, 0x30, colour, z, stencil);
         }
         Ok(())
