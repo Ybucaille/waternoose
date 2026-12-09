@@ -737,6 +737,9 @@ impl Gpu {
     fn note_resolved(&mut self, dest: u32) {
         self.images.get_mut(&dest).unwrap().resolved = true;
         let base = decode::read_texture_header(dest).base;
+        if crate::native::log_frame() {
+            eprintln!("[gpu]    resolved dest {dest:#x} base {base:#x}");
+        }
         self.r.resolved_base.insert(base, dest);
     }
 
@@ -1134,7 +1137,19 @@ impl Gpu {
         let mut bound = Vec::new();
         for s in &samplers {
             let slot = s.fetch_constant;
-            let obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            let mut obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            // A texture header may alias memory an earlier Resolve wrote through another header: sample that image.
+            if obj != 0 {
+                let h = decode::read_texture_header(obj);
+                if let Some(&k) = self.r.resolved_base.get(&h.base) {
+                    if k != obj && self.images.get(&k).is_some_and(|i| i.resolved && i.width == h.width && i.height == h.height && i.depth == 1) {
+                        if crate::native::log_frame() {
+                            eprintln!("[gpu]    texture {obj:#x} aliases the resolve target {k:#x} (base {:#x})", h.base);
+                        }
+                        obj = k;
+                    }
+                }
+            }
             // A shader declaring a 3D texture needs a volume view, and a 2D one a plane: a mismatch gets the fallback.
             let want_volume = s.dimension == "D3";
             let dummy = |me: &mut Gpu| -> Result<Bound, String> {
@@ -1167,7 +1182,7 @@ impl Gpu {
                 continue;
             }
             if crate::native::log_frame() {
-                eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x}", decode::read_texture_header(obj).base);
+                eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x} | device fc base {:#x} {}x{} fmt {} -> resolved by base {:?}", decode::read_texture_header(obj).base, fc.base, fc.width, fc.height, fc.format, self.r.resolved_base.get(&decode::read_texture_header(obj).base));
             }
             if !resolved {
                 let hdr = decode::read_texture_header(obj);
