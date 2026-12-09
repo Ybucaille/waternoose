@@ -382,7 +382,12 @@ impl Gpu {
         }
         let rt = st.render_targets[0];
         if rt == 0 {
-            return Err("no render target".into());
+            // Depth-only pass (shadow maps, depth pre-pass): no colour attachment at all.
+            if st.depth == 0 {
+                return Err("no render target".into());
+            }
+            self.surface_image(st.depth, true)?;
+            return Ok((Cols { k: [0; 4], n: 0 }, Some(st.depth)));
         }
         self.surface_image(rt, false)?;
         let mut cols = Cols::one(rt);
@@ -431,7 +436,7 @@ impl Gpu {
             }
         }
         let (cw, ch) = {
-            let i = &self.images[&colour.k[0]];
+            let i = &self.images[if colour.n > 0 { &colour.k[0] } else { depth.as_ref().ok_or("rendering without attachments")? }];
             (i.width, i.height)
         };
         let mut ca = Vec::new();
@@ -1192,7 +1197,7 @@ impl Gpu {
             colours: ckey.keys().iter().enumerate().map(|(i, k)| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF)).collect(),
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             cull: sh.cull(),
-            samples: self.images[&ckey.k[0]].samples,
+            samples: self.images[if ckey.n > 0 { &ckey.k[0] } else { dkey.as_ref().ok_or("no attachments")? }].samples,
         };
         let pipe = self.pipeline(&key, depth_fmt)?;
         self.begin_target(ckey, dkey)?;
