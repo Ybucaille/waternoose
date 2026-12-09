@@ -305,7 +305,10 @@ impl Gpu {
             self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
             self.r.recording = false;
             self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
+            let t0 = std::time::Instant::now();
             self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+            FLUSH_STATS.lock().unwrap().0 += 1;
+            FLUSH_STATS.lock().unwrap().1 += t0.elapsed().as_secs_f64();
             self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
         self.ensure_recording()
@@ -790,6 +793,7 @@ impl Gpu {
         let mut words = vec![0u8; src_len];
         swap_copy(&mut words, src, f.endian);
         let off = self.ring_alloc(out_len, 16)?;
+        RING_BYTES[1].fetch_add(out_len as u64, std::sync::atomic::Ordering::Relaxed);
         let dst = self.ring_slice(off, out_len);
         if f.tiled && volume {
             tiling::untile_3d(&words, dst, (wb, hb, d), bpb);
@@ -963,7 +967,7 @@ impl Gpu {
         };
 
         // Vertex range and indices.
-        let (first_vertex, mut vcount, indices): (u32, u32, Option<Vec<u16>>) = match src {
+        let (first_vertex, mut vcount, mut indices): (u32, u32, Option<Vec<u16>>) = match src {
             Source::Streams { start, count } => (start, count, None),
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
@@ -993,6 +997,33 @@ impl Gpu {
                 (first, u32::from(max - min) + 1, Some(idx))
             }
         };
+        // Draws index sparsely into big shared buffers: upload only the vertices the indices reach (renumbered)
+        // rather than the whole min..max range, which cost hundreds of MB of ring per frame.
+        let mut gather: Option<Vec<u32>> = None;
+        if let (Some(idx), Source::Indexed { base_vertex, .. }) = (indices.as_mut(), src) {
+            let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0) as usize;
+            let range = vcount as usize;
+            if range > 64 {
+                let mut rank = vec![u16::MAX; range];
+                for &i in idx.iter().filter(|&&i| i != 0xFFFF) {
+                    rank[i as usize - min] = 0;
+                }
+                let mut used = Vec::new();
+                for (k, r) in rank.iter_mut().enumerate() {
+                    if *r == 0 {
+                        *r = used.len() as u16;
+                        used.push((min + k) as i64 + i64::from(base_vertex));
+                    }
+                }
+                if used.len() * 2 < range {
+                    for i in idx.iter_mut().filter(|i| **i != 0xFFFF) {
+                        *i = rank[*i as usize - min];
+                    }
+                    vcount = used.len() as u32;
+                    gather = Some(used.into_iter().map(|v| v.max(0) as u32).collect());
+                }
+            }
+        }
         let min_index = match (&indices, src) {
             (Some(i), _) => u32::from(i.iter().copied().filter(|&x| x != 0xFFFF).min().unwrap_or(0)),
             _ => 0,
@@ -1045,8 +1076,17 @@ impl Gpu {
                 }
                 let len = vcount as usize * stride as usize;
                 let off = self.ring_alloc(len, 16)?;
-                let from = guest_bytes(base + first_vertex * stride, len);
-                swap_copy(self.ring_slice(off, len), from, 2);
+                RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                if let Some(g) = &gather {
+                    let st_ = stride as usize;
+                    let dst = self.ring_slice(off, len);
+                    for (k, &v) in g.iter().enumerate() {
+                        swap_copy(&mut dst[k * st_..(k + 1) * st_], guest_bytes(base + v * stride, st_), 2);
+                    }
+                } else {
+                    let from = guest_bytes(base + first_vertex * stride, len);
+                    swap_copy(self.ring_slice(off, len), from, 2);
+                }
                 v.insert((off, stride));
             }
             attrs.push((va.location, stream, fmt.as_raw(), u32::from(el.offset)));
@@ -1429,3 +1469,15 @@ mod clip_tests {
         assert_eq!(clip_rect(Some((700, 0, 800, 10)), (640, 352), (640, 352)).2, 0);
     }
 }
+
+/// Mid-frame ring flushes since the last call: (count, seconds spent waiting for the fence).
+static FLUSH_STATS: std::sync::Mutex<(u32, f64)> = std::sync::Mutex::new((0, 0.0));
+
+pub(crate) fn take_flush_stats() -> (u32, f64, u64, u64) {
+    let (n, t) = std::mem::take(&mut *FLUSH_STATS.lock().unwrap());
+    let take = |i: usize| RING_BYTES[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+    (n, t, take(0), take(1))
+}
+
+/// Ring bytes since the last report: vertex streams, CPU texture uploads.
+static RING_BYTES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];

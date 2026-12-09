@@ -153,11 +153,18 @@ pub fn nothing(c: &mut PPCContext) {
     noop(c);
 }
 
+fn fps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WN_FPS_LOG").is_some())
+}
+
+/// Time spent in the device per call kind over the current `WN_FPS_LOG` window: (calls, seconds).
+static TIMES: std::sync::Mutex<std::collections::BTreeMap<String, (u32, f64)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// `WN_FPS_LOG=1`: prints the presentation rate over each 2 s window.
 fn fps_log(frame: u64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static WINDOW: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
-    if !*ON.get_or_init(|| std::env::var_os("WN_FPS_LOG").is_some()) {
+    if !fps_on() {
         return;
     }
     let mut w = WINDOW.lock().unwrap();
@@ -165,6 +172,11 @@ fn fps_log(frame: u64) {
     let secs = start.elapsed().as_secs_f64();
     if secs >= 2.0 {
         eprintln!("[fps] frame {frame}: {:.1} images/s", (frame - first) as f64 / secs);
+        let mut m = TIMES.lock().unwrap();
+        let line: Vec<String> = m.iter().map(|(k, (n, t))| format!("{k} {n}x {t:.2}s")).collect();
+        let (fl, fw, vb, tex) = draw::take_flush_stats();
+        eprintln!("[fps]   in device: {} | ring flushes {fl} waited {fw:.2}s | uploaded vertices {} MB, textures {} MB", line.join(", "), vb >> 20, tex >> 20);
+        m.clear();
         *w = Some((std::time::Instant::now(), frame));
     }
 }
@@ -471,7 +483,15 @@ fn with_gpu(what: &str, f: impl FnOnce(&mut Gpu, &State) -> Result<(), String>) 
     let st = st.get_or_insert_with(State::default);
     let mut g = GPU.lock().unwrap();
     if let Some(g) = g.as_mut() {
-        if let Err(e) = f(g, st) {
+        let t0 = std::time::Instant::now();
+        let r = f(g, st);
+        if fps_on() {
+            let mut m = TIMES.lock().unwrap();
+            let e = m.entry(what.to_string()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += t0.elapsed().as_secs_f64();
+        }
+        if let Err(e) = r {
             if log_frame() {
                 eprintln!("[gpu] f{} FAILED {what}: {e}", frame());
             }
