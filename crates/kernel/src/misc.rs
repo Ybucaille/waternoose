@@ -123,8 +123,20 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
         std::thread::sleep(Duration::from_millis(50));
         let max = std::env::var("WN_AUDIO_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
         crate::sync::wait_for_quiet(Duration::from_millis(50), Duration::from_millis(max));
+        // Absolute deadlines (256 samples at 48 kHz = 16000/3 us): a relative sleep adds its overshoot and the
+        // callback's own time to every period, so each client ran at 5.5-6.3 ms and the mixed stream starved.
+        let start = std::time::Instant::now();
+        let mut n: u64 = 0;
         loop {
-        std::thread::sleep(Duration::from_micros(5333));
+        n += 1;
+        let due = start + Duration::from_nanos(n * 16_000_000_000 / 3 / 1000);
+        let now = std::time::Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        } else if now - due > Duration::from_millis(100) {
+            // Stalled for good (suspended process): resynchronise instead of calling back in a burst.
+            n += (now - due).as_micros() as u64 * 3 / 16_000;
+        }
         let live = AUDIO_CLIENTS.lock().unwrap().get(index as usize).is_some_and(|c| c.0 != 0);
         if live {
             rt::guest_call_args(ctx, cb, &[slot]);

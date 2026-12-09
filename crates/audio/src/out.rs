@@ -88,16 +88,39 @@ static MIXER: Mutex<Option<DriverMixer>> = Mutex::new(None);
 
 /// Queues one stereo frame of render driver `driver`, mixed with the other drivers' frames.
 pub fn submit_driver(driver: u32, samples: Vec<f32>) {
+    note_arrival(driver);
     let done = MIXER.lock().unwrap().get_or_insert_with(Default::default).push(driver, samples);
     for f in done {
         submit_stereo(f);
     }
 }
 
+static ARRIVALS: Mutex<Vec<(u32, Option<Instant>, u64, u64, u64)>> = Mutex::new(Vec::new());
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Statistics: per driver, the number of frames and the mean and maximum gap between them (microseconds).
+fn note_arrival(driver: u32) {
+    let mut a = ARRIVALS.lock().unwrap();
+    let i = a.iter().position(|e| e.0 == driver).unwrap_or_else(|| {
+        a.push((driver, None, 0, 0, 0));
+        a.len() - 1
+    });
+    let now = Instant::now();
+    if let Some(t) = a[i].1 {
+        let d = now.duration_since(t).as_micros() as u64;
+        a[i].2 += 1;
+        a[i].3 += d;
+        a[i].4 = a[i].4.max(d);
+    }
+    a[i].1 = Some(now);
+}
+
 /// Queues interleaved stereo samples; dropped when the writer is more than ~250 ms behind.
 pub fn submit_stereo(samples: Vec<f32>) {
     start();
-    let _ = TX.get().unwrap().lock().unwrap().try_send(samples);
+    if TX.get().unwrap().lock().unwrap().try_send(samples).is_err() {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Downmixes one planar 5.1 frame block (FL, FR, C, LFE, BL, BR: six runs of `n` samples) to interleaved stereo.
@@ -204,6 +227,12 @@ fn writer(rx: std::sync::mpsc::Receiver<Vec<f32>>) {
                 w.header();
             }
             if stats {
+                let lat = if stream.is_null() { 0 } else { pulse().map_or(0, |p| { let mut e = 0; unsafe { (p.latency)(stream, &mut e) } }) };
+                let mut a = ARRIVALS.lock().unwrap();
+                let arr: Vec<String> = a.iter().map(|e| format!("{:x}:n{} mean{}us max{}us", e.0, e.2, e.3 / e.2.max(1), e.4)).collect();
+                for e in a.iter_mut() { e.2 = 0; e.3 = 0; e.4 = 0; }
+                drop(a);
+                eprintln!("[xaudio] latency {} ms, dropped {}, arrivals {}", lat / 1000, DROPPED.load(Ordering::Relaxed), arr.join(" | "));
                 let n = samples.max(1) as f64;
                 eprintln!(
                     "[xaudio] +{} frames ({} total) peak {:.4} rms {:.4}",
@@ -224,7 +253,7 @@ fn open() -> *mut c_void {
         return std::ptr::null_mut();
     };
     let spec = SampleSpec { format: 3 /* PA_SAMPLE_S16LE */, rate: RATE, channels: 2 };
-    let attr = BufferAttr { maxlength: u32::MAX, tlength: RATE * 4 / 10, prebuf: u32::MAX, minreq: u32::MAX, fragsize: u32::MAX };
+    let attr = BufferAttr { maxlength: u32::MAX, tlength: RATE * 4 / 10, prebuf: RATE * 4 / 10, minreq: u32::MAX, fragsize: u32::MAX };
     let (name, sname) = (CString::new("waternoose").unwrap(), CString::new("xaudio").unwrap());
     let mut err = 0;
     // SAFETY: valid pointers for the duration of the call; PA_STREAM_PLAYBACK is 1.
