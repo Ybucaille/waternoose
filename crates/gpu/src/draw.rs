@@ -1277,6 +1277,7 @@ impl Gpu {
         // Vertex range and indices.
         let (first_vertex, mut vcount, mut indices): (u32, u32, Option<Vec<u16>>) = match src {
             Source::Streams { start, count } => (start, count, None),
+        let mut first_min = 0u32;
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
                 // The device's own slot, not the `SetIndices` hook's copy: the guest also binds index buffers by
@@ -1297,9 +1298,24 @@ impl Gpu {
                     return Err(format!("index count {count}"));
                 }
                 let bytes = mem::try_read_bytes(a, 2 * count as usize).ok_or_else(|| format!("index buffer at {a:#x} not mapped"))?;
-                let idx: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
-                let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0);
-                let max = idx.iter().copied().filter(|&i| i != 0xFFFF).max().unwrap_or(0);
+                let (mut min, mut max) = (u16::MAX, 0u16);
+                let idx: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| {
+                        let i = u16::from_be_bytes(*c);
+                        if i != 0xFFFF {
+                            min = min.min(i);
+                            max = max.max(i);
+                        }
+                        i
+                    })
+                    .collect();
+                if min > max {
+                    min = 0;
+                }
+                first_min = u32::from(min);
                 let first = (i64::from(min) + i64::from(base_vertex)).max(0) as u32;
                 let _ = max;
                 (first, u32::from(max - min) + 1, Some(idx))
@@ -1312,15 +1328,24 @@ impl Gpu {
             let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0) as usize;
             let range = vcount as usize;
             if range > 64 {
-                let mut rank = vec![u16::MAX; range];
+                // Bitset of the vertices the indices reach (a draw's range can span a whole shared buffer).
+                let mut bits = vec![0u64; range.div_ceil(64)];
                 for &i in idx.iter().filter(|&&i| i != 0xFFFF) {
-                    rank[i as usize - min] = 0;
+                    let k = i as usize - min;
+                    bits[k / 64] |= 1 << (k % 64);
                 }
-                let mut used = Vec::new();
-                for (k, r) in rank.iter_mut().enumerate() {
-                    if *r == 0 {
-                        *r = used.len() as u16;
-                        used.push((min + k) as i64 + i64::from(base_vertex));
+                let used_n: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+                if used_n * 2 < range {
+                    let mut rank = vec![0u16; range];
+                    let mut used = Vec::with_capacity(used_n);
+                    for (w, &word) in bits.iter().enumerate() {
+                        let mut m = word;
+                        while m != 0 {
+                            let k = w * 64 + m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            rank[k] = used.len() as u16;
+                            used.push((min + k) as i64 + i64::from(base_vertex));
+                        }
                     }
                 }
                 if used.len() * 2 < range {
@@ -1332,10 +1357,7 @@ impl Gpu {
                 }
             }
         }
-        let min_index = match (&indices, src) {
-            (Some(i), _) => u32::from(i.iter().copied().filter(|&x| x != 0xFFFF).min().unwrap_or(0)),
-            _ => 0,
-        };
+        let min_index = if gather.is_some() { u32::from(indices.iter().flatten().copied().filter(|&x| x != 0xFFFF).min().unwrap_or(0)) } else { first_min };
         if vcount == 0 {
             return Ok(());
         }
