@@ -234,8 +234,10 @@ impl Pm4 {
                     let start = std::time::Instant::now();
                     let mut warned = false;
                     while !compare(info, load(poll) & mask, reference) {
-                        if wait >= 0x100 {
-                            std::thread::sleep(Duration::from_micros(100));
+                        // Spin briefly (the guest usually retires the segment within microseconds; a sleep
+                        // costs 150 us or more), then back off so a long stall does not burn a core.
+                        if wait >= 0x100 && start.elapsed() > Duration::from_micros(300) {
+                            std::thread::sleep(Duration::from_micros(50));
                         } else {
                             std::thread::yield_now();
                         }
@@ -317,8 +319,15 @@ pub fn start() {
         }));
         let mut rptr = 0u32;
         let mut last_print = std::time::Instant::now();
+        let mut idle_since = std::time::Instant::now();
         loop {
-            std::thread::sleep(Duration::from_micros(500));
+            // Poll hard for a while after the last work (the guest publishes a segment every few hundred
+            // microseconds while a frame is recorded), then back off to a 200 us sleep.
+            if idle_since.elapsed() < Duration::from_millis(2) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
+            }
             let g = gpu_state();
             if g.ring_log2 == 0 || g.ring_phys == 0 {
                 continue;
@@ -333,6 +342,7 @@ pub fn start() {
             if wptr & (size - 1) == rptr {
                 continue;
             }
+            idle_since = std::time::Instant::now();
             pm4_log(format_args!("kick {rptr:#x} -> {wptr:#x}"));
             consume(&mut pm4, &g, wptr, &mut rptr);
             RPTR.store(rptr, Ordering::Relaxed);

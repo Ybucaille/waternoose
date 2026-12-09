@@ -153,6 +153,22 @@ pub fn nothing(c: &mut PPCContext) {
     noop(c);
 }
 
+/// `WN_FPS_LOG=1`: prints the presentation rate over each 2 s window.
+fn fps_log(frame: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WINDOW: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("WN_FPS_LOG").is_some()) {
+        return;
+    }
+    let mut w = WINDOW.lock().unwrap();
+    let (start, first) = *w.get_or_insert((std::time::Instant::now(), frame));
+    let secs = start.elapsed().as_secs_f64();
+    if secs >= 2.0 {
+        eprintln!("[fps] frame {frame}: {:.1} images/s", (frame - first) as f64 / secs);
+        *w = Some((std::time::Instant::now(), frame));
+    }
+}
+
 /// `Swap`: presents the frame.
 pub fn swap(c: &mut PPCContext) {
     let front = u(c.r[4]);
@@ -164,6 +180,7 @@ pub fn swap(c: &mut PPCContext) {
         );
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    fps_log(frame);
     if std::env::var_os("WN_SWAP_TRACE").is_some() {
         // Debug: which thread presents, and D3D's fence/segment bookkeeping at that moment.
         let d = device();
