@@ -245,7 +245,15 @@ pub fn looks_like_table(img: &Image, bctr: u32, begin: u32) -> bool {
 /// Recovers the targets of the `bctr` at `bctr`, for a function `[begin, end)`.
 /// Table entries are returned in index order (duplicates kept).
 pub fn resolve(img: &Image, bctr: u32, begin: u32, end: u32) -> Option<Vec<u32>> {
-    let w = window(img, bctr, begin)?;
+    // A function without `.pdata` can start between the bound check and the table lookup (another
+    // function branches to the shared lookup): the window then reaches back through the fall-through
+    // code before `begin`, which is straight-line code leading here all the same.
+    resolve_in(img, bctr, begin, begin, end)
+        .or_else(|| resolve_in(img, bctr, begin.saturating_sub(4 * WINDOW), begin, end))
+}
+
+fn resolve_in(img: &Image, bctr: u32, lo: u32, begin: u32, end: u32) -> Option<Vec<u32>> {
+    let w = window(img, bctr, lo)?;
     let (mt, rx) = mtctr(&w)?;
     for j in (0..mt).rev() {
         if !matches!(w[j].op, Opcode::Cmpli | Opcode::Cmpi) {
