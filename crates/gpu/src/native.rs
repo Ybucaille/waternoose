@@ -410,6 +410,7 @@ fn log_consumer(name: &str, c: &PPCContext) {
         return;
     }
     let dev = device();
+    sync_surfaces(dev);
     let mut st = STATE.lock().unwrap();
     let st = st.get_or_insert_with(State::default);
     let mut g = GPU.lock().unwrap();
@@ -495,6 +496,7 @@ fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
 pub fn clear(c: &mut PPCContext) {
     log_consumer("Clear", c);
     let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
+    sync_surfaces(device());
     with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z));
     noop(c);
 }
@@ -506,6 +508,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
     log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
     let p = u(c.r[7]);
+    sync_surfaces(device());
     let colour = if p == 0 {
         0
     } else {
@@ -530,6 +533,7 @@ pub fn resolve(c: &mut PPCContext) {
     log_consumer("Resolve", c);
     let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
     let rect = read_rects(1, u(c.r[5])).first().copied();
+    sync_surfaces(device());
     with_gpu("Resolve", |g, st| {
         g.resolve(st, flags, dest, rect)?;
         // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL (unused by the animation, flags are 0).
@@ -542,9 +546,22 @@ pub fn resolve(c: &mut PPCContext) {
 }
 
 static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
+/// Replaces the render targets and depth surface recorded by the wrapped setters with the device's slots: the
+/// hooks also fire for save/restore copies that never reach the device (a shadow pass drawing with the
+/// viewport of its 768x768 depth map was sent to the 880x704 G-buffer).
+fn sync_surfaces(dev: u32) {
+    let rts: [u32; 4] = std::array::from_fn(|i| mem::r32(dev + t::DEV_RENDER_TARGETS + 4 * i as u32));
+    let ds = mem::r32(dev + t::DEV_DEPTH_STENCIL);
+    with_state(|s| {
+        s.render_targets = rts;
+        s.depth = ds;
+    });
+}
+
 /// Replaces the shader, declaration and stream bindings recorded by the wrapped setters with what the device
 /// structure holds: the guest also binds by storing the slots directly, which the hooks never see.
 fn sync_bindings(dev: u32) {
+    sync_surfaces(dev);
     let (vs, ps) = (mem::r32(dev + t::DEV_VERTEX_SHADER), mem::r32(dev + t::DEV_PIXEL_SHADER));
     for obj in [vs, ps] {
         bind_shader(obj);
