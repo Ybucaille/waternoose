@@ -73,8 +73,24 @@ struct PipeKey {
     /// Format and write mask (`RB_COLOR_MASK` nibble) of each colour attachment.
     colours: Vec<(i32, u32)>,
     depth: Option<(bool, bool, u32)>,
+    /// Stencil functions and ops of both faces (`Shadows::stencil`); references and masks are dynamic.
+    stencil: Option<[(u32, u32, u32, u32); 2]>,
     cull: (bool, bool, bool),
     samples: u32,
+}
+
+/// Xenos stencil op code to Vulkan.
+fn stencil_op(v: u32) -> vk::StencilOp {
+    match v & 7 {
+        0 => vk::StencilOp::KEEP,
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        4 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        5 => vk::StencilOp::INVERT,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        _ => vk::StencilOp::DECREMENT_AND_WRAP,
+    }
 }
 
 pub struct Renderer {
@@ -688,7 +704,7 @@ impl Gpu {
     }
 
     /// `Clear(flags, colour, z)`: D3DCLEAR_TARGET 0xF, ZBUFFER 0x10, STENCIL 0x20 (360 values).
-    pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: u32, z: f32) -> Result<(), String> {
+    pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: u32, z: f32, stencil: u32) -> Result<(), String> {
         self.ensure_recording()?;
         let (c, d) = self.target_keys(st)?;
         self.begin_target(c, d)?;
@@ -696,11 +712,11 @@ impl Gpu {
             // A per-channel clear would need a masked draw; the animation only clears all channels or none.
             crate::native::warn_once(&format!("Clear: partial colour channels {:#x} cleared as a whole", flags & 0xF));
         }
-        self.clear_attachments(rects, flags & 0xF != 0, flags & 0x30 != 0, colour, z);
+        self.clear_attachments(rects, flags & 0xF != 0, flags & 0x30, colour, z, stencil);
         Ok(())
     }
 
-    fn clear_attachments(&mut self, rects: &[Rect], do_colour: bool, do_depth: bool, colour: u32, z: f32) {
+    fn clear_attachments(&mut self, rects: &[Rect], do_colour: bool, ds: u32, colour: u32, z: f32, stencil: u32) {
         let Some(a) = self.r.active else { return };
         let mut att = Vec::new();
         if do_colour {
@@ -713,11 +729,19 @@ impl Gpu {
                 });
             }
         }
-        if do_depth && a.depth.is_some() {
+        if ds != 0 && a.depth.is_some() {
+            // D3DCLEAR_ZBUFFER 0x10, D3DCLEAR_STENCIL 0x20: each aspect only when asked.
+            let mut aspect = vk::ImageAspectFlags::empty();
+            if ds & 0x10 != 0 {
+                aspect |= vk::ImageAspectFlags::DEPTH;
+            }
+            if ds & 0x20 != 0 {
+                aspect |= vk::ImageAspectFlags::STENCIL;
+            }
             att.push(vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                aspect_mask: aspect,
                 color_attachment: 0,
-                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: z.clamp(0.0, 1.0), stencil: 0 } },
+                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: z.clamp(0.0, 1.0), stencil: stencil & 0xFF } },
             });
         }
         if att.is_empty() {
@@ -744,7 +768,7 @@ impl Gpu {
     }
 
     /// `BeginTiling`: from here, rendering goes to a 1280x720 pair (cleared), viewport = union of the tiles.
-    pub fn begin_tiling(&mut self, st: &State, tiles: &[Rect], clear: bool, colour: u32, z: f32) -> Result<(), String> {
+    pub fn begin_tiling(&mut self, st: &State, tiles: &[Rect], clear: bool, colour: u32, z: f32, stencil: u32) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
         let mut u = (u32::MAX, u32::MAX, 0u32, 0u32);
@@ -758,7 +782,7 @@ impl Gpu {
         let (c, d) = self.target_keys(st)?;
         self.begin_target(c, d)?;
         if clear {
-            self.clear_attachments(&[], true, true, colour, z);
+            self.clear_attachments(&[], true, 0x30, colour, z, stencil);
         }
         Ok(())
     }
@@ -1100,6 +1124,14 @@ impl Gpu {
         if let Some((test, write, func)) = key.depth {
             ds = ds.depth_test_enable(test).depth_write_enable(test && write).depth_compare_op(vk::CompareOp::from_raw(func as i32));
         }
+        if let Some([f, b]) = key.stencil {
+            let face = |(func, fail, zpass, zfail): (u32, u32, u32, u32)| vk::StencilOpState::default()
+                .compare_op(vk::CompareOp::from_raw(func as i32))
+                .fail_op(stencil_op(fail))
+                .pass_op(stencil_op(zpass))
+                .depth_fail_op(stencil_op(zfail));
+            ds = ds.stencil_test_enable(true).front(face(f)).back(face(b));
+        }
         let b = key.blend;
         let enabled = b != 0;
         let att: Vec<_> = key
@@ -1122,7 +1154,7 @@ impl Gpu {
             })
             .collect();
         let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
-        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
         let cfmt: Vec<vk::Format> = key.colours.iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
         let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
@@ -1467,6 +1499,7 @@ impl Gpu {
             blend: if sh.blend_enabled() { sh.blend_control0 } else { 0 },
             colours: ckey.keys().iter().enumerate().map(|(i, k)| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF)).collect(),
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
+            stencil: dkey.and(sh.stencil()),
             cull: sh.cull(),
             samples: self.images[if ckey.n > 0 { &ckey.k[0] } else { dkey.as_ref().ok_or("no attachments")? }].samples,
         };
@@ -1529,6 +1562,13 @@ impl Gpu {
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
             d.cmd_set_viewport(self.cmd, 0, &[viewport]);
             d.cmd_set_scissor(self.cmd, 0, &[scissor]);
+            if key.stencil.is_some() {
+                for (face, (r, m, w)) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().zip(sh.stencil_masks()) {
+                    d.cmd_set_stencil_reference(self.cmd, face, r);
+                    d.cmd_set_stencil_compare_mask(self.cmd, face, m);
+                    d.cmd_set_stencil_write_mask(self.cmd, face, w);
+                }
+            }
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.r.pipe_layout, 0, &[set], &[vs_off as u32, ps_off as u32]);
             for &(s, _) in &bindings {
                 d.cmd_bind_vertex_buffers(self.cmd, s, &[self.r.ring], &[stream_off[&s].0 as u64]);

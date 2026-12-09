@@ -250,6 +250,8 @@ pub struct Shadows {
     pub color_info: u32,
     pub depth_info: u32,
     pub depth_control: u32,
+    pub stencil_ref_mask: u32,
+    pub stencil_ref_mask_bf: u32,
     pub blend_control0: u32,
     pub color_control: u32,
     pub su_sc_mode: u32,
@@ -274,6 +276,8 @@ impl Shadows {
             color_info: r(t::DEV_RB_COLOR_INFO),
             depth_info: r(t::DEV_RB_DEPTH_INFO),
             depth_control: r(t::DEV_RB_DEPTHCONTROL),
+            stencil_ref_mask: r(t::DEV_RB_STENCILREFMASK),
+            stencil_ref_mask_bf: r(t::DEV_RB_STENCILREFMASK_BF),
             blend_control0: r(t::DEV_RB_BLENDCONTROL0),
             color_control: r(t::DEV_RB_COLORCONTROL),
             su_sc_mode: r(t::DEV_PA_SU_SC_MODE_CNTL),
@@ -312,6 +316,24 @@ impl Shadows {
     }
     pub fn z_func(&self) -> u32 {
         (self.depth_control >> 4) & 7
+    }
+    /// Stencil state of `RB_DEPTHCONTROL`: `None` when the test is off. Faces are `(func, fail, zpass, zfail)` in
+    /// Xenos codes (functions as for depth; ops 0 keep, 1 zero, 2 replace, 3 incr clamp, 4 decr clamp, 5 invert,
+    /// 6 incr wrap, 7 decr wrap); the back face repeats the front one unless `BACKFACE_ENABLE` (bit 7).
+    pub fn stencil(&self) -> Option<[(u32, u32, u32, u32); 2]> {
+        let d = self.depth_control;
+        if d & 1 == 0 {
+            return None;
+        }
+        let f = (d >> 8 & 7, d >> 11 & 7, d >> 14 & 7, d >> 17 & 7);
+        let b = (d >> 20 & 7, d >> 23 & 7, d >> 26 & 7, d >> 29 & 7);
+        Some([f, if d & 0x80 != 0 { b } else { f }])
+    }
+    /// `(reference, compare mask, write mask)` of the front and back faces.
+    pub fn stencil_masks(&self) -> [(u32, u32, u32); 2] {
+        let m = |v: u32| (v & 0xFF, v >> 8 & 0xFF, v >> 16 & 0xFF);
+        let f = m(self.stencil_ref_mask);
+        [f, if self.depth_control & 0x80 != 0 { m(self.stencil_ref_mask_bf) } else { f }]
     }
     pub fn alpha_test(&self) -> bool {
         self.color_control & 8 != 0

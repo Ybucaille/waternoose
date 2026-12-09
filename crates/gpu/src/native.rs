@@ -530,8 +530,9 @@ fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
 pub fn clear(c: &mut PPCContext) {
     log_consumer("Clear", c);
     let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
+    let stencil = u(c.r[8]);
     sync_surfaces(device());
-    with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z));
+    with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z, stencil));
     noop(c);
 }
 
@@ -541,7 +542,7 @@ pub fn clear(c: &mut PPCContext) {
 pub fn begin_tiling(c: &mut PPCContext) {
     log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
-    let p = u(c.r[7]);
+    let (p, stencil) = (u(c.r[7]), u(c.r[8]));
     sync_surfaces(device());
     let colour = if p == 0 {
         0
@@ -550,7 +551,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
         let ch = |k: u32| ((f32::from_bits(mem::r32(p + 4 * k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xFF;
         ch(3) << 24 | ch(0) << 16 | ch(1) << 8 | ch(2)
     };
-    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, flags & 1 == 0, colour, z));
+    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, flags & 1 == 0, colour, z, stencil));
     noop(c);
 }
 
@@ -572,7 +573,7 @@ pub fn resolve(c: &mut PPCContext) {
         g.resolve(st, flags, dest, rect)?;
         // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL (unused by the animation, flags are 0).
         if flags & 0x300 != 0 {
-            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z)?;
+            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z, 0)?;
         }
         Ok(())
     });

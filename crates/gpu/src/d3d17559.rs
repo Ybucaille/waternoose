@@ -72,6 +72,9 @@ pub const DEV_PA_SC_WINDOW_SCISSOR_TL: u32 = 0x28C4;
 pub const DEV_PA_SC_WINDOW_SCISSOR_BR: u32 = 0x28C8;
 /// `RB_COLOR_MASK` (0x2104): 4 bits per render target.
 pub const DEV_RB_COLOR_MASK: u32 = 0x28DC;
+/// `RB_STENCILREFMASK_BF` (0x210C) and `RB_STENCILREFMASK` (0x210D): reference bits 0-7, mask 8-15, write mask 16-23.
+pub const DEV_RB_STENCILREFMASK_BF: u32 = 0x28FC;
+pub const DEV_RB_STENCILREFMASK: u32 = 0x2900;
 /// `PA_CL_VPORT_XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET` (0x210F..0x2114), 6 floats.
 pub const DEV_PA_CL_VPORT: u32 = 0x2908;
 /// `RB_DEPTHCONTROL` (0x2200).
