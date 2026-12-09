@@ -1,7 +1,7 @@
 //! Xenos texture memory layouts: the 32x32-block macro tiles of tiled 2D textures, and the plain linear
 //! layouts. Everything is counted in blocks (texels, or 4x4 texel blocks for DXT) and returned as bytes,
-//! so one code path serves every format. Tiled 3D textures (a different interleave of the slices) are not
-//! decoded: none has been seen, and a layout guessed without a sample would only hide the gap.
+//! so one code path serves every format. Tiled 3D textures use 32x16x4 macro tiles (formula of Xenia's
+//! `texture_address.h`, `Tiled3D`).
 
 /// Block geometry of a `TextureFormat` code: (block width, block height, bytes per block), `None` when unknown.
 pub fn block_info(format: u32) -> Option<(u32, u32, u32)> {
@@ -19,6 +19,40 @@ pub fn tiled_offset_2d(x: u32, y: u32, aligned_w: u32, log2_bpb: u32) -> usize {
     let micro = (((x & 7) + ((y & 6) << 2)) << l) as usize;
     let off = macro_ + ((micro & !15) << 1) + (micro & 15) + (((y & 8) as usize) << (3 + l)) + (((y & 1) as usize) << 4);
     ((off & !511) << 3) + ((off & 448) << 2) + (off & 63) + (((y & 16) as usize) << 7) + (((((y & 8) >> 2) + (x >> 3)) & 3) as usize) * 64
+}
+
+/// Byte offset of block (`x`, `y`, `z`) in a tiled 3D texture `aligned_w` x `aligned_h` blocks per slice
+/// (both multiples of 32); the depth is stored in groups of 4 slices. Macro tiles are 32x16x4 blocks.
+pub fn tiled_offset_3d(x: u32, y: u32, z: u32, aligned_w: u32, aligned_h: u32, log2_bpb: u32) -> usize {
+    let outer = (((z >> 2) * (aligned_h >> 4) + (y >> 4)) * (aligned_w >> 5) + (x >> 5)) as u64;
+    let inner = (((z & 3) << 5) | (((y >> 1) & 3) << 3) | (x & 7)) as u64;
+    let bytes = ((outer << 7) | inner) << log2_bpb;
+    let bank = ((y >> 3) ^ (z >> 2)) & 1;
+    let pipe = ((x >> 3) & 3) ^ (bank << 1);
+    ((u64::from((y & 1) << 4 | pipe << 6 | bank << 11)) | (bytes & 15) | (((bytes >> 4) & 1) << 5) | (((bytes >> 5) & 7) << 8) | (bytes >> 8 << 12)) as usize
+}
+
+/// Bytes a tiled 3D texture of `wb` x `hb` x `d` blocks occupies (sizes rounded up to 32, 32 and 4).
+pub fn tiled_size_3d(wb: u32, hb: u32, d: u32, bpb: u32) -> usize {
+    tiled_size(wb, hb, bpb) * d.next_multiple_of(4) as usize
+}
+
+/// Copies a tiled 3D texture to a packed buffer (`wb` x `hb` x `d` blocks of `bpb` bytes).
+pub fn untile_3d(src: &[u8], dst: &mut [u8], (wb, hb, d): (u32, u32, u32), bpb: u32) {
+    let (aw, ah) = (wb.next_multiple_of(32), hb.next_multiple_of(32));
+    let l = bpb.trailing_zeros();
+    let b = bpb as usize;
+    for z in 0..d {
+        for y in 0..hb {
+            for x in 0..wb {
+                let s = tiled_offset_3d(x, y, z, aw, ah, l);
+                let o = ((z as usize * hb as usize + y as usize) * wb as usize + x as usize) * b;
+                if let Some(from) = src.get(s..s + b) {
+                    dst[o..o + b].copy_from_slice(from);
+                }
+            }
+        }
+    }
 }
 
 /// Bytes a tiled 2D texture of `wb` x `hb` blocks occupies in memory (both sizes rounded up to 32).
@@ -87,6 +121,26 @@ mod tests {
                     assert!(slot < seen.len(), "log {l} ({x},{y}) -> {o}");
                     assert!(!seen[slot], "log {l}: ({x},{y}) collides");
                     seen[slot] = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_3d_is_a_permutation_of_the_aligned_volume() {
+        for l in 0..5u32 {
+            let (w, h, d) = (64u32, 32u32, 8u32);
+            let mut seen = vec![false; (w * h * d) as usize];
+            for z in 0..d {
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = tiled_offset_3d(x, y, z, w, h, l);
+                        assert_eq!(o % (1 << l), 0);
+                        let slot = o >> l;
+                        assert!(slot < seen.len(), "log {l} ({x},{y},{z}) -> {o}");
+                        assert!(!seen[slot], "log {l}: ({x},{y},{z}) collides");
+                        seen[slot] = true;
+                    }
                 }
             }
         }

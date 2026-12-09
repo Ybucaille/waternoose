@@ -716,13 +716,12 @@ impl Gpu {
         if out_len > (RING_SIZE / 2) {
             return Err(format!("texture {obj:#x}: {}x{}x{} format {} (pitch {}, dimension {}) is implausible, not uploaded", f.width, f.height, d, f.format, f.pitch, f.dimension));
         }
-        if volume && f.tiled {
-            return Err(format!("texture {obj:#x}: tiled 3D texture ({}x{}x{}) not handled", f.width, f.height, d));
-        }
         let origin = if f.tiled && f.packed_mips { tiling::packed_base_offset(f.width, f.height, bw, bh) } else { (0, 0) };
         let pitch_b = (f.pitch / bw).max(wb);
         let slice_rows = hb.next_multiple_of(32);
-        let src_len = if f.tiled {
+        let src_len = if f.tiled && volume {
+            tiling::tiled_size_3d(wb, hb, d, bpb)
+        } else if f.tiled {
             tiling::tiled_size(wb + origin.0, hb + origin.1, bpb)
         } else {
             (((d as usize - 1) * slice_rows as usize + hb as usize - 1) * pitch_b as usize + wb as usize) * bpb as usize
@@ -739,7 +738,9 @@ impl Gpu {
         swap_copy(&mut words, src, f.endian);
         let off = self.ring_alloc(out_len, 16)?;
         let dst = self.ring_slice(off, out_len);
-        if f.tiled {
+        if f.tiled && volume {
+            tiling::untile_3d(&words, dst, (wb, hb, d), bpb);
+        } else if f.tiled {
             tiling::untile_2d(&words, dst, wb, hb, bpb, origin);
         } else {
             tiling::linear_3d(&words, dst, (wb, hb, d), pitch_b, slice_rows, bpb);
