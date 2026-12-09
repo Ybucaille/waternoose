@@ -272,25 +272,93 @@ fn resolve_in(img: &Image, bctr: u32, lo: u32, begin: u32, end: u32) -> Option<V
         if n == 0 || n > MAX_ENTRIES {
             continue;
         }
-        let ctx = Ctx { w: &w, cmp: (j, idx) };
-        let Some(e) = ctx.reg(rx, mt, 0) else { continue };
-        if !e.has_leaf() {
-            continue;
-        }
-        let targets: Option<Vec<u32>> = (0..n).map(|i| e.eval(img, i)).collect();
-        let Some(targets) = targets else { continue };
-        let ok = targets.iter().all(|&t| {
-            if t >= begin && t < end {
-                t % 4 == 0 && img.word(t).is_some_and(|w| w != 0 && decode(w, t).is_valid())
-            } else {
-                img.plausible_start(t)
-            }
-        });
-        if ok {
-            return Some(targets);
+        if let Some(t) = targets_of(img, &w, mt, rx, (j, idx), n, begin, end) {
+            return Some(t);
         }
     }
-    None
+    resolve_loop_shape(img, &w, bctr, mt, rx, lo, begin, end)
+}
+
+/// Evaluates the table for `n` entries and validates the targets.
+#[allow(clippy::too_many_arguments)]
+fn targets_of(img: &Image, w: &[Insn], mt: usize, rx: u8, cmp: (usize, u8), n: u32, begin: u32, end: u32) -> Option<Vec<u32>> {
+    let ctx = Ctx { w, cmp };
+    let e = ctx.reg(rx, mt, 0)?;
+    if !e.has_leaf() {
+        return None;
+    }
+    let targets: Vec<u32> = (0..n).map(|i| e.eval(img, i)).collect::<Option<_>>()?;
+    let ok = targets.iter().all(|&t| {
+        if t >= begin && t < end {
+            t % 4 == 0 && img.word(t).is_some_and(|w| w != 0 && decode(w, t).is_valid())
+        } else {
+            img.plausible_start(t)
+        }
+    });
+    ok.then_some(targets)
+}
+
+/// Entry count when the compare's branch is *taken* for in-range indexes (`ble`/`blt` into
+/// the table block, loop shape: the bound check sits after the table code in memory).
+fn bound_taken(cmp: &Insn, bc: &Insn) -> Option<u32> {
+    let n = u32::try_from(imm_of(cmp.operands().get(3)?)?).ok()?;
+    let (Some(Operand::Uimm(bo)), Some(Operand::Uimm(bi))) = (bc.operands().first(), bc.operands().get(1)) else {
+        return None;
+    };
+    if bc.lk || bo & 0x14 != 0x04 {
+        return None;
+    }
+    match (bo & 8 != 0, bi & 3) {
+        (false, 1) => n.checked_add(1), // ble: index <= N enters the table
+        (true, 0) => Some(n),           // blt: index < N enters the table
+        _ => None,
+    }
+}
+
+/// The table block (start of `w`) is entered by exactly one branch, a conditional `bc` inside
+/// the function, and falls from nowhere: the bound check is the compare feeding that branch.
+#[allow(clippy::too_many_arguments)]
+fn resolve_loop_shape(img: &Image, w: &[Insn], bctr: u32, mt: usize, rx: u8, lo: u32, begin: u32, end: u32) -> Option<Vec<u32>> {
+    let start = bctr - 4 * (w.len() as u32 - 1);
+    // The block must really begin here: the instruction before does not fall through.
+    let prev = decode(img.word(start.checked_sub(4)?)?, start - 4);
+    if start <= lo || !prev.is_valid() || crate::analyse::falls_through(&prev) {
+        return None;
+    }
+    let mut from = None;
+    for a in (begin..end).step_by(4) {
+        let i = decode(img.word(a)?, a);
+        if i.is_valid() && matches!(i.op, Opcode::B | Opcode::Bc) && !i.lk && crate::analyse::branch_target(&i) == Some(start) {
+            if from.is_some() || i.op != Opcode::Bc {
+                return None;
+            }
+            from = Some(a);
+        }
+    }
+    let from = from?;
+    let pre = window(img, from, begin)?; // ends with the bc
+    let bci = pre.len() - 1;
+    let cr = match pre[bci].operands().get(1) {
+        Some(Operand::Uimm(bi)) => bi / 4,
+        _ => return None,
+    };
+    // The compare must be the last one on that CR field before the branch.
+    let j = (0..bci).rev().find(|&j| {
+        matches!(pre[j].op, Opcode::Cmpli | Opcode::Cmpi | Opcode::Cmp | Opcode::Cmpl)
+            && matches!(pre[j].operands().first(), Some(Operand::Cr(c)) if u32::from(*c) == cr)
+    })?;
+    if !matches!(pre[j].op, Opcode::Cmpli | Opcode::Cmpi) {
+        return None;
+    }
+    let idx = pre[j].operands().get(2).and_then(gpr_of)?;
+    let n = bound_taken(&pre[j], &pre[bci])?;
+    if n == 0 || n > MAX_ENTRIES {
+        return None;
+    }
+    let off = pre.len();
+    let mut all = pre;
+    all.extend_from_slice(w);
+    targets_of(img, &all, mt + off, rx, (j, idx), n, begin, end)
 }
 
 #[cfg(test)]
@@ -356,6 +424,37 @@ mod tests {
         let an = analyse(&img, &[]);
         let f = &an.functions[&BASE];
         (f.tables.values().next().cloned(), f.unresolved.len())
+    }
+
+    #[test]
+    fn bound_check_after_the_table_block() {
+        // b L; T: lbzx/slwi/add/mtctr/bctr; L: lwz r11; addi r11,r11,-1; cmplwi cr6,r11,3; ble T
+        let mut w = vec![0u32; 0x60];
+        blocks(&mut w, 3);
+        let table = BASE + 4 * TABLE as u32;
+        let code = BASE + 4 * CASES as u32;
+        w[0] = 18 << 26 | 0x30; // b +0x30 (word 0x0c)
+        let [a, b] = load_addr(12, table);
+        (w[1], w[2]) = (a, b);
+        w[3] = x(0, 12, 11, 87); // lbzx r0, r12, r11
+        w[4] = slwi(0, 0, 2);
+        let [a, b] = load_addr(10, code);
+        (w[5], w[6]) = (a, b);
+        w[7] = x(0, 0, 10, 266); // add r0, r0, r10
+        w[8] = MTCTR_R0;
+        w[9] = BCTR;
+        w[0x0c] = d(32, 11, 30, 12);
+        w[0x0d] = d(14, 11, 11, -1);
+        w[0x0e] = cmplwi(6, 11, 2);
+        w[0x0f] = bc(4, 25, BASE + 0x3c, BASE + 4); // ble cr6, T
+        let bytes = [0u8, 2, 4];
+        for (i, &b) in bytes.iter().enumerate() {
+            w[TABLE + i / 4] |= u32::from(b) << (24 - 8 * (i % 4));
+        }
+        let (t, un) = resolved(&w);
+        assert_eq!(un, 0);
+        let want: Vec<u32> = bytes.iter().map(|&b| code + 4 * u32::from(b)).collect();
+        assert_eq!(t.unwrap(), want);
     }
 
     #[test]
