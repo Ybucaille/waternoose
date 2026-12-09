@@ -178,6 +178,7 @@ impl Gpu {
         let device = unsafe { instance.create_device(phys, &dci, None) }.map_err(vkerr)?;
         // SAFETY: queue 0 of the family was requested.
         let queue = unsafe { device.get_device_queue(family, 0) };
+        let mut slot_cmds = Vec::new();
         // SAFETY: valid device throughout the block.
         let (cmd, fence, front) = unsafe {
             let pool = device
@@ -186,10 +187,13 @@ impl Gpu {
                     None,
                 )
                 .map_err(vkerr)?;
-            let cmd = device
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
-                .map_err(vkerr)?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkerr)?;
+            let bufs = device
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(crate::draw::slot_count()))
+                .map_err(vkerr)?;
+            for &c in &bufs {
+                slot_cmds.push((c, device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkerr)?));
+            }
+            let (cmd, fence) = slot_cmds[0];
             let img = device
                 .create_image(
                     &vk::ImageCreateInfo::default()
@@ -219,7 +223,7 @@ impl Gpu {
         for d in &cfg.more_shader_dirs {
             shaders.extend(crate::shaders::load(&device, d)?);
         }
-        let r = crate::draw::Renderer::new(&instance, phys, &device)?;
+        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds)?;
         let mut g = Gpu {
             r,
             garbage: Vec::new(),
@@ -462,12 +466,14 @@ impl Gpu {
         let stages = [vk::PipelineStageFlags::TRANSFER];
         let cmds = [self.cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds).wait_semaphores(&wait).wait_dst_stage_mask(&stages[..wait.len()]).signal_semaphores(&signal);
+        self.prof_stamp();
         // SAFETY: recorded command buffer, fence unsignalled.
         unsafe {
             self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
             self.r.recording = false;
             self.device.queue_submit(self.queue, &[submit], self.fence).map_err(vkerr)?;
         }
+        self.r.mark_submitted();
         if let (Some(i), Some(s)) = (target, self.surf.as_ref()) {
             let sc = [s.swapchain];
             let idx = [i as u32];
@@ -480,10 +486,10 @@ impl Gpu {
             }
         }
         // SAFETY: wait for our own submission, then reset.
-        unsafe {
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
-            self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
-        }
+        let t0 = Instant::now();
+        self.wait_all_submitted()?;
+        crate::native::record_time("Present fence", t0);
+        self.prof_report(frame);
         for g in self.garbage.drain(..) {
             g.destroy(&self.device);
         }
@@ -548,9 +554,9 @@ impl Gpu {
             self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
             self.r.recording = false;
             self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
-            self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
+        self.r.mark_submitted();
+        self.wait_all_submitted()?;
         let n = format!("obj-{key:x}-{frame}");
         let fmt = self.images[&key].format;
         let texel = match fmt {

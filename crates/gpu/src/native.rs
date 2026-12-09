@@ -171,12 +171,14 @@ fn fps_log(frame: u64) {
     let (start, first) = *w.get_or_insert((std::time::Instant::now(), frame));
     let secs = start.elapsed().as_secs_f64();
     if secs >= 2.0 {
-        eprintln!("[fps] frame {frame}: {:.1} images/s", (frame - first) as f64 / secs);
+        eprintln!("[fps] frame {frame}: {:.1} images/s (swap on {})", (frame - first) as f64 / secs, std::thread::current().name().unwrap_or("?"));
         let mut m = TIMES.lock().unwrap();
         let line: Vec<String> = m.iter().map(|(k, (n, t))| format!("{k} {n}x {t:.2}s")).collect();
         let (fl, fw, vb, tex) = draw::take_flush_stats();
         eprintln!("[fps]   in device: {} | ring flushes {fl} waited {fw:.2}s | uploaded vertices {} MB, textures {} MB", line.join(", "), vb >> 20, tex >> 20);
         m.clear();
+        let c = draw::take_counts();
+        eprintln!("[fps]   render-pass ends {}, layout transitions {}, opens {}, pipelines built {}", c[0], c[1], c[2], c[3]);
         *w = Some((std::time::Instant::now(), frame));
     }
 }
@@ -208,7 +210,10 @@ pub fn swap(c: &mut PPCContext) {
         );
     }
     if let Some(g) = GPU.lock().unwrap().as_mut() {
-        if let Err(e) = g.present(frame, front) {
+        let t0 = std::time::Instant::now();
+        let r = g.present(frame, front);
+        record_time("Present", t0);
+        if let Err(e) = r {
             eprintln!("[gpu] present failed at frame {frame}: {e}");
         }
     }
@@ -478,6 +483,15 @@ pub fn warn_once(msg: &str) {
 }
 
 /// Runs `f` on the device with the recorded bindings; errors are reported once.
+pub(crate) fn record_time(what: &str, t0: std::time::Instant) {
+    if fps_on() {
+        let mut m = TIMES.lock().unwrap();
+        let e = m.entry(what.to_string()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += t0.elapsed().as_secs_f64();
+    }
+}
+
 fn with_gpu(what: &str, f: impl FnOnce(&mut Gpu, &State) -> Result<(), String>) {
     let mut st = STATE.lock().unwrap();
     let st = st.get_or_insert_with(State::default);

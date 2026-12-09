@@ -112,6 +112,25 @@ pub struct Shader {
     pub address: u32,
     pub module: vk::ShaderModule,
     pub meta: Meta,
+    /// Whether it exports `gl_FragDepth` (a pixel shader that does not and writes no colour target has no effect).
+    pub writes_depth: bool,
+}
+
+/// Whether SPIR-V `words` decorate a variable `BuiltIn FragDepth`.
+fn spv_writes_depth(words: &[u32]) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let (n, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        if n == 0 {
+            return false;
+        }
+        // OpDecorate target, Decoration BuiltIn (11), FragDepth (22)
+        if op == 71 && n >= 4 && words[i + 2] == 11 && words[i + 3] == 22 {
+            return true;
+        }
+        i += n;
+    }
+    false
 }
 
 /// Reads `index.txt` and the `S<n>` files of `dir` into shader modules, keyed by container address.
@@ -133,7 +152,7 @@ pub fn load(device: &ash::Device, dir: &Path) -> Result<HashMap<u32, Shader>, St
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
             .map_err(|e| format!("S{n}: vkCreateShaderModule {e:?}"))?;
-        out.insert(addr, Shader { index: n, address: addr, module, meta });
+        out.insert(addr, Shader { index: n, address: addr, module, meta, writes_depth: spv_writes_depth(&words) });
     }
     Ok(out)
 }
@@ -248,7 +267,7 @@ impl crate::vk::Gpu {
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
             .map_err(|e| format!("vkCreateShaderModule {e:?}"))?;
-        Ok(Shader { index, address: addr, module, meta })
+        Ok(Shader { index, address: addr, module, meta, writes_depth: spv_writes_depth(&words) })
     }
 }
 

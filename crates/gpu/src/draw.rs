@@ -79,6 +79,12 @@ struct PipeKey {
 
 pub struct Renderer {
     pub(crate) recording: bool,
+    /// Submission slots (command buffer, fence, upload ring, descriptor pool): the one being recorded is `cur`, its
+    /// handles are copied into the fields below and `Gpu::cmd`/`Gpu::fence`.
+    slots: Vec<Slot>,
+    cur: usize,
+    /// Draws recorded since the last submission.
+    chunk_draws: u32,
     ring: vk::Buffer,
     _ring_mem: vk::DeviceMemory,
     ring_ptr: *mut u8,
@@ -100,12 +106,57 @@ pub struct Renderer {
     pub(crate) drawn: std::collections::HashSet<u32>,
     active: Option<Active>,
     tiling: Option<Tiling>,
+    /// `WN_GPU_PROF=1`: GPU timestamps around every render pass and draw.
+    pub(crate) prof: Option<Prof>,
+}
+
+/// GPU timestamps of the frame being recorded (`WN_GPU_PROF`).
+pub(crate) struct Prof {
+    pool: vk::QueryPool,
+    period: f64,
+    n: u32,
+    /// (query index at the pass start, query index at its end, description)
+    spans: Vec<(u32, u32, String)>,
+    open: Option<(u32, String)>,
+    draws: u32,
+    last: u32,
+    /// Per draw: (query before, query after, description).
+    dspans: Vec<(u32, u32, String)>,
+}
+
+const PROF_MAX: u32 = 4096;
+
+/// How many submissions may be in flight: the GPU runs one while the CPU records the next.
+const SLOTS: usize = 3;
+
+pub(crate) fn slot_count() -> u32 {
+    SLOTS as u32
+}
+/// A frame is submitted in chunks of at most this many draws or ring bytes, so the GPU starts early.
+const CHUNK_DRAWS: u32 = 128;
+const CHUNK_BYTES: usize = 8 << 20;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    ring: vk::Buffer,
+    ring_ptr: *mut u8,
+    pool: vk::DescriptorPool,
+    /// Submitted with `fence` and not yet waited for.
+    pending: bool,
 }
 
 impl Renderer {
-    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device) -> Result<Renderer, String> {
+    /// The current slot's command buffer was submitted with its fence.
+    pub(crate) fn mark_submitted(&mut self) {
+        self.slots[self.cur].pending = true;
+    }
+
+    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)]) -> Result<Renderer, String> {
         // SAFETY: valid device; every object is kept for the life of the process.
         unsafe {
+            let new_ring = || -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
             let ring = device
                 .create_buffer(
                     &vk::BufferCreateInfo::default().size(RING_SIZE as u64).usage(
@@ -124,6 +175,9 @@ impl Renderer {
             let mem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(vkerr)?;
             device.bind_buffer_memory(ring, mem, 0).map_err(vkerr)?;
             let ring_ptr = device.map_memory(mem, 0, RING_SIZE as u64, vk::MemoryMapFlags::empty()).map_err(vkerr)?.cast::<u8>();
+            Ok((ring, mem, ring_ptr))
+            };
+            let (ring, mem, ring_ptr) = new_ring()?;
 
             let mut b = vec![
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
@@ -141,12 +195,21 @@ impl Renderer {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 16 * MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 16 * MAX_SETS },
             ];
-            let pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes), None).map_err(vkerr)?;
+            let new_pool = || device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes), None).map_err(vkerr);
+            let pool = new_pool()?;
+            let mut slots = vec![Slot { cmd: cmds[0].0, fence: cmds[0].1, ring, ring_ptr, pool, pending: false }];
+            for &(cmd, fence) in &cmds[1..] {
+                let (ring, _, ring_ptr) = new_ring()?;
+                slots.push(Slot { cmd, fence, ring, ring_ptr, pool: new_pool()?, pending: false });
+            }
             let default_sampler = device
                 .create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST), None)
                 .map_err(vkerr)?;
             Ok(Renderer {
                 recording: false,
+                slots,
+                cur: 0,
+                chunk_draws: 0,
                 ring,
                 _ring_mem: mem,
                 ring_ptr,
@@ -163,6 +226,15 @@ impl Renderer {
                 drawn: Default::default(),
                 active: None,
                 tiling: None,
+                prof: if std::env::var_os("WN_GPU_PROF").is_some() {
+                    let pool = device
+                        .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_MAX), None)
+                        .map_err(vkerr)?;
+                    let period = f64::from(instance.get_physical_device_properties(phys).limits.timestamp_period);
+                    Some(Prof { pool, period, n: 0, spans: Vec::new(), open: None, draws: 0, last: 0, dspans: Vec::new() })
+                } else {
+                    None
+                },
             })
         }
     }
@@ -287,31 +359,116 @@ impl Gpu {
             self.device.reset_descriptor_pool(self.r.pool, vk::DescriptorPoolResetFlags::empty()).map_err(vkerr)?;
         }
         self.r.ring_off = 0;
+        self.r.chunk_draws = 0;
         self.r.recording = true;
+        if let Some(p) = self.r.prof.as_mut() {
+            // SAFETY: recording; the pool is only used by this command buffer.
+            unsafe { self.device.cmd_reset_query_pool(self.cmd, p.pool, 0, PROF_MAX) };
+            p.n = 0;
+            p.spans.clear();
+            p.dspans.clear();
+            p.open = None;
+            self.prof_stamp();
+        }
         Ok(())
     }
 
-    /// A frame can need more upload space than the ring holds (FC3 issues over a thousand draws, each with two
-    /// constant blocks and its vertices): past half of it, submits what is recorded, waits for it and starts over,
-    /// so that no draw of the frame (the last ones are the post-processing and the UI) fails on a full ring.
+    /// Writes a GPU timestamp (`WN_GPU_PROF`); returns its query index.
+    pub(crate) fn prof_stamp(&mut self) -> u32 {
+        let Some(p) = self.r.prof.as_mut() else { return 0 };
+        let i = p.n.min(PROF_MAX - 1);
+        p.n += 1;
+        p.last = i;
+        // SAFETY: recording; index below the pool size.
+        unsafe { self.device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, p.pool, i) };
+        i
+    }
+
+    /// Reads the frame's timestamps back (after its fence) and prints the slowest passes and draws.
+    pub(crate) fn prof_report(&mut self, frame: u64) {
+        let Some(p) = self.r.prof.as_mut() else { return };
+        let n = p.n.min(PROF_MAX) as usize;
+        if n < 2 || frame % 60 != 0 {
+            return;
+        }
+        let mut t = vec![0u64; n];
+        // SAFETY: the pool holds n written queries and the frame's fence has signalled.
+        let ok = unsafe { self.device.get_query_pool_results(p.pool, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok();
+        if !ok {
+            return;
+        }
+        let ms = |a: u32, b: u32| (t[b as usize].wrapping_sub(t[a as usize])) as f64 * p.period / 1e6;
+        let total = ms(0, n as u32 - 1);
+        let agg = |spans: &[(u32, u32, String)]| {
+            let mut by: HashMap<String, (u32, f64)> = HashMap::new();
+            for (a, b, d) in spans {
+                let e = by.entry(d.clone()).or_default();
+                e.0 += 1;
+                e.1 += ms(*a, *b);
+            }
+            let mut v: Vec<_> = by.into_iter().collect();
+            v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            v
+        };
+        let sum: f64 = p.spans.iter().map(|(a, b, _)| ms(*a, *b)).sum();
+        eprintln!("[prof] frame {frame}: GPU {total:.1} ms, in passes {sum:.1} ms ({} passes), outside {:.1} ms", p.spans.len(), total - sum);
+        for (d, (c, m)) in agg(&p.spans).iter().take(8) {
+            eprintln!("[prof]   {c}x {d}: {m:.2} ms");
+        }
+        for (d, (c, m)) in agg(&p.dspans).iter().take(10) {
+            eprintln!("[prof]   draw {c}x {d}: {m:.2} ms");
+        }
+    }
+
+    /// Submits what is recorded (without waiting for it) when the chunk is large, then records on the next slot,
+    /// waiting only if the GPU still holds that slot. A frame can need more upload space than one ring holds (FC3
+    /// issues over a thousand draws, each with two constant blocks and its vertices), and submitting early lets the
+    /// GPU run while the CPU keeps translating the guest's draws.
     fn flush_ring_if_high(&mut self) -> Result<(), String> {
-        if self.r.ring_off <= RING_SIZE / 2 {
+        if self.r.ring_off <= CHUNK_BYTES && self.r.chunk_draws < CHUNK_DRAWS {
             return Ok(());
         }
         self.end_rendering();
         let cmds = [self.cmd];
-        // SAFETY: recording with no open rendering instance; we wait for our own submission before reusing the ring.
+        // SAFETY: recording with no open rendering instance; the slot we move to is waited for before reuse.
         unsafe {
             self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
             self.r.recording = false;
             self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
-            let t0 = std::time::Instant::now();
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
-            FLUSH_STATS.lock().unwrap().0 += 1;
-            FLUSH_STATS.lock().unwrap().1 += t0.elapsed().as_secs_f64();
-            self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
+            let cur = self.r.cur;
+            self.r.slots[cur].pending = true;
+            let next = (cur + 1) % self.r.slots.len();
+            self.r.cur = next;
+            let s = self.r.slots[next];
+            if s.pending {
+                let t0 = std::time::Instant::now();
+                self.device.wait_for_fences(&[s.fence], true, u64::MAX).map_err(vkerr)?;
+                FLUSH_STATS.lock().unwrap().0 += 1;
+                FLUSH_STATS.lock().unwrap().1 += t0.elapsed().as_secs_f64();
+                self.device.reset_fences(&[s.fence]).map_err(vkerr)?;
+                self.r.slots[next].pending = false;
+            }
+            self.cmd = s.cmd;
+            self.fence = s.fence;
+            self.r.ring = s.ring;
+            self.r.ring_ptr = s.ring_ptr;
+            self.r.pool = s.pool;
         }
         self.ensure_recording()
+    }
+
+    /// Waits for every submission in flight (the frame's last one included) and frees their fences.
+    pub(crate) fn wait_all_submitted(&mut self) -> Result<(), String> {
+        let pending: Vec<vk::Fence> = self.r.slots.iter().filter(|s| s.pending).map(|s| s.fence).collect();
+        if !pending.is_empty() {
+            // SAFETY: the fences were submitted and not yet reset.
+            unsafe {
+                self.device.wait_for_fences(&pending, true, u64::MAX).map_err(vkerr)?;
+                self.device.reset_fences(&pending).map_err(vkerr)?;
+            }
+            self.r.slots.iter_mut().for_each(|s| s.pending = false);
+        }
+        Ok(())
     }
 
     fn ring_alloc(&mut self, size: usize, align: usize) -> Result<usize, String> {
@@ -331,9 +488,18 @@ impl Gpu {
     /// Ends the open rendering instance (a full memory barrier follows, so later passes see its writes).
     pub(crate) fn end_rendering(&mut self) {
         if self.r.active.take().is_some() {
+            count(0);
             // SAFETY: recording with an open rendering instance.
             unsafe {
                 self.device.cmd_end_rendering(self.cmd);
+                if self.r.prof.is_some() {
+                    let e = self.prof_stamp();
+                    let p = self.r.prof.as_mut().unwrap();
+                    if let Some((a, l)) = p.open.take() {
+                        let d = p.draws;
+                        p.spans.push((a, e, format!("{l} draws~{}", d.next_power_of_two().min(1024))));
+                    }
+                }
                 let b = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -348,6 +514,7 @@ impl Gpu {
         if img.layout == to {
             return;
         }
+        count(1);
         let aspect = if matches!(img.kind, Kind::Depth { .. }) { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::COLOR };
         let b = vk::ImageMemoryBarrier::default()
             .old_layout(img.layout)
@@ -431,6 +598,7 @@ impl Gpu {
             }
         }
         self.end_rendering();
+        count(2);
         for &k in colour.keys() {
             if k < 0xFFFF_0000 {
                 let i = &self.images[&k];
@@ -476,6 +644,13 @@ impl Gpu {
         }
         // SAFETY: recording, no open rendering instance, attachments in the layouts given.
         unsafe { self.device.cmd_begin_rendering(self.cmd, &info) };
+        if self.r.prof.is_some() {
+            let a = self.prof_stamp();
+            let label = format!("{w}x{h} {:?} x{} depth {:?} samples {:?}", colour.keys().first().map(|k| self.images[k].format), colour.n, depth.map(|d| self.images[&d].format), colour.keys().first().map(|k| self.images[k].samples));
+            let p = self.r.prof.as_mut().unwrap();
+            p.open = Some((a, label));
+            p.draws = 0;
+        }
         self.r.active = Some(Active { colour, depth, area: (w, h) });
         Ok(())
     }
@@ -859,6 +1034,7 @@ impl Gpu {
         if let Some(p) = self.r.pipelines.get(key) {
             return Ok(*p);
         }
+        count(3);
         let vs = self.shaders.get(&key.vs).ok_or("vs")?.module;
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
         if key.ps != 0 {
@@ -952,6 +1128,14 @@ impl Gpu {
         } else {
             let psh = self.shaders.get(&st.ps_container()).ok_or("pixel shader not loaded")?;
             (psh.address, psh.meta.samplers.clone())
+        };
+        // A pass with no colour target (shadow maps: the guest leaves the previous pixel shader bound) gains nothing
+        // from a pixel shader that does not export depth, and the GPU would run it for every covered pixel.
+        let ps_effect = self.shaders.get(&ps_addr).is_some_and(|p| p.writes_depth);
+        let (ps_addr, samplers) = if ps_addr != 0 && !ps_effect && self.target_keys(st).is_ok_and(|(c, _)| c.n == 0) {
+            (0, Vec::new())
+        } else {
+            (ps_addr, samplers)
         };
         let elements = st.elements(st.decl).ok_or("no vertex declaration")?.to_vec();
         let (topology, quad, rect) = match prim {
@@ -1317,12 +1501,23 @@ impl Gpu {
             for &(s, _) in &bindings {
                 d.cmd_bind_vertex_buffers(self.cmd, s, &[self.r.ring], &[stream_off[&s].0 as u64]);
             }
+            self.r.chunk_draws += 1;
+            if let Some(p) = self.r.prof.as_mut() {
+                p.draws += 1;
+            }
             if let Some(io) = idx_off {
                 d.cmd_bind_index_buffer(self.cmd, self.r.ring, io as u64, vk::IndexType::UINT16);
                 d.cmd_draw_indexed(self.cmd, idx_count, 1, 0, vertex_offset, 0);
             } else {
                 d.cmd_draw(self.cmd, vcount, 1, 0, 0);
             }
+        }
+        if self.r.prof.is_some() {
+            let a = self.r.prof.as_ref().unwrap().last;
+            let b = self.prof_stamp();
+            let idx = |ad: u32| self.shaders.get(&ad).map_or(0, |s| s.index);
+            let l = format!("vs{} ps{} area {}x{} verts {}", idx(vs_addr), idx(ps_addr), area.0, area.1, vcount.min(100));
+            self.r.prof.as_mut().unwrap().dspans.push((a, b, l));
         }
         Ok(())
     }
@@ -1472,6 +1667,17 @@ mod clip_tests {
 
 /// Mid-frame ring flushes since the last call: (count, seconds spent waiting for the fence).
 static FLUSH_STATS: std::sync::Mutex<(u32, f64)> = std::sync::Mutex::new((0, 0.0));
+
+/// Render-pass ends (with their barrier), layout transitions, render-pass opens, pipelines built since the last report.
+static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn count(i: usize) {
+    COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn take_counts() -> [u64; 4] {
+    std::array::from_fn(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 
 pub(crate) fn take_flush_stats() -> (u32, f64, u64, u64) {
     let (n, t) = std::mem::take(&mut *FLUSH_STATS.lock().unwrap());
