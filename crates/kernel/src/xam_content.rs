@@ -298,6 +298,64 @@ fn close_or_flush(c: &mut PPCContext) {
     c.ret(ERROR_SUCCESS)
 }
 
+/// The package folder and name an `XCONTENT_DATA` of the guest designates.
+fn package_of(user: u32, data: u32) -> Option<(PathBuf, String, u32)> {
+    let raw = mem::read_bytes(data, XCONTENT_DATA);
+    let content_type = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+    let name = cstr(data + 0x108, 42);
+    if !plain_name(&name) {
+        return None;
+    }
+    Some((type_dir(user, content_type)?, name, content_type))
+}
+
+/// Finishes a call that takes an optional overlapped as its last argument.
+fn finish_call(c: &mut PPCContext, ov: u32, r: u32) {
+    if ov != 0 {
+        complete_overlapped(ov, r, 0, r);
+        c.ret(ERROR_IO_PENDING);
+    } else {
+        c.ret(r);
+    }
+}
+
+/// `XamContentSetThumbnail(user, XCONTENT_DATA *, void *image, u32 size, overlapped)` (xam's own request fails here:
+/// its content service never runs, and a title that sees the failure deletes the save and tries again for ever).
+/// The image goes next to the package as `<name>.thumb`.
+fn set_thumbnail(c: &mut PPCContext) {
+    let (user, data, buf, size, ov) = (c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg(7));
+    let r = match package_of(user, data) {
+        Some((dir, name, _)) if size <= 0x3D00 => {
+            let _ = std::fs::write(dir.join(format!("{name}.thumb")), mem::read_bytes(buf, size as usize));
+            ERROR_SUCCESS
+        }
+        _ => ERROR_BAD_ARGUMENTS,
+    };
+    if trace() {
+        eprintln!("[content] SetThumbnail({size} bytes) -> {r:#x}");
+    }
+    finish_call(c, ov, r);
+}
+
+/// `XamContentDelete(user, XCONTENT_DATA *, overlapped)`: removes the package folder and its records.
+fn delete(c: &mut PPCContext) {
+    let (user, data, ov) = (c.arg(3), c.arg(4), c.arg(5));
+    let r = match package_of(user, data) {
+        Some((dir, name, _)) if dir.join(&name).is_dir() => {
+            let _ = std::fs::remove_dir_all(dir.join(&name));
+            let _ = std::fs::remove_file(dir.join(format!("{name}.xdata")));
+            let _ = std::fs::remove_file(dir.join(format!("{name}.thumb")));
+            ERROR_SUCCESS
+        }
+        Some(_) => ERROR_FILE_NOT_FOUND,
+        None => ERROR_BAD_ARGUMENTS,
+    };
+    if trace() {
+        eprintln!("[content] Delete -> {r:#x}");
+    }
+    finish_call(c, ov, r);
+}
+
 macro_rules! natives {
     ($($sym:ident $body:ident;)*) => {
         $( #[no_mangle] pub extern "C" fn $sym(cp: *mut PPCContext) {
@@ -314,6 +372,8 @@ natives! {
     xam_0259 create_ex;
     xam_025a close_or_flush;
     xam_0265 close_or_flush;
+    xam_0260 set_thumbnail;
+    xam_025b delete;
     xam_025c create_enumerator;
     xam_0250 enumerate;
 }

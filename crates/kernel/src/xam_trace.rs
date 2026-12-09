@@ -155,8 +155,6 @@ traced_imports! {
     0x0227 xam_0227
     0x024e xam_024e
     0x024f xam_024f
-    0x025b xam_025b
-    0x0260 xam_0260
     0x0261 xam_0261
     0x0266 xam_0266
     0x0268 xam_0268
