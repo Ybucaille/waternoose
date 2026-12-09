@@ -291,6 +291,26 @@ impl Gpu {
         Ok(())
     }
 
+    /// A frame can need more upload space than the ring holds (FC3 issues over a thousand draws, each with two
+    /// constant blocks and its vertices): past half of it, submits what is recorded, waits for it and starts over,
+    /// so that no draw of the frame (the last ones are the post-processing and the UI) fails on a full ring.
+    fn flush_ring_if_high(&mut self) -> Result<(), String> {
+        if self.r.ring_off <= RING_SIZE / 2 {
+            return Ok(());
+        }
+        self.end_rendering();
+        let cmds = [self.cmd];
+        // SAFETY: recording with no open rendering instance; we wait for our own submission before reusing the ring.
+        unsafe {
+            self.device.end_command_buffer(self.cmd).map_err(vkerr)?;
+            self.r.recording = false;
+            self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
+            self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+            self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
+        }
+        self.ensure_recording()
+    }
+
     fn ring_alloc(&mut self, size: usize, align: usize) -> Result<usize, String> {
         let off = self.r.ring_off.div_ceil(align) * align;
         if off + size > RING_SIZE {
@@ -910,6 +930,7 @@ impl Gpu {
     /// One draw call of `prim` (Xenos primitive code) with the current state.
     pub fn draw(&mut self, st: &State, dev: u32, prim: u32, src: Source) -> Result<(), String> {
         self.ensure_recording()?;
+        self.flush_ring_if_high()?;
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
         let vs_addr = vsh.address;
         let vattrs = vsh.meta.vertex_attrs.clone();
@@ -1130,6 +1151,9 @@ impl Gpu {
                 crate::native::warn_once(&format!("texture {obj:#x} is {} but the shader samples a {} (slot {slot})", if is_volume { "3D" } else { "2D" }, if want_volume { "3D texture" } else { "2D texture" }));
                 bound.push(dummy(self)?);
                 continue;
+            }
+            if crate::native::log_frame() {
+                eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x}", decode::read_texture_header(obj).base);
             }
             if !resolved {
                 let hdr = decode::read_texture_header(obj);

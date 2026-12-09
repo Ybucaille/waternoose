@@ -47,7 +47,7 @@ pub struct Gpu {
     pub(crate) images: std::collections::HashMap<u32, crate::res::GpuImage>,
     pub(crate) queue: vk::Queue,
     pub(crate) cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    pub(crate) fence: vk::Fence,
     front: vk::Image,
     pub(crate) garbage: Vec<crate::res::GpuImage>,
     /// Replaced images kept for reuse (same size, format and kind).
@@ -500,10 +500,15 @@ impl Gpu {
         }
         if dump {
             self.write_png(frame, sw.min(WIDTH), sh.min(HEIGHT), &format!("frame-{frame}"))?;
-            // Debug: WN_DUMP_OBJS=0x1032f2c0,... also writes those images (`obj-<addr>-<frame>.png`).
+            // Debug: WN_DUMP_OBJS=0x1032f2c0,... (or `float`, `all`) also writes those images (`obj-<addr>-<frame>.png`).
             if let Ok(v) = std::env::var("WN_DUMP_OBJS") {
                 // `all`: every single-sample 8-bit RGBA image of at least 160 pixels wide.
-                let v = if v == "all" {
+                let v = if v == "float" {
+                    // Every single-sample float image: the statistics of the raw values are logged.
+                    let mut ks: Vec<u32> = self.images.iter().filter(|(_, i)| i.samples == 1 && i.width >= 40 && matches!(i.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32_SFLOAT)).map(|(k, _)| *k).collect();
+                    ks.sort_unstable();
+                    ks.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",")
+                } else if v == "all" {
                     let mut ks: Vec<u32> = self.images.iter().filter(|(_, i)| i.samples == 1 && i.width >= 160 && matches!(i.format, vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32)).map(|(k, _)| *k).collect();
                     ks.sort_unstable();
                     ks.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",")
@@ -511,6 +516,8 @@ impl Gpu {
                     v
                 };
                 for k in v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()) {
+                    // A texture object that is only an alias of resolved memory: dump the image resolved there.
+                    let k = if self.images.contains_key(&k) { k } else { self.r.resolved_base.get(&crate::decode::read_texture_header(k).base).copied().unwrap_or(k) };
                     if let Err(e) = self.dump_image(k, frame) {
                         eprintln!("[gpu] dump {k:#x}: {e}");
                     }

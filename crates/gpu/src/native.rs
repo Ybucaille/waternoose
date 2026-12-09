@@ -325,7 +325,7 @@ fn frame() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-fn log_frame() -> bool {
+pub(crate) fn log_frame() -> bool {
     log_frames().as_ref().is_some_and(|f| f.contains(&frame()))
 }
 
