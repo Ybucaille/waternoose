@@ -7,7 +7,7 @@
 
 use runtime::mem;
 use runtime::{rt, thread};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -281,10 +281,38 @@ pub fn wait_report() -> String {
     s
 }
 
+/// Wait time per (thread, guest call site) since the last `take_wait_stats`: (waits, seconds). Only filled under
+/// `WN_FPS_LOG`.
+static WAIT_STATS: Mutex<BTreeMap<(String, u32), (u32, f64)>> = Mutex::new(BTreeMap::new());
+
+fn wait_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WN_FPS_LOG").is_some())
+}
+
+/// Drains the per-site wait totals, longest total first.
+pub fn take_wait_stats() -> Vec<(String, u32, u32, f64)> {
+    let mut m = WAIT_STATS.lock().unwrap();
+    let mut v: Vec<_> = std::mem::take(&mut *m).into_iter().map(|((n, site), (c, t))| (n, site, c, t)).collect();
+    v.sort_by(|a, b| b.3.total_cmp(&a.3));
+    v
+}
+
 pub struct WaitMark;
 impl WaitMark {
     pub fn new(objs: &[u32]) -> WaitMark {
         let name = std::thread::current().name().unwrap_or("?").to_string();
+        if wait_stats_on() {
+            static REPORTER: std::sync::Once = std::sync::Once::new();
+            REPORTER.call_once(|| {
+                std::thread::spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    for (n, site, c, t) in take_wait_stats().into_iter().take(40) {
+                        eprintln!("[fps]   wait {n} @{} {c}x {t:.2}s", crate::modules::describe_address(site));
+                    }
+                });
+            });
+        }
         WAITERS.lock().unwrap().push((name, objs.to_vec(), Instant::now(), WAIT_SITE.get(), WAIT_SP.get()));
         WaitMark
     }
@@ -294,7 +322,15 @@ impl Drop for WaitMark {
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let mut w = WAITERS.lock().unwrap();
         if let Some(i) = w.iter().position(|x| x.0 == name) {
-            w.remove(i);
+            let (name, _, since, site, _) = w.remove(i);
+            drop(w);
+            if wait_stats_on() {
+                let e = since.elapsed().as_secs_f64();
+                let mut m = WAIT_STATS.lock().unwrap();
+                let slot = m.entry((name, site)).or_insert((0, 0.0));
+                slot.0 += 1;
+                slot.1 += e;
+            }
         }
     }
 }
