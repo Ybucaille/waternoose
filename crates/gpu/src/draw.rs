@@ -93,6 +93,11 @@ pub struct Renderer {
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
     pub(crate) resolved_base: HashMap<u32, u32>,
+    /// (width, height, samples) -> colour surface drawn into last, and the surfaces ever drawn into. The console's
+    /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
+    /// (their EDRAM bases are not readable from the object here, all read 0).
+    pub(crate) edram_writer: HashMap<(u32, u32, u32), u32>,
+    pub(crate) drawn: std::collections::HashSet<u32>,
     active: Option<Active>,
     tiling: Option<Tiling>,
 }
@@ -154,6 +159,8 @@ impl Renderer {
                 default_sampler,
                 cpu_hash: HashMap::new(),
                 resolved_base: HashMap::new(),
+                edram_writer: HashMap::new(),
+                drawn: Default::default(),
                 active: None,
                 tiling: None,
             })
@@ -396,6 +403,13 @@ impl Gpu {
             }
         }
         self.end_rendering();
+        for &k in colour.keys() {
+            if k < 0xFFFF_0000 {
+                let i = &self.images[&k];
+                self.r.edram_writer.insert((i.width, i.height, i.samples), k);
+                self.r.drawn.insert(k);
+            }
+        }
         let (cw, ch) = {
             let i = &self.images[&colour.k[0]];
             (i.width, i.height)
@@ -550,7 +564,18 @@ impl Gpu {
         if idx >= c.n {
             return Err(format!("resolve of render target {idx}, only {} bound", c.n));
         }
-        self.copy_to_texture(c.k[idx], dest, src)
+        let mut from = c.k[idx];
+        if from < 0xFFFF_0000 && !self.r.drawn.contains(&from) {
+            // EDRAM aliasing: Far Cry 3 resolves its HDR scene through a second surface object of the same size
+            // (a different colour format) which it never draws to.
+            let i = &self.images[&from];
+            if let Some(&w) = self.r.edram_writer.get(&(i.width, i.height, i.samples)) {
+                if self.images.contains_key(&w) {
+                    from = w;
+                }
+            }
+        }
+        self.copy_to_texture(from, dest, src)
     }
 
     /// Depth read-back: the depth aspect copied through the ring into a texture of 32-bit floats.

@@ -267,7 +267,7 @@ impl Gpu {
     }
 
     fn create_readback(&self) -> Result<(vk::Buffer, *mut u8), String> {
-        let size = (WIDTH * HEIGHT * 4) as u64;
+        let size = (WIDTH * HEIGHT * 8) as u64;
         // SAFETY: valid device; the memory stays mapped for the life of the process.
         unsafe {
             let buf = self
@@ -521,7 +521,7 @@ impl Gpu {
     }
 
     /// Copies image `key` to the readback buffer in its own submission and writes a PNG.
-    fn dump_image(&mut self, key: u32, frame: u64) -> Result<(), String> {
+    pub(crate) fn dump_image(&mut self, key: u32, frame: u64) -> Result<(), String> {
         let Some((w, h)) = self.images.get(&key).map(|i| (i.width.min(WIDTH), i.height.min(HEIGHT))) else {
             return Err("no such image".into());
         };
@@ -545,13 +545,44 @@ impl Gpu {
             self.device.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
         let n = format!("obj-{key:x}-{frame}");
-        self.write_png(frame, w, h, &n)
+        let fmt = self.images[&key].format;
+        let texel = match fmt {
+            vk::Format::R16G16B16A16_SFLOAT => 8,
+            vk::Format::R32_SFLOAT => 4,
+            _ => 0,
+        };
+        if texel == 0 {
+            return self.write_png(frame, w, h, &n);
+        }
+        // Floating-point images: clamped to [0, 1] for the PNG, with the statistics of the raw values logged.
+        let (_, p) = self.readback.unwrap();
+        // SAFETY: the buffer is HOST_COHERENT, mapped for its whole size, and the copy has completed.
+        let raw = unsafe { std::slice::from_raw_parts(p, (w * h) as usize * texel) };
+        let half = |b: &[u8]| half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let (mut mn, mut mx, mut sum) = ([f32::MAX; 4], [f32::MIN; 4], [0f64; 4]);
+        for px in raw.chunks_exact(texel) {
+            let v: [f32; 4] = if texel == 8 { [half(&px[0..2]), half(&px[2..4]), half(&px[4..6]), half(&px[6..8])] } else { let f = f32::from_le_bytes([px[0], px[1], px[2], px[3]]); [f, f, f, 1.0] };
+            for c in 0..4 {
+                mn[c] = mn[c].min(v[c]);
+                mx[c] = mx[c].max(v[c]);
+                sum[c] += f64::from(v[c]);
+                rgba.push((v[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+        let mean: Vec<f64> = sum.iter().map(|s| s / f64::from(w * h)).collect();
+        eprintln!("[gpu] dump {key:#x} {fmt:?} {w}x{h}: min {mn:?} max {mx:?} mean {mean:.4?}");
+        self.write_png_data(rgba, w, h, &n)
     }
 
     fn write_png(&self, _frame: u64, w: u32, h: u32, name: &str) -> Result<(), String> {
         let (_, p) = self.readback.unwrap();
         // SAFETY: the buffer is HOST_COHERENT, mapped for its whole size, and the copy has completed.
-        let mut data = unsafe { std::slice::from_raw_parts(p, (w * h * 4) as usize) }.to_vec();
+        let data = unsafe { std::slice::from_raw_parts(p, (w * h * 4) as usize) }.to_vec();
+        self.write_png_data(data, w, h, name)
+    }
+
+    fn write_png_data(&self, mut data: Vec<u8>, w: u32, h: u32, name: &str) -> Result<(), String> {
         // The display ignores alpha: dumps show what the TV would.
         data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
         let path = self.dump_dir.as_ref().unwrap().join(format!("{name}.png"));
@@ -563,6 +594,17 @@ impl Gpu {
         w.write_image_data(&data).map_err(|e| e.to_string())?;
         eprintln!("[gpu] dumped {}", path.display());
         Ok(())
+    }
+}
+
+/// IEEE half to single precision.
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = (u32::from(h >> 15), u32::from((h >> 10) & 31), u32::from(h & 0x3ff));
+    let sign = if s == 1 { -1.0 } else { 1.0 };
+    match e {
+        0 => sign * m as f32 * 2f32.powi(-24),
+        31 => if m == 0 { sign * f32::INFINITY } else { f32::NAN },
+        _ => sign * (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15),
     }
 }
 

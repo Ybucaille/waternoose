@@ -422,6 +422,7 @@ fn log_consumer(name: &str, c: &PPCContext) {
     let mut tex = String::new();
     if let Some(sh) = g.as_ref().and_then(|g| g.shader(st.ps_container())) {
         let slots: Vec<u32> = sh.meta.samplers.iter().map(|s| s.fetch_constant).collect();
+        let ps_index = sh.index;
         for slot in slots {
             let obj = st.textures.get(slot as usize).copied().unwrap_or(0);
             if obj == 0 {
@@ -429,6 +430,11 @@ fn log_consumer(name: &str, c: &PPCContext) {
             }
             let f = decode::read_fetch_constant(dev, slot);
             let img = g.as_mut().map(|g| g.texture_image(obj).map(|i| format!("{:?}", i.format)).unwrap_or_else(|e| e));
+            if std::env::var("WN_DUMP_PS").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n == ps_index) || std::env::var("WN_DUMP_FMT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n == f.format) {
+                if let Some(g) = g.as_mut() {
+                    let _ = g.dump_image(obj, frame());
+                }
+            }
             let _ = write!(tex, " t{slot}={obj:#x} {}x{} fmt {} tiled {} {:?}/{:?} {:?} {:?}", f.width, f.height, f.format, f.tiled, f.mag, f.min, f.clamp[0], img.unwrap_or_default());
         }
     }

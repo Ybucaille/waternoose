@@ -203,7 +203,7 @@ impl crate::vk::Gpu {
         let index = 0x1_0000 + self.rt_shaders.len() as u32;
         match self.translate_runtime(&o, key, index, obj) {
             Ok(shader) => {
-                eprintln!("[gpu] shader S{index} ({}) translated from the object at {obj:#x}", o.kind.name());
+                eprintln!("[gpu] shader S{index} ({}) translated from the object at {obj:#x} (key {key:016x})", o.kind.name());
                 self.shaders.insert(obj, shader);
                 self.rt_shaders.insert(key, obj);
                 Some(obj)

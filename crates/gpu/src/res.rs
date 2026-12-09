@@ -89,6 +89,10 @@ pub fn texture_format(code: u32) -> Option<vk::Format> {
         24 => F::R16_UNORM,
         25 => F::R16G16_UNORM,
         26 => F::R16G16B16A16_UNORM,
+        // 27..29: the "EXPAND" 16-bit formats, which the resolve of a floating-point target writes; held as floats.
+        27 => F::R16_SFLOAT,
+        28 => F::R16G16_SFLOAT,
+        29 => F::R16G16B16A16_SFLOAT,
         30 => F::R16_SFLOAT,
         31 => F::R16G16_SFLOAT,
         32 => F::R16G16B16A16_SFLOAT,
@@ -316,6 +320,8 @@ impl Gpu {
             n += 1;
             self.r.cpu_hash.remove(&k);
             self.r.resolved_base.retain(|_, d| *d != k);
+            self.r.edram_writer.retain(|_, d| *d != k);
+            self.r.drawn.remove(&k);
             i.destroy(&self.device);
         }
         if std::env::var_os("WN_GPU_IMGLOG").is_some() {
