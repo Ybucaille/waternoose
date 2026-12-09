@@ -101,6 +101,11 @@ static AUDIO_CLIENTS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
     let (cb, arg) = (mem::r32(callback_ptr), mem::r32(callback_ptr + 4));
+    // The driver calls `cb(&arg)`: the callback gets the address of the client's context word, not the word
+    // itself. FC3's thunk f_836BF6E0 starts with `lwz r3, 0(r3)`; handed the bare context it ran on the
+    // object's vtable (0x82180d18) and read its constants as pointers (0.4f = 0x3ecccccd).
+    let slot = mem::sys_alloc(4, 4);
+    mem::w32(slot, arg);
     let index = {
         let mut v = AUDIO_CLIENTS.lock().unwrap();
         v.push((cb, arg));
@@ -122,7 +127,7 @@ fn audio_register(callback_ptr: u32, driver_out: u32) -> u32 {
         std::thread::sleep(Duration::from_micros(5333));
         let live = AUDIO_CLIENTS.lock().unwrap().get(index as usize).is_some_and(|c| c.0 != 0);
         if live {
-            rt::guest_call_args(ctx, cb, &[arg]);
+            rt::guest_call_args(ctx, cb, &[slot]);
         }
         }
     })
