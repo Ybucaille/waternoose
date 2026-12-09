@@ -912,15 +912,25 @@ impl Gpu {
             Source::Streams { start, count } => (start, count, None),
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
-                if st.indices == 0 {
+                // The device's own slot, not the `SetIndices` hook's copy: the guest also binds index buffers by
+                // storing the slot directly, which the hook never sees.
+                let obj = match mem::r32(dev + t::DEV_INDEX_BUFFER) {
+                    0 => st.indices,
+                    o => o,
+                };
+                if obj == 0 {
                     return Err("no index buffer".into());
                 }
-                let ib = decode::read_vertex_buffer(st.indices);
+                let ib = decode::read_vertex_buffer(obj);
                 let a = ib.address + 2 * start_index;
-                if 2 * (start_index + count) > ib.size + 3 {
-                    return Err(format!("index range {start_index}+{count} beyond the buffer ({} bytes)", ib.size));
+                // The command processor reads `count` indices from the address whatever the object's size field says
+                // (Far Cry 3 binds buffers whose header is shorter than the draws that use them), so only an unmapped
+                // range stops the draw.
+                if count > 0x10_0000 {
+                    return Err(format!("index count {count}"));
                 }
-                let idx: Vec<u16> = guest_bytes(a, 2 * count as usize).as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+                let bytes = mem::try_read_bytes(a, 2 * count as usize).ok_or_else(|| format!("index buffer at {a:#x} not mapped"))?;
+                let idx: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
                 let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0);
                 let max = idx.iter().copied().filter(|&i| i != 0xFFFF).max().unwrap_or(0);
                 let first = (i64::from(min) + i64::from(base_vertex)).max(0) as u32;

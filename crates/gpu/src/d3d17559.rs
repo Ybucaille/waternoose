@@ -31,6 +31,8 @@ pub const SURF_SIZE: u32 = 36;
 pub const SURF_FORMAT: u32 = 40;
 
 // Device structure: bindings and constants.
+/// The index buffer object bound by `SetIndices` (its guest body stores it here; some call sites inline the store).
+pub const DEV_INDEX_BUFFER: u32 = 0x320C;
 /// Current render target `i` (internal `SetRenderTarget`): `dev + 0x3210 + 4*i`.
 pub const DEV_RENDER_TARGETS: u32 = 0x3210;
 /// Current depth-stencil surface (`SetDepthStencilSurface`).
