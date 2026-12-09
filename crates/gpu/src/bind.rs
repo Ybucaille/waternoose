@@ -18,6 +18,8 @@ pub struct State {
     /// Shader object (`CreateVertexShader`/`CreatePixelShader` result) to its container's guest address.
     shader_container: HashMap<u32, u32>,
     runtime_container: HashMap<u32, u32>,
+    /// Frame at which each runtime shader object was last read back (see `set_runtime_container`).
+    runtime_frame: HashMap<u32, u64>,
     /// Declaration object to its elements, copied at creation.
     decls: HashMap<u32, Vec<VertexElement>>,
     pub streams: [Stream; 16],
@@ -52,8 +54,14 @@ impl State {
     }
     /// Container found by looking at the object when it is bound (re-resolved at every bind: the object's memory
     /// may be reused by another shader).
-    pub fn set_runtime_container(&mut self, obj: u32, container: u32) {
+    pub fn set_runtime_container(&mut self, obj: u32, container: u32, frame: u64) {
         self.runtime_container.insert(obj, container);
+        self.runtime_frame.insert(obj, frame);
+    }
+    /// True when the object was already read back during `frame`: reading its microcode and hashing it costs
+    /// tens of microseconds and a draw binds two objects, so an object is re-read once per frame only.
+    pub fn runtime_fresh(&self, obj: u32, frame: u64) -> bool {
+        self.runtime_frame.get(&obj) == Some(&frame)
     }
     pub fn vs_container(&self) -> u32 {
         self.container_of(self.vs)

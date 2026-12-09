@@ -281,11 +281,12 @@ fn container_of_object(obj: u32) -> u32 {
 
 /// Records the object's container when it is not known from a `CreateXShader` hook.
 fn bind_shader(obj: u32) {
-    if STATE.lock().unwrap().as_ref().is_some_and(|s| s.hooked_shader(obj)) {
+    let frame = FRAMES.load(Ordering::Relaxed);
+    if STATE.lock().unwrap().as_ref().is_some_and(|s| s.hooked_shader(obj) || s.runtime_fresh(obj, frame)) {
         return;
     }
     let container = container_of_object(obj);
-    with_state(|s| s.set_runtime_container(obj, container));
+    with_state(|s| s.set_runtime_container(obj, container, frame));
 }
 
 pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
