@@ -502,6 +502,14 @@ impl Gpu {
             self.write_png(frame, sw.min(WIDTH), sh.min(HEIGHT), &format!("frame-{frame}"))?;
             // Debug: WN_DUMP_OBJS=0x1032f2c0,... also writes those images (`obj-<addr>-<frame>.png`).
             if let Ok(v) = std::env::var("WN_DUMP_OBJS") {
+                // `all`: every single-sample 8-bit RGBA image of at least 160 pixels wide.
+                let v = if v == "all" {
+                    let mut ks: Vec<u32> = self.images.iter().filter(|(_, i)| i.samples == 1 && i.width >= 160 && matches!(i.format, vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32)).map(|(k, _)| *k).collect();
+                    ks.sort_unstable();
+                    ks.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",")
+                } else {
+                    v
+                };
                 for k in v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()) {
                     if let Err(e) = self.dump_image(k, frame) {
                         eprintln!("[gpu] dump {k:#x}: {e}");
