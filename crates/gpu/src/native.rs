@@ -18,6 +18,8 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
+/// `CP_RB_WPTR` when the device was created: once the guest moves it, the ring is live.
+static WPTR_AT_CREATE: AtomicU32 = AtomicU32::new(0);
 /// `dev + offset` of a 64-bit word D3D keeps its in-flight command segments in (high word: one bit per segment
 /// in flight, low word: counter); 0 when the build has none known. Set per module by [`set_segment_state`].
 static SEGMENT_STATE: AtomicU32 = AtomicU32::new(0);
@@ -68,15 +70,47 @@ pub fn create_device(_c: &mut PPCContext, _args: &[u64; 8]) {
             }
         }
     }
-    WPTR_SEEN.store(mem::r32(t::CP_RB_WPTR), Ordering::Relaxed);
+    let wptr = mem::r32(t::CP_RB_WPTR);
+    WPTR_SEEN.store(wptr, Ordering::Relaxed);
+    WPTR_AT_CREATE.store(wptr, Ordering::Relaxed);
 }
 
-/// D3D's fence bookkeeping, as if the GPU had completed everything submitted so far: the next fence
-/// number goes into the mailbox and the in-flight count is cleared.
+/// Whether guest code feeds the ring: it has moved `CP_RB_WPTR` since the device was created. The kernel's
+/// command processor (`gpu-cp`) then executes the fence writes and `INTERRUPT`s D3D put in the ring, in order.
+pub fn ring_live() -> bool {
+    mem::r32(t::CP_RB_WPTR) != WPTR_AT_CREATE.load(Ordering::Relaxed)
+}
+
+/// D3D's fence bookkeeping for what the native side replaces.
+///
+/// Fences: D3D writes each fence into its ring (`EVENT_WRITE_SHD` to the mailbox, word 0 the fence, word 1
+/// the ring position), after the commands it covers and the `INTERRUPT`s of the callbacks inserted before it.
+/// Once the ring is live ([`ring_live`]) the command processor executes those writes in order, so a fence
+/// passes only after the callbacks before it have run: the mailbox is left to it. Publishing the next fence
+/// here instead raced ahead of the callbacks (Far Cry 3 reused a command buffer whose completion callback had
+/// not run yet, and the late callback freed the blocks the buffer had just been given). Before the ring is
+/// live (the boot animation, which never feeds it), nothing would ever write the mailbox, so the next fence
+/// number goes into it and the read pointer is D3D's own write cursor.
+///
+/// The same goes for D3D's in-flight segment mask: with a live ring the guest's frame jobs retire the segments
+/// (started by a ring callback) and the command processor waits for them (`WAIT_REG_MEM`), so the mask is theirs.
+/// Only the in-flight count, which no packet writes, is cleared either way.
 pub fn complete_fences() {
     let dev = device();
     if dev == 0 {
         return;
+    }
+    if mem::r32(dev + t::DEV_IN_FLIGHT) != 0 {
+        mem::w32(dev + t::DEV_IN_FLIGHT, 0);
+    }
+    if ring_live() {
+        return;
+    }
+    // Command segments in flight: the guest retires them itself (from a frame job) once the GPU is done, but
+    // nothing is ever in flight here, and a full mask (32 segments) makes `BlockOnResources` spin forever.
+    let seg = SEGMENT_STATE.load(Ordering::Relaxed);
+    if seg != 0 && mem::r32(dev + seg) != 0 {
+        mem::w32(dev + seg, 0);
     }
     let mailbox = mem::r32(dev + t::DEV_FENCE_MAILBOX);
     if mailbox == 0 {
@@ -84,21 +118,10 @@ pub fn complete_fences() {
     }
     // Word 1 of the mailbox is the ring read-pointer write-back (the block D3D gave to
     // `VdEnableRingBufferRPtrWriteBack`): a ring address with the lap count in bits 0-1, the format
-    // `BeginCommandSpace` compares its targets against. No PM4 is executed here (draws are native), so
-    // the command processor has consumed everything D3D wrote: the read pointer is D3D's own write cursor.
-    // (`CP_RB_WPTR` is only the last kicked position, stale while D3D fills the ring.)
+    // `BeginCommandSpace` compares its targets against. (`CP_RB_WPTR` is only the last kicked position.)
     let cursor = mem::r32(dev + t::DEV_RING_CURSOR);
     if cursor != 0 {
         mem::w32(mailbox + 4, (cursor & !3) | (mem::r32(dev + t::DEV_RING_LAP) & 3));
-    }
-    if mem::r32(dev + t::DEV_IN_FLIGHT) != 0 {
-        mem::w32(dev + t::DEV_IN_FLIGHT, 0);
-    }
-    // Command segments in flight: the guest retires them itself (from a frame job) once the GPU is done, but
-    // nothing is ever in flight here, and a full mask (32 segments) makes `BlockOnResources` spin forever.
-    let seg = SEGMENT_STATE.load(Ordering::Relaxed);
-    if seg != 0 && mem::r32(dev + seg) != 0 {
-        mem::w32(dev + seg, 0);
     }
     let next = mem::r32(dev + t::DEV_NEXT_FENCE);
     if (next.wrapping_sub(mem::r32(mailbox)) as i32) > 0 {
@@ -113,10 +136,16 @@ pub fn noop(c: &mut PPCContext) {
     complete_fences();
 }
 
-/// `BlockUntilFence` / `BlockUntilIdle`: native work is complete when a native call returns.
-pub fn wait(c: &mut PPCContext) {
+/// `BlockUntilFence` / `BlockUntilIdle`: native work is complete when a native call returns, but once the ring
+/// is live the fence is the command processor's to pass: returns false to let the guest body kick the ring and
+/// wait for it.
+pub fn wait(c: &mut PPCContext) -> bool {
+    if ring_live() {
+        return false;
+    }
     c.r[3] = 0;
     complete_fences();
+    true
 }
 
 /// `Device_SyncPresent`, `Device_FinishFrame`, `PersistDisplay`: nothing to present yet.
@@ -141,10 +170,12 @@ pub fn swap(c: &mut PPCContext) {
         let seg = SEGMENT_STATE.load(Ordering::Relaxed);
         let mask = if seg != 0 { mem::r32(d + seg) } else { 0 };
         eprintln!(
-            "[gpu] Swap #{frame} front={front:#x} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x}",
+            "[gpu] Swap #{frame} front={front:#x} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x} mailbox={:#x} wptr={wptr:#x} live={}",
             std::thread::current().name().unwrap_or("?"),
             c.lr as u32,
-            mem::r32(d + t::DEV_NEXT_FENCE)
+            mem::r32(d + t::DEV_NEXT_FENCE),
+            mem::r32(mem::r32(d + t::DEV_FENCE_MAILBOX)),
+            ring_live()
         );
     }
     if let Some(g) = GPU.lock().unwrap().as_mut() {

@@ -46,8 +46,10 @@ enum Kind {
     Guest,
     Wrap(fn(&mut PPCContext, &[u64; 8])),
     Native(fn(&mut PPCContext)),
+    /// Replaces the body when the hook returns true, runs the guest body otherwise.
+    Either(fn(&mut PPCContext) -> bool),
 }
-use Kind::{Guest, Native, Wrap};
+use Kind::{Either, Guest, Native, Wrap};
 
 /// What each entry point of `sigs::ENTRIES` runs (the same for every module: the table is by name).
 /// Anything not listed is `Guest`: the setters, creators and getters keep their guest bodies, which only
@@ -76,7 +78,7 @@ fn kind_of(name: &str) -> Kind {
         "DrawVertices" => Native(native::draw_vertices),
         "DrawIndexedVertices" => Native(native::draw_indexed_vertices),
         "Resolve" => Native(native::resolve),
-        "BlockUntilFence" | "BlockUntilIdle" => Native(native::wait),
+        "BlockUntilFence" | "BlockUntilIdle" => Either(native::wait),
         _ => Guest,
     }
 }
@@ -222,6 +224,11 @@ pub unsafe extern "C" fn wn_d3d_dispatch(idx: u32, c: *mut PPCContext) {
 /// Runs the entry itself, without tracing.
 unsafe fn body(c: *mut PPCContext, m: &Module, s: &Slot) {
     match s.kind {
+        Guest if s.name.starts_with("w_") => unsafe {
+            probe(s.addr, &*c, "in");
+            real(m, s)(c);
+            probe(s.addr, &*c, "out");
+        },
         Guest => unsafe { real(m, s)(c) },
         Wrap(h) => {
             // The guest body clobbers r3..r10: the hook gets the arguments as they were at the call.
@@ -230,6 +237,11 @@ unsafe fn body(c: *mut PPCContext, m: &Module, s: &Slot) {
             h(unsafe { &mut *c }, &args);
         }
         Native(f) => f(unsafe { &mut *c }),
+        Either(f) => {
+            if !f(unsafe { &mut *c }) {
+                unsafe { real(m, s)(c) }
+            }
+        }
     }
 }
 
@@ -244,6 +256,31 @@ fn real(m: &Module, s: &Slot) -> unsafe extern "C" fn(*mut PPCContext) {
     }
     // SAFETY: the symbol is a recompiled function with the PPCFunc ABI.
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut PPCContext)>(p) }
+}
+
+/// `WN_PROBE_FNS=addr,…` (diagnosis): logs r3..r6 on entry and exit of those guest functions to `WN_PROBE_LOG`.
+fn probe(addr: u32, c: &PPCContext, when: &str) {
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    let mut f = FILE.lock().unwrap();
+    let file = f.get_or_insert_with(|| std::fs::File::create(std::env::var("WN_PROBE_LOG").unwrap_or_else(|_| "probe.txt".into())).expect("probe log"));
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain clock read into a local.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let _ = write!(file, "{}.{:06} ", ts.tv_sec, ts.tv_nsec / 1000);
+    let w = |a: u64| safe_read(a as u32, 4).map_or(0xdead_dead, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let _ = match addr {
+        // D3D chunk allocators: the new node is in dev+0x3664 (resources) or dev+0x3670 (fixups).
+        0x8366B898 | 0x8366B940 if when == "out" => {
+            let o = if addr == 0x8366B898 { 0x3664 } else { 0x3670 };
+            writeln!(file, "t{} {addr:08X} out dev={:08x} cb={:08x} chunk={:08x}", unsafe { libc::gettid() }, c.r[3] as u32, w(c.r[3] + 0x3660), w(c.r[3] + o))
+        }
+        0x8366C350 if when == "in" => {
+            let (n, arr) = (w(c.r[4] + 124), w(c.r[4] + 132));
+            let cbs: Vec<String> = (0..n.min(8)).map(|i| w(u64::from(arr + 8 * i))).filter(|&cb| cb != 0).map(|cb| format!("cb={cb:08x}[70={:08x} 74={:08x} fence={:08x}]", w(u64::from(cb) + 0x70), w(u64::from(cb) + 0x74), w(u64::from(cb) + 8))).collect();
+            writeln!(file, "t{} RUN fence={:08x} {}", unsafe { libc::gettid() }, w(c.r[4] + 8), cbs.join(" "))
+        }
+        _ => writeln!(file, "t{} {addr:08X} {when} r3={:08x} r4={:08x} r5={:08x} r6={:08x} r4*={:08x} lr={:08x}", unsafe { libc::gettid() }, c.r[3] as u32, c.r[4] as u32, c.r[5] as u32, c.r[6] as u32, w(c.r[4]), c.lr as u32),
+    };
 }
 
 /// Reads guest memory without faulting.
@@ -396,11 +433,13 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
     let (counted, extra) = if img.module == reference.module {
         (Counted::In(0x9800_E000..0x9802_0EF0), Vec::new())
     } else {
+        let extra_probe: Vec<(String, u32)> = std::env::var("WN_PROBE_FNS").unwrap_or_default().split(',').filter_map(|a| u32::from_str_radix(a, 16).ok()).map(|a| (format!("w_{a:08X}"), a)).collect();
         let extra = if trace {
-            recomp::analyse(img, &[]).functions.keys().filter(|&&a| a >= lo.saturating_sub(0x4000) && a < hi + 0x4000).map(|&a| (format!("fn_{a:08X}"), a)).collect()
+            recomp::analyse(img, &[]).functions.keys().filter(|&&a| a >= lo.saturating_sub(0x4000) && a < hi + 0x4000).map(|&a| (format!("fn_{a:08X}"), a)).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
+        let extra = { let mut e = extra; e.extend(extra_probe); e };
         (Counted::Outside(lo..hi + 0x1000), extra)
     };
     install(&img.module, dir, &table, counted, &extra, slot, xam_slot)

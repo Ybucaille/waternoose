@@ -45,6 +45,20 @@ pub struct Pm4 {
     pub counter: u32,
 }
 
+/// `WN_PM4_LOG=file` (diagnosis): every fence write, `INTERRUPT` (with the scratch registers) and kick, with
+/// the monotonic time in microseconds (the clock `WN_PROBE_LOG` uses).
+fn pm4_log(line: std::fmt::Arguments) {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let f = FILE.get_or_init(|| std::env::var_os("WN_PM4_LOG").map(|p| std::sync::Mutex::new(std::fs::File::create(p).expect("WN_PM4_LOG"))));
+    if let Some(f) = f {
+        use std::io::Write as _;
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: plain clock read into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let _ = writeln!(f.lock().unwrap(), "{}.{:06} cp {line}", ts.tv_sec, ts.tv_nsec / 1000);
+    }
+}
+
 /// Guest address of a physical address (the 64 KiB view, as the rest of the kernel does).
 fn view(phys: u32) -> u32 {
     mem::physical_to_view(mem::physical_address(phys), 0)
@@ -60,6 +74,31 @@ fn store(addr_word: u32, value: u32) {
         _ => value,
     };
     mem::w32(view(addr_word & !3), v);
+}
+
+/// Loads a GPU dword from a packet address, the inverse of [`store`].
+fn load(addr_word: u32) -> u32 {
+    let v = mem::r32(view(addr_word & !3));
+    match addr_word & 3 {
+        0 => v.swap_bytes(),
+        1 => ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF),
+        3 => v.rotate_left(16),
+        _ => v,
+    }
+}
+
+/// The compare functions of `WAIT_REG_MEM` and `COND_WRITE` (`wait_info` bits 0-2).
+fn compare(function: u32, v: u32, r: u32) -> bool {
+    match function & 7 {
+        0 => false,
+        1 => v < r,
+        2 => v <= r,
+        3 => v == r,
+        4 => v != r,
+        5 => v >= r,
+        6 => v > r,
+        _ => true,
+    }
 }
 
 /// `CP_SCRATCH_REG0..7`, with the write-back mask and address registers.
@@ -87,22 +126,29 @@ impl Pm4 {
         std::mem::take(&mut self.interrupts)
     }
 
-    /// Executes `count` dwords starting at guest address `addr`. Returns the dwords consumed (it stops
-    /// early at a packet that would run past the end).
+    /// Executes `count` dwords starting at guest address `addr`. A packet that would run past the end is
+    /// skipped.
     pub fn run(&mut self, addr: u32, count: u32, depth: u32) {
+        self.run_ring(addr, u32::MAX, 0, count, depth);
+    }
+
+    /// Executes `count` dwords of a ring of dwords at `base` whose index wraps with `mask`, from index `start`:
+    /// the command processor reads the primary ring modulo its size, so a packet may straddle its end.
+    pub fn run_ring(&mut self, base: u32, mask: u32, start: u32, count: u32, depth: u32) {
+        let at = |i: u32| base.wrapping_add(4 * (start.wrapping_add(i) & mask));
         let mut i = 0;
         while i < count {
-            let h = mem::r32(addr + 4 * i);
+            let h = mem::r32(at(i));
             let ty = h >> 30;
             let n = ((h >> 16) & 0x3FFF) + 1;
             match ty {
                 0 => {
                     self.other[0] += 1;
-                    let base = h & 0x7FFF;
+                    let reg0 = h & 0x7FFF;
                     let one = h & 0x8000 != 0;
                     for k in 0..n.min(count - i - 1) {
-                        let reg = if one { base } else { base + k };
-                        self.set_reg(reg, mem::r32(addr + 4 * (i + 1 + k)));
+                        let reg = if one { reg0 } else { reg0 + k };
+                        self.set_reg(reg, mem::r32(at(i + 1 + k)));
                     }
                     i += 1 + n;
                 }
@@ -117,30 +163,35 @@ impl Pm4 {
                 _ => {
                     let op = (h >> 8) & 0x7F;
                     *self.ops.entry(op).or_default() += 1;
-                    let d = addr + 4 * (i + 1);
                     if i + 1 + n > count {
                         break;
                     }
-                    self.type3(op, d, n, depth);
+                    let d = i + 1;
+                    self.type3(op, &|k: u32| mem::r32(at(d + k)), at(d), n, depth);
                     i += 1 + n;
                 }
             }
         }
     }
 
-    fn type3(&mut self, op: u32, d: u32, n: u32, depth: u32) {
-        let w = |k: u32| mem::r32(d + 4 * k);
+    /// Executes a type-3 packet: `w(k)` is its data word `k`, `d` the address of the first (for the log).
+    fn type3(&mut self, op: u32, w: &dyn Fn(u32) -> u32, d: u32, n: u32, depth: u32) {
         match op {
             OP_INDIRECT_BUFFER | OP_INDIRECT_BUFFER_PFD if n >= 2 && depth < MAX_DEPTH => {
                 // Address (physical), size in dwords.
                 self.run(view(w(0) & 0x1FFF_FFFF), w(1) & 0xF_FFFF, depth + 1);
             }
-            OP_INTERRUPT if n >= 1 => match self.on_interrupt.as_mut() {
+            OP_INTERRUPT if n >= 1 => {
+                let sc: Vec<String> = (0..8).map(|i| format!("{:x}", self.regs.get(&(SCRATCH_REG0 + i)).copied().unwrap_or(0))).collect();
+                pm4_log(format_args!("INTERRUPT {:#x} at {d:#x} scratch {}", w(0), sc.join(" ")));
+                match self.on_interrupt.as_mut() {
                 Some(f) => f(w(0)),
                 None => self.interrupts.push(w(0)),
-            },
+                }
+            }
             OP_EVENT_WRITE_SHD if n >= 3 => {
                 let value = if w(0) >> 31 != 0 { self.counter } else { w(2) };
+                pm4_log(format_args!("EVENT_WRITE_SHD {:#x} = {value:#x} at {d:#x}", w(1)));
                 store(w(1), value);
             }
             OP_EVENT_WRITE_EXT if n >= 2 => {} // sample counts: nothing to report
@@ -155,18 +206,7 @@ impl Pm4 {
                 // wait_info: bits 0-2 function, bit 4 poll memory (else register), bit 8 write memory.
                 let (info, poll, reference, mask) = (w(0), w(1), w(2), w(3));
                 let value = if info & 0x10 != 0 { mem::r32(view(poll & !3)) } else { self.regs.get(&poll).copied().unwrap_or(0) };
-                let (v, r) = (value & mask, reference);
-                let pass = match info & 7 {
-                    0 => false,
-                    1 => v < r,
-                    2 => v <= r,
-                    3 => v == r,
-                    4 => v != r,
-                    5 => v >= r,
-                    6 => v > r,
-                    _ => true,
-                };
-                if pass {
+                if compare(info, value & mask, reference) {
                     if info & 0x100 != 0 {
                         store(w(4), w(5));
                     } else {
@@ -181,7 +221,35 @@ impl Pm4 {
                 let old = self.regs.get(&reg).copied().unwrap_or(0);
                 self.set_reg(reg, (old & and) | or);
             }
-            // NOP, ME_INIT, WAIT_REG_MEM, EVENT_WRITE, draws, state loads...: nothing to do here.
+            OP_WAIT_REG_MEM if n >= 5 => {
+                // wait_info: bits 0-2 function, bit 4 poll memory (else register). The command processor stalls
+                // until the condition holds. Direct3D starts each command segment with a wait until the CPU
+                // has retired it (Far Cry 3: its frame jobs, started by a ring callback at the end of the
+                // previous segment, publish the oldest segment in flight at segment state + 0x220), so the
+                // callbacks inside a segment never run while the command buffers they release are still being
+                // recorded; it also waits on command buffer end markers and on its scratch handshake.
+                // Registers: only those written by packets are modelled, a wait on any other passes.
+                let (info, poll, reference, mask, wait) = (w(0), w(1), w(2), w(3), w(4));
+                if info & 0x10 != 0 {
+                    let start = std::time::Instant::now();
+                    let mut warned = false;
+                    while !compare(info, load(poll) & mask, reference) {
+                        if wait >= 0x100 {
+                            std::thread::sleep(Duration::from_micros(100));
+                        } else {
+                            std::thread::yield_now();
+                        }
+                        if !warned && start.elapsed() > Duration::from_secs(5) {
+                            warned = true;
+                            eprintln!("[pm4] WAIT_REG_MEM on {poll:#x} (value {:#x}, mask {mask:#x}, function {}, reference {reference:#x}) for 5 s", load(poll), info & 7);
+                        }
+                    }
+                    pm4_log(format_args!("WAIT_REG_MEM {poll:#x} {}/{mask:#x} {reference:#x} waited {} us at {d:#x}", info & 7, start.elapsed().as_micros()));
+                } else {
+                    pm4_log(format_args!("WAIT_REG_MEM register {poll:#x} skipped at {d:#x}"));
+                }
+            }
+            // NOP, ME_INIT, EVENT_WRITE, draws, state loads...: nothing to do here.
             _ => {}
         }
     }
@@ -212,14 +280,11 @@ fn ring_dwords(g: &GpuState) -> u32 {
 
 /// Executes the ring between the read pointer and `wptr` (dwords). Returns the interrupts to deliver.
 fn consume(pm4: &mut Pm4, g: &GpuState, wptr: u32, rptr: &mut u32) -> Vec<u32> {
-    let size = ring_dwords(&g);
-    let base = view(g.ring_phys);
+    let size = ring_dwords(g);
     let wptr = wptr & (size - 1);
-    while *rptr != wptr {
-        let end = if wptr > *rptr { wptr } else { size };
-        pm4.run(base + 4 * *rptr, end - *rptr, 0);
-        *rptr = end & (size - 1);
-    }
+    // In one pass, wrapping: Direct3D lets a packet (an indirect buffer, say) straddle the end of the ring.
+    pm4.run_ring(view(g.ring_phys), size - 1, *rptr, wptr.wrapping_sub(*rptr) & (size - 1), 0);
+    *rptr = wptr;
     pm4.take_interrupts()
 }
 
@@ -268,6 +333,7 @@ pub fn start() {
             if wptr & (size - 1) == rptr {
                 continue;
             }
+            pm4_log(format_args!("kick {rptr:#x} -> {wptr:#x}"));
             consume(&mut pm4, &g, wptr, &mut rptr);
             RPTR.store(rptr, Ordering::Relaxed);
             // The read pointer write-back Direct3D watches to tell that the GPU still makes progress.
@@ -337,6 +403,32 @@ mod tests {
         put(ring, &[t3(OP_MEM_WRITE, 2), phys + 12, 0x1122_3344]);
         pm4.run(ring, 3, 0);
         assert_eq!(mem::r32(a + 12), 0x4433_2211);
+    }
+
+    #[test]
+    fn ring_packet_straddling_the_end() {
+        mem::init().unwrap();
+        let ring = mem::sys_alloc(0x40, 16);
+        // A 16-dword ring: an INTERRUPT header in the last dword, its data word in the first.
+        put(ring + 4 * 15, &[t3(OP_INTERRUPT, 1)]);
+        put(ring, &[5, t3(OP_INTERRUPT, 1), 6]);
+        let mut pm4 = Pm4::default();
+        pm4.run_ring(ring, 15, 15, 4, 0);
+        assert_eq!(pm4.take_interrupts(), vec![5, 6]);
+    }
+
+    #[test]
+    fn wait_reg_mem_on_memory() {
+        mem::init().unwrap();
+        let phys = mem::phys_alloc(0x1000, 0x1000).unwrap();
+        let a = mem::physical_to_view(phys, 0);
+        mem::w32(a, 7);
+        let ring = mem::sys_alloc(0x100, 16);
+        // Wait until (memory & 0xFF) >= 7, already true; then an INTERRUPT after it.
+        put(ring, &[t3(OP_WAIT_REG_MEM, 5), 0x15, phys | 2, 7, 0xFF, 0x100, t3(OP_INTERRUPT, 1), 1]);
+        let mut pm4 = Pm4::default();
+        pm4.run(ring, 8, 0);
+        assert_eq!(pm4.take_interrupts(), vec![1]);
     }
 
     #[test]
