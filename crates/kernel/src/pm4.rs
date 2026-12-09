@@ -36,6 +36,9 @@ pub struct Pm4 {
     pub other: [u64; 3],
     /// CPU masks of the `INTERRUPT` packets executed since the last `take_interrupts`.
     pub interrupts: Vec<u32>,
+    /// When set, an `INTERRUPT` calls it as soon as the packet executes (the command processor waits for
+    /// the handler, which reads state the packets after it overwrite) instead of queueing the mask.
+    pub on_interrupt: Option<Box<dyn FnMut(u32) + Send>>,
     /// Guest register writes by type-0 packets (register index -> last value).
     pub regs: BTreeMap<u32, u32>,
     /// Frame counter written by `EVENT_WRITE_SHD` when the initiator asks for it.
@@ -59,7 +62,27 @@ fn store(addr_word: u32, value: u32) {
     mem::w32(view(addr_word & !3), v);
 }
 
+/// `CP_SCRATCH_REG0..7`, with the write-back mask and address registers.
+const SCRATCH_REG0: u32 = 0x0578;
+const SCRATCH_UMSK: u32 = 0x01DC;
+const SCRATCH_ADDR: u32 = 0x01DD;
+
 impl Pm4 {
+    /// Writes a GPU register. A scratch register whose bit is set in `SCRATCH_UMSK` is also written to
+    /// memory at `SCRATCH_ADDR` + 4 * index (the command processor's scratch write-back): Direct3D's
+    /// `InsertCallback` stores the callback and its context there, and the interrupt handler reads them.
+    fn set_reg(&mut self, reg: u32, value: u32) {
+        self.regs.insert(reg, value);
+        if (SCRATCH_REG0..SCRATCH_REG0 + 8).contains(&reg) {
+            let i = reg - SCRATCH_REG0;
+            let umsk = self.regs.get(&SCRATCH_UMSK).copied().unwrap_or(0);
+            if umsk >> i & 1 != 0 {
+                let addr = self.regs.get(&SCRATCH_ADDR).copied().unwrap_or(0);
+                mem::w32(view(addr) + 4 * i, value);
+            }
+        }
+    }
+
     pub fn take_interrupts(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.interrupts)
     }
@@ -79,7 +102,7 @@ impl Pm4 {
                     let one = h & 0x8000 != 0;
                     for k in 0..n.min(count - i - 1) {
                         let reg = if one { base } else { base + k };
-                        self.regs.insert(reg, mem::r32(addr + 4 * (i + 1 + k)));
+                        self.set_reg(reg, mem::r32(addr + 4 * (i + 1 + k)));
                     }
                     i += 1 + n;
                 }
@@ -112,7 +135,10 @@ impl Pm4 {
                 // Address (physical), size in dwords.
                 self.run(view(w(0) & 0x1FFF_FFFF), w(1) & 0xF_FFFF, depth + 1);
             }
-            OP_INTERRUPT if n >= 1 => self.interrupts.push(w(0)),
+            OP_INTERRUPT if n >= 1 => match self.on_interrupt.as_mut() {
+                Some(f) => f(w(0)),
+                None => self.interrupts.push(w(0)),
+            },
             OP_EVENT_WRITE_SHD if n >= 3 => {
                 let value = if w(0) >> 31 != 0 { self.counter } else { w(2) };
                 store(w(1), value);
@@ -144,7 +170,7 @@ impl Pm4 {
                     if info & 0x100 != 0 {
                         store(w(4), w(5));
                     } else {
-                        self.regs.insert(w(4), w(5));
+                        self.set_reg(w(4), w(5));
                     }
                 }
             }
@@ -153,7 +179,7 @@ impl Pm4 {
                 let and = if w(0) >> 31 != 0 { self.regs.get(&(w(1) & 0x1FFF)).copied().unwrap_or(0) } else { w(1) };
                 let or = if w(0) >> 30 & 1 != 0 { self.regs.get(&(w(2) & 0x1FFF)).copied().unwrap_or(0) } else { w(2) };
                 let old = self.regs.get(&reg).copied().unwrap_or(0);
-                self.regs.insert(reg, (old & and) | or);
+                self.set_reg(reg, (old & and) | or);
             }
             // NOP, ME_INIT, WAIT_REG_MEM, EVENT_WRITE, draws, state loads...: nothing to do here.
             _ => {}
@@ -207,6 +233,23 @@ pub fn start() {
     let blocks = runtime::thread::new_blocks(0x10000, 0);
     runtime::thread::spawn("gpu-cp", blocks, move |ctx| {
         let mut pm4 = Pm4::default();
+        let ctx_ptr = ctx as *mut runtime::ctx::PPCContext as usize;
+        pm4.on_interrupt = Some(Box::new(move |mask| {
+            // SAFETY: the context belongs to this thread, which is the one executing the hook.
+            let ctx = unsafe { &mut *(ctx_ptr as *mut runtime::ctx::PPCContext) };
+            let g = gpu_state();
+            if trace && INTERRUPTS.load(Ordering::Relaxed) < 6 {
+                eprintln!("[pm4] INTERRUPT mask {mask:#x} callback {:#x} context {:#x}", g.callback, g.callback_context);
+            }
+            for cpu in 0..6 {
+                if mask >> cpu & 1 != 0 && g.callback != 0 {
+                    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                    // The handler clears the bit of the CPU it runs on (PCR byte 0x10C).
+                    mem::w8(ctx.r[13] as u32 + runtime::thread::PCR_CURRENT_CPU, cpu as u8);
+                    runtime::rt::guest_call_args(ctx, g.callback, &[1, g.callback_context]);
+                }
+            }
+        }));
         let mut rptr = 0u32;
         let mut last_print = std::time::Instant::now();
         loop {
@@ -225,20 +268,11 @@ pub fn start() {
             if wptr & (size - 1) == rptr {
                 continue;
             }
-            let ints = consume(&mut pm4, &g, wptr, &mut rptr);
+            consume(&mut pm4, &g, wptr, &mut rptr);
             RPTR.store(rptr, Ordering::Relaxed);
-            for mask in ints {
-                if trace && INTERRUPTS.load(Ordering::Relaxed) < 6 {
-                    eprintln!("[pm4] INTERRUPT mask {mask:#x} callback {:#x} context {:#x}", g.callback, g.callback_context);
-                }
-                for cpu in 0..6 {
-                    if mask >> cpu & 1 != 0 && g.callback != 0 {
-                        INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-                        // The handler clears the bit of the CPU it runs on (PCR byte 0x10C).
-                        mem::w8(ctx.r[13] as u32 + runtime::thread::PCR_CURRENT_CPU, cpu as u8);
-                        runtime::rt::guest_call_args(ctx, g.callback, &[1, g.callback_context]);
-                    }
-                }
+            // The read pointer write-back Direct3D watches to tell that the GPU still makes progress.
+            if g.writeback != 0 {
+                mem::w32(view(g.writeback), rptr);
             }
         }
     })
