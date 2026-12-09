@@ -154,11 +154,41 @@ fn ready(a: u32) -> bool {
         // A mutant is free (state 1) or recursively acquirable by its owner (OwnerThread at +0x18).
         T_MUTANT => state_of(a) > 0 || mem::r32(a + 0x18) == current_kthread(),
         T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
-        t => rt::fatal(&format!("wait on unsupported dispatcher object type {t} at {a:#010x}")),
+        t => bad_object(a, t),
     }
 }
 
+/// Reports a wait on something that is not a dispatcher object: the waiter's guest call chain and the object's
+/// bytes (a freed or reused object, or a wrong address, shows up here).
+fn bad_object(a: u32, t: u8) -> ! {
+    let chain: Vec<String> = guest_call_chain(WAIT_SP.get(), 12).into_iter().map(crate::modules::describe_address).collect();
+    eprintln!("[kernel] wait site {} stack: {}", crate::modules::describe_address(WAIT_SITE.get()), chain.join(" "));
+    let words: Vec<String> = (0..16).map(|i| format!("{:08x}", mem::r32(a.wrapping_add(i * 4)))).collect();
+    eprintln!("[kernel] object bytes at {a:#010x}: {}", words.join(" "));
+    eprintln!("[kernel] before it: {}", (1..=8).map(|i| format!("{:08x}", mem::r32(a.wrapping_sub(i * 4)))).collect::<Vec<_>>().join(" "));
+    rt::fatal(&format!("wait on unsupported dispatcher object type {t} at {a:#010x} ({})", describe(a)))
+}
+
+fn waitable(t: u8) -> bool {
+    matches!(t, T_MUTANT | T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER | T_SEMAPHORE | T_THREAD)
+}
+
+/// `ready`, except that an object that was a dispatcher object when the wait began and no longer is has been
+/// destroyed since: its owner signalled it and freed it, and the memory was reused before this thread, woken by
+/// that signal, took the kernel lock again. On the console the signal satisfies the wait atomically, so the
+/// wait ends as satisfied.
+fn ready_or_gone(a: u32, entry_type: u8) -> bool {
+    let t = mem::r8(a) & 0x7f;
+    if !waitable(t) && waitable(entry_type) {
+        return true;
+    }
+    ready(a)
+}
+
 fn consume(a: u32) {
+    if !waitable(mem::r8(a) & 0x7f) {
+        return;
+    }
     match mem::r8(a) & 0x7f {
         T_SYNCHRONIZATION_EVENT | T_SYNCHRONIZATION_TIMER => set_state(a, 0),
         T_MUTANT => {
@@ -378,13 +408,16 @@ pub fn wait_objects_ex(objs: &[u32], all: bool, timeout: Option<Duration>, alert
     let mapped: Vec<u32> = objs.iter().map(|&o| if o >= 0xF800_0000 { resolve(&g, o).unwrap_or(o) } else { o }).collect();
     let objs = &mapped[..];
     let mut mark = None;
+    // Dispatcher type of each object when the wait began (a bad one is reported by `ready` right away).
+    let types: Vec<u8> = objs.iter().map(|&o| mem::r8(o) & 0x7f).collect();
+    let ready = |i: usize| ready_or_gone(objs[i], types[i]);
     loop {
         if all {
-            if objs.iter().all(|&o| ready(o)) {
+            if (0..objs.len()).all(ready) {
                 objs.iter().for_each(|&o| consume(o));
                 return 0;
             }
-        } else if let Some(i) = objs.iter().position(|&o| ready(o)) {
+        } else if let Some(i) = (0..objs.len()).find(|&i| ready(i)) {
             consume(objs[i]);
             return i as u32;
         }
