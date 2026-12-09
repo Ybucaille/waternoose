@@ -1017,10 +1017,19 @@ impl Gpu {
                     Source::UserData { data, stride, .. } => (data, stride),
                     _ => {
                         let s = st.streams[stream as usize % 16];
-                        if s.vb == 0 {
-                            return Err(format!("stream {stream} has no vertex buffer"));
+                        // D3D patches fetch instructions only when the stream was set by `SetStreamSource`; a
+                        // vertex fetch constant the guest wrote itself carries no stride but the instruction's.
+                        let stride = if s.stride != 0 { s.stride } else { 4 * va.stride.unwrap_or(0) };
+                        if s.vb != 0 {
+                            (decode::read_vertex_buffer(s.vb).address + s.offset, stride)
+                        } else {
+                            let fc = dev + t::DEV_STREAM_REMAINING - 4 - 8 * stream;
+                            let (w0, w1) = (mem::r32(fc), mem::r32(fc + 4));
+                            if w0 & 3 != 3 || w0 & 0x1FFF_FFFC == 0 {
+                                return Err(format!("stream {stream} has no vertex buffer ({w0:#x} {w1:#x})"));
+                            }
+                            (mem::physical_to_view(w0 & 0x1FFF_FFFC, 0), stride)
                         }
-                        (decode::read_vertex_buffer(s.vb).address + s.offset, s.stride)
                     }
                 };
                 if stride == 0 {

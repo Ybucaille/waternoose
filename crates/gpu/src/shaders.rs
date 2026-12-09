@@ -23,6 +23,8 @@ pub struct VertexAttr {
     pub swizzle: String,
     pub patch: Option<u32>,
     pub usage: Option<u32>,
+    /// Stride in dwords written in the fetch instruction (absent from older caches).
+    pub stride: Option<u32>,
 }
 
 /// One `sampler` line: the image is at binding `texture_binding`, the sampler at `sampler_binding`.
@@ -83,6 +85,7 @@ impl Meta {
                     swizzle: kv(&t, "swizzle").unwrap_or("").to_string(),
                     patch: kv(&t, "patch").and_then(num),
                     usage: kv(&t, "usage").and_then(num),
+                    stride: kv(&t, "stride").and_then(num),
                 }),
                 "sampler" => m.samplers.push(SamplerUse {
                     texture_binding: need("texture_binding")?,

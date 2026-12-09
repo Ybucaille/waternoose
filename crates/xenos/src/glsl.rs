@@ -61,6 +61,8 @@ struct VertexAttr {
     fetch_constant: u32,
     dest: u32,
     swizzle: String,
+    /// Stride of the fetch instruction, in dwords (0: left to the draw).
+    stride: u32,
 }
 
 struct Gen<'a> {
@@ -80,6 +82,7 @@ struct Gen<'a> {
     depth_written: bool,
     /// Fetch constant of the last full vertex fetch (what a mini fetch reuses).
     last_full_fetch: Option<u32>,
+    last_full_stride: u32,
     point_size_written: bool,
 }
 
@@ -147,6 +150,7 @@ impl<'a> Gen<'a> {
             position_written: false,
             depth_written: false,
             last_full_fetch: None,
+            last_full_stride: 0,
             point_size_written: false,
         }
     }
@@ -172,6 +176,11 @@ impl<'a> Gen<'a> {
 
     /// The vec4 an operand reads, before the swizzle and the modifiers.
     fn operand_base(&mut self, o: &Operand) -> Result<String> {
+        if o.mode == IndexMode::A0 && o.file == SrcFile::Constant {
+            // Skinning matrices and the like: `c[index + a0]`, a0 set by `maxas`.
+            self.float_consts.insert(o.index);
+            return Ok(format!("fc[clamp({} + a0, 0, 255)]", o.index));
+        }
         if o.mode != IndexMode::Absolute {
             return unsupported(format!(
                 "relative {} addressing ({})",
@@ -319,6 +328,7 @@ impl<'a> Gen<'a> {
             }
         } else {
             self.last_full_fetch = Some(v.fetch_constant);
+            self.last_full_stride = v.stride;
             v.fetch_constant
         };
         let location = self.attrs.len() as u32;
@@ -330,7 +340,7 @@ impl<'a> Gen<'a> {
                 FetchDest::Comp(c) => c.ch(),
             })
             .collect();
-        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle });
+        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle, stride: self.last_full_stride });
         self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vin_{location}"), "")
     }
 
@@ -497,6 +507,12 @@ impl<'a> Gen<'a> {
             ScalarOp::MulsPrev => format!("lmul1({a}, ps)"),
             ScalarOp::MulsPrev2 => format!("mulsprev2({a}, {b}, ps)"),
             ScalarOp::Maxs => format!("({a} >= {b} ? {a} : {b})"),
+            // Sets the address register from `a` (rounded to nearest, or down for `maxasf`) and returns max(a, b).
+            ScalarOp::MaxAs | ScalarOp::MaxAsf => {
+                let round = if op == ScalarOp::MaxAs { format!("floor({a} + 0.5)") } else { format!("floor({a})") };
+                self.line(format!("  a0 = clamp(int({round}), -256, 255);"));
+                format!("({a} >= {b} ? {a} : {b})")
+            }
             ScalarOp::Mins => format!("({a} < {b} ? {a} : {b})"),
             ScalarOp::Seqs => format!("({a} == 0.0 ? 1.0 : 0.0)"),
             ScalarOp::Sgts => format!("({a} > 0.0 ? 1.0 : 0.0)"),
@@ -704,7 +720,7 @@ impl<'a> Gen<'a> {
         if !ps {
             s.push_str("    r0.x = float(gl_VertexIndex);\n");
         }
-        s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n");
+        s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n    int a0 = 0;\n");
         if self.position_written {
             s.push_str("    gl_Position = vec4(0.0);\n");
         }
@@ -748,6 +764,9 @@ impl<'a> Gen<'a> {
             );
             if let Some(w) = patch {
                 let _ = write!(m, " patch={w:#x} usage={}", (w >> 12) & 0xf);
+            }
+            if a.stride != 0 {
+                let _ = write!(m, " stride={}", a.stride);
             }
             let _ = writeln!(m, " format=from_draw");
         }
