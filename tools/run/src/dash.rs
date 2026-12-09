@@ -314,6 +314,7 @@ pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
     if game {
         eprintln!("[run] game role: xam's own launch of the dashboard is overridden by the disc title (kernel launch override)");
         kernel::modules::set_launch_override("dash", title_name);
+        kernel::input::enable_local_user();
     }
     if let Some(b) = &bootanim {
         start_bootanim(b, &reference_bytes);

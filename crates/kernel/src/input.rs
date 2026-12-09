@@ -13,6 +13,8 @@ use std::time::Duration;
 
 /// Handle xam holds for the one controller (inferred: opaque to xam, only compared and passed back).
 pub const DEVICE_HANDLE: u32 = 0x0000_0101;
+/// Binding id given to xam's user-binding callback with the pad (any non-zero value; see `set_binding_callback`).
+const BINDING_ID: u32 = 1;
 /// `STATUS_DEVICE_NOT_CONNECTED`, which xam maps to `ERROR_DEVICE_NOT_CONNECTED` (1167).
 pub const STATUS_DEVICE_NOT_CONNECTED: u32 = 0xC000_009D;
 
@@ -159,6 +161,31 @@ fn write_state(device: u32, a: u32, b: u32) -> u32 {
 /// Where xam keeps the pointer to its per-user device table (xam image 17559).
 const XAM_DEVICE_TABLE_POINTER: u32 = 0x81A8_2FF4;
 
+/// xam's table of signed-in users (image 17559): 656-byte records from here, indexed by user (read off
+/// `XamUserGetSigninInfo` and `XamUserGetName`).
+const XAM_USER_TABLE: u32 = 0x81AA_28E0;
+/// Offline XUID of the local profile (high nibble 0xE = offline account).
+const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
+const LOCAL_GAMERTAG: &[u8] = b"Player\0";
+
+static LOCAL_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Host API: sign the local profile in once the pad arrives (`game` role; the dashboard stays signed out).
+pub fn enable_local_user() {
+    LOCAL_USER.store(true, Ordering::SeqCst);
+}
+
+/// There is no profile package to load, so the pad's user is signed in as a local, offline profile straight in
+/// xam's user record (`+0` state, bit 0 = signed in, bit 1 clear = no Live; `+8` offline XUID; `+0x1c` ASCII
+/// gamertag). Without it a title that asks for a user at "Press Start" (Far Cry 3: `XamUserGetSigninInfo` then
+/// `XamShowSigninUI`, whose scene never appears here) never gets past its title screen.
+fn sign_in_local_user() {
+    let rec = XAM_USER_TABLE;
+    mem::write_bytes(rec + 0x8, &LOCAL_XUID.to_be_bytes());
+    mem::write_bytes(rec + 0x1c, LOCAL_GAMERTAG);
+    mem::w32(rec, 1);
+}
+
 /// Callback xam registered with `DrvSetUserBindingCallback`; `0` until then.
 static BINDING_CALLBACK: AtomicU32 = AtomicU32::new(0);
 
@@ -178,7 +205,13 @@ fn set_binding_callback(cb: u32) {
         std::thread::sleep(Duration::from_millis(100));
         set_connected(0, true);
         // type 0 = gamepad slot of xam's per-user table (inferred from its lookups: ReadState and Notify ask for 0).
-        let r = rt::guest_call_args(ctx, cb, &[0, DEVICE_HANDLE, 0, 0, 0]);
+        // The first argument is the binding id xam stores in the slot's first word: it must not be 0, which
+        // xam's search takes for the (zeroed) word of a free slot, so the pad would land in the last slot (user 3)
+        // instead of the first free one (user 0), and a title polling user 0 would see no pad.
+        let r = rt::guest_call_args(ctx, cb, &[BINDING_ID, DEVICE_HANDLE, 0, 0, 0]);
+        if LOCAL_USER.load(Ordering::SeqCst) {
+            sign_in_local_user();
+        }
         if std::env::var_os("WN_KTRACE").is_some() {
             eprintln!("[input] pad arrival announced to xam (callback {cb:#x}) -> {r:#x}");
         }
