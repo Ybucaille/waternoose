@@ -122,6 +122,12 @@ pub(crate) struct Prof {
     last: u32,
     /// Per draw: (query before, query after, description).
     dspans: Vec<(u32, u32, String)>,
+    /// `WN_GPU_PROF=2`: also stamp every draw (each stamp drains the pipeline, which inflates small draws).
+    per_draw: bool,
+    /// Totals of the chunks of the frame already read back: (GPU ms, ms in passes, passes), per-pass and per-draw ms.
+    acc: (f64, f64, usize),
+    acc_spans: HashMap<String, (u32, f64)>,
+    acc_draws: HashMap<String, (u32, f64)>,
 }
 
 const PROF_MAX: u32 = 4096;
@@ -231,7 +237,7 @@ impl Renderer {
                         .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_MAX), None)
                         .map_err(vkerr)?;
                     let period = f64::from(instance.get_physical_device_properties(phys).limits.timestamp_period);
-                    Some(Prof { pool, period, n: 0, spans: Vec::new(), open: None, draws: 0, last: 0, dspans: Vec::new() })
+                    Some(Prof { per_draw: std::env::var("WN_GPU_PROF").is_ok_and(|v| v == "2"), pool, period, n: 0, spans: Vec::new(), open: None, draws: 0, last: 0, dspans: Vec::new(), acc: (0.0, 0.0, 0), acc_spans: HashMap::new(), acc_draws: HashMap::new() })
                 } else {
                     None
                 },
@@ -384,38 +390,59 @@ impl Gpu {
         i
     }
 
-    /// Reads the frame's timestamps back (after its fence) and prints the slowest passes and draws.
-    pub(crate) fn prof_report(&mut self, frame: u64) {
+    /// Reads the timestamps of the submitted chunk back (its fence has signalled) into the frame's totals.
+    pub(crate) fn prof_collect(&mut self) {
         let Some(p) = self.r.prof.as_mut() else { return };
         let n = p.n.min(PROF_MAX) as usize;
-        if n < 2 || frame % 60 != 0 {
+        if n < 2 {
             return;
         }
         let mut t = vec![0u64; n];
-        // SAFETY: the pool holds n written queries and the frame's fence has signalled.
+        // SAFETY: the pool holds n written queries and the chunk's fence has signalled.
         let ok = unsafe { self.device.get_query_pool_results(p.pool, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok();
         if !ok {
             return;
         }
         let ms = |a: u32, b: u32| (t[b as usize].wrapping_sub(t[a as usize])) as f64 * p.period / 1e6;
-        let total = ms(0, n as u32 - 1);
-        let agg = |spans: &[(u32, u32, String)]| {
-            let mut by: HashMap<String, (u32, f64)> = HashMap::new();
-            for (a, b, d) in spans {
-                let e = by.entry(d.clone()).or_default();
-                e.0 += 1;
-                e.1 += ms(*a, *b);
-            }
-            let mut v: Vec<_> = by.into_iter().collect();
+        let sum: f64 = p.spans.iter().map(|(a, b, _)| ms(*a, *b)).sum();
+        p.acc.0 += ms(0, n as u32 - 1);
+        p.acc.1 += sum;
+        p.acc.2 += p.spans.len();
+        for (a, b, d) in &p.spans {
+            let e = p.acc_spans.entry(d.clone()).or_default();
+            e.0 += 1;
+            e.1 += ms(*a, *b);
+        }
+        for (a, b, d) in &p.dspans {
+            let e = p.acc_draws.entry(d.clone()).or_default();
+            e.0 += 1;
+            e.1 += ms(*a, *b);
+        }
+        p.n = 0;
+        p.spans.clear();
+        p.dspans.clear();
+    }
+
+    /// Prints the frame's totals (all its chunks) and the slowest passes and draws.
+    pub(crate) fn prof_report(&mut self, frame: u64) {
+        self.prof_collect();
+        let Some(p) = self.r.prof.as_mut() else { return };
+        let (total, sum, passes) = std::mem::take(&mut p.acc);
+        let spans = std::mem::take(&mut p.acc_spans);
+        let draws = std::mem::take(&mut p.acc_draws);
+        if frame % 60 != 0 || passes == 0 {
+            return;
+        }
+        let top = |m: HashMap<String, (u32, f64)>| {
+            let mut v: Vec<_> = m.into_iter().collect();
             v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
             v
         };
-        let sum: f64 = p.spans.iter().map(|(a, b, _)| ms(*a, *b)).sum();
-        eprintln!("[prof] frame {frame}: GPU {total:.1} ms, in passes {sum:.1} ms ({} passes), outside {:.1} ms", p.spans.len(), total - sum);
-        for (d, (c, m)) in agg(&p.spans).iter().take(8) {
+        eprintln!("[prof] frame {frame}: GPU {total:.1} ms, in passes {sum:.1} ms ({passes} passes), outside {:.1} ms", total - sum);
+        for (d, (c, m)) in top(spans).iter().take(8) {
             eprintln!("[prof]   {c}x {d}: {m:.2} ms");
         }
-        for (d, (c, m)) in agg(&p.dspans).iter().take(10) {
+        for (d, (c, m)) in top(draws).iter().take(10) {
             eprintln!("[prof]   draw {c}x {d}: {m:.2} ms");
         }
     }
@@ -437,6 +464,11 @@ impl Gpu {
             self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vkerr)?;
             let cur = self.r.cur;
             self.r.slots[cur].pending = true;
+            if self.r.prof.is_some() {
+                // Profiling serialises the chunks so each one's timestamps can be read before the pool is reused.
+                self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+                self.prof_collect();
+            }
             let next = (cur + 1) % self.r.slots.len();
             self.r.cur = next;
             let s = self.r.slots[next];
@@ -1512,11 +1544,11 @@ impl Gpu {
                 d.cmd_draw(self.cmd, vcount, 1, 0, 0);
             }
         }
-        if self.r.prof.is_some() {
+        if self.r.prof.as_ref().is_some_and(|p| p.per_draw) {
             let a = self.r.prof.as_ref().unwrap().last;
             let b = self.prof_stamp();
             let idx = |ad: u32| self.shaders.get(&ad).map_or(0, |s| s.index);
-            let l = format!("vs{} ps{} area {}x{} verts {}", idx(vs_addr), idx(ps_addr), area.0, area.1, vcount.min(100));
+            let l = format!("vs{} ps{} area {}x{} verts {} z{:?} blend {:#x} sc {}x{}", idx(vs_addr), idx(ps_addr), area.0, area.1, vcount.min(100), key.depth, key.blend, sc.2 - sc.0, sc.3 - sc.1);
             self.r.prof.as_mut().unwrap().dspans.push((a, b, l));
         }
         Ok(())
