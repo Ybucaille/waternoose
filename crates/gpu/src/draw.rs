@@ -177,10 +177,22 @@ fn guest_bytes(addr: u32, len: usize) -> &'static [u8] {
 }
 
 fn hash_bytes(b: &[u8]) -> u64 {
+    const P: u64 = 0x100_0000_01b3;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let (words, rest) = b.as_chunks::<8>();
-    for c in words {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+    // Four independent lanes: one multiply chain is latency-bound (textures are hashed at every draw).
+    let (quads, tail) = words.as_chunks::<4>();
+    let mut l = [h, h ^ 1, h ^ 2, h ^ 3];
+    for q in quads {
+        for (lane, c) in l.iter_mut().zip(q) {
+            *lane = (*lane ^ u64::from_le_bytes(*c)).wrapping_mul(P).rotate_left(5);
+        }
+    }
+    for x in l {
+        h = (h ^ x).wrapping_mul(P).rotate_left(5);
+    }
+    for c in tail {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(P).rotate_left(5);
     }
     for &x in rest {
         h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
