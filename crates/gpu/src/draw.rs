@@ -123,6 +123,8 @@ pub struct Renderer {
     samplers: HashMap<(u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
     pub(crate) cpu_hash: HashMap<u32, u64>,
+    /// Frame at which a large CPU texture's bytes were last hashed.
+    cpu_checked: HashMap<u32, u64>,
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
     pub(crate) resolved_base: HashMap<u32, u32>,
@@ -255,6 +257,7 @@ impl Renderer {
                 default_sampler,
                 vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 cpu_hash: HashMap::new(),
+                cpu_checked: HashMap::new(),
                 resolved_base: HashMap::new(),
                 edram_writer: HashMap::new(),
                 drawn: Default::default(),
@@ -1059,6 +1062,13 @@ impl Gpu {
         // D3D stores the guest address of the data (a physical view) in the base field.
         let addr = if f.base >= 0xA000_0000 { f.base } else { mem::physical_to_view(f.base, 0) };
         let src = guest_bytes(addr, src_len);
+        // Hashing a large texture costs more than a draw's whole recording, and the game fills textures between
+        // frames: one check per frame (small textures, which UI code may rewrite between draws, are always checked).
+        let frame = crate::native::frame();
+        if src_len > 0x4000 && self.r.cpu_checked.get(&obj) == Some(&frame) && self.r.cpu_hash.contains_key(&obj) {
+            return Ok(());
+        }
+        self.r.cpu_checked.insert(obj, frame);
         let hash = hash_bytes(src) ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52 ^ u64::from(f.width) << 20 ^ u64::from(f.height) << 8 ^ u64::from(d);
         if self.r.cpu_hash.get(&obj) == Some(&hash) {
             return Ok(());

@@ -339,7 +339,7 @@ fn logging() -> bool {
     log_frames().is_some()
 }
 
-fn frame() -> u64 {
+pub(crate) fn frame() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
