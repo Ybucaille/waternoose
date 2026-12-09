@@ -153,6 +153,10 @@ pub fn nothing(c: &mut PPCContext) {
     noop(c);
 }
 
+pub(crate) fn fps_enabled() -> bool {
+    fps_on()
+}
+
 fn fps_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WN_FPS_LOG").is_some())
@@ -177,6 +181,9 @@ fn fps_log(frame: u64) {
         let (fl, fw, vb, tex) = draw::take_flush_stats();
         eprintln!("[fps]   in device: {} | ring flushes {fl} waited {fw:.2}s | uploaded vertices {} MB, textures {} MB", line.join(", "), vb >> 20, tex >> 20);
         m.clear();
+        let st = draw::take_stages();
+        let line: Vec<String> = st.iter().zip(draw::STAGE_NAMES).map(|(ns, n)| format!("{n} {:.3}s", *ns as f64 * 1e-9)).collect();
+        eprintln!("[fps]   draw stages: {}", line.join(", "));
         let c = draw::take_counts();
         eprintln!("[fps]   render-pass ends {}, layout transitions {}, opens {}, pipelines built {}", c[0], c[1], c[2], c[3]);
         *w = Some((std::time::Instant::now(), frame));
@@ -494,9 +501,11 @@ pub(crate) fn record_time(what: &str, t0: std::time::Instant) {
 }
 
 fn with_gpu(what: &str, f: impl FnOnce(&mut Gpu, &State) -> Result<(), String>) {
+    let tl = std::time::Instant::now();
     let mut st = STATE.lock().unwrap();
     let st = st.get_or_insert_with(State::default);
     let mut g = GPU.lock().unwrap();
+    record_time("lockwait", tl);
     if let Some(g) = g.as_mut() {
         let t0 = std::time::Instant::now();
         let r = f(g, st);
@@ -618,8 +627,12 @@ fn sync_bindings(dev: u32) {
 }
 
 fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
+    let t0 = std::time::Instant::now();
+    let mut lap = draw::Lap::new();
     sync_bindings(device());
     log_consumer(name, c);
+    lap.lap(10);
+    record_time("sync", t0);
     let dev = device();
     with_gpu(name, |g, st| {
         if logging() {

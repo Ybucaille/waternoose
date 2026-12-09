@@ -253,9 +253,9 @@ impl Renderer {
                 pipe_layout,
                 pool,
                 pipelines: HashMap::new(),
+                vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 samplers: HashMap::new(),
                 default_sampler,
-                vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 cpu_hash: HashMap::new(),
                 cpu_checked: HashMap::new(),
                 resolved_base: HashMap::new(),
@@ -1144,6 +1144,9 @@ impl Gpu {
             return Ok(*p);
         }
         count(3);
+        if std::env::var_os("WN_PIPE_LOG").is_some() {
+            eprintln!("[pipe] {key:?}");
+        }
         let vs = self.shaders.get(&key.vs).ok_or("vs")?.module;
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
         if key.ps != 0 {
@@ -1153,10 +1156,8 @@ impl Gpu {
         let binds: Vec<_> = key.bindings.iter().map(|&(b, s)| vk::VertexInputBindingDescription { binding: b, stride: s, input_rate: vk::VertexInputRate::VERTEX }).collect();
         let attrs: Vec<_> = key.attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription { location: l, binding: b, format: vk::Format::from_raw(f), offset: o }).collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
+        let dynamic_vi = self.r.vid.is_some();
         // Strips and fans of 16-bit indices use 0xFFFF as the reset index (Xenos VGT_MULTI_PRIM_IB_RESET_INDX).
-        if std::env::var_os("WN_PIPE_LOG").is_some() {
-            eprintln!("[pipe] {key:?}");
-        }
         let restart = matches!(vk::PrimitiveTopology::from_raw(key.topology), vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN | vk::PrimitiveTopology::LINE_STRIP);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::from_raw(key.topology)).primitive_restart_enable(restart);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
@@ -1166,7 +1167,6 @@ impl Gpu {
         let (cf, cb, ccw) = key.cull;
         let cull = match (cf, cb) {
             (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
-        let dynamic_vi = self.r.vid.is_some();
             (true, false) => vk::CullModeFlags::FRONT,
             (false, true) => vk::CullModeFlags::BACK,
             _ => vk::CullModeFlags::NONE,
@@ -1241,6 +1241,7 @@ impl Gpu {
 
     /// One draw call of `prim` (Xenos primitive code) with the current state.
     pub fn draw(&mut self, st: &State, dev: u32, prim: u32, src: Source) -> Result<(), String> {
+        let mut lap = Lap::new();
         self.ensure_recording()?;
         self.flush_ring_if_high()?;
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
@@ -1274,10 +1275,11 @@ impl Gpu {
             p => return Err(format!("primitive type {p}")),
         };
 
+        lap.lap(0);
         // Vertex range and indices.
+        let mut first_min = 0u32;
         let (first_vertex, mut vcount, mut indices): (u32, u32, Option<Vec<u16>>) = match src {
             Source::Streams { start, count } => (start, count, None),
-        let mut first_min = 0u32;
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
                 // The device's own slot, not the `SetIndices` hook's copy: the guest also binds index buffers by
@@ -1347,8 +1349,6 @@ impl Gpu {
                             used.push((min + k) as i64 + i64::from(base_vertex));
                         }
                     }
-                }
-                if used.len() * 2 < range {
                     for i in idx.iter_mut().filter(|i| **i != 0xFFFF) {
                         *i = rank[*i as usize - min];
                     }
@@ -1362,6 +1362,7 @@ impl Gpu {
             return Ok(());
         }
 
+        lap.lap(1);
         // Streams used by the attributes: upload their vertex ranges.
         let mut stream_off: HashMap<u32, (usize, u32)> = HashMap::new(); // stream -> (ring offset, stride)
         let mut attrs = Vec::new();
@@ -1491,12 +1492,14 @@ impl Gpu {
             (None, 0, 0)
         };
 
+        lap.lap(2);
         // Constants: both 4 KiB blocks, word-swapped.
         let vs_off = self.ring_alloc(UBO_SIZE, 256)?;
         swap_copy(self.ring_slice(vs_off, UBO_SIZE), guest_bytes(dev + t::DEV_VS_CONSTANTS, UBO_SIZE), 2);
         let ps_off = self.ring_alloc(UBO_SIZE, 256)?;
         swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + t::DEV_PS_CONSTANTS, UBO_SIZE), 2);
 
+        lap.lap(3);
         // Textures: prepare every sampled image (uploads and layout changes happen outside rendering).
         self.dummy()?;
         struct Bound {
@@ -1568,6 +1571,7 @@ impl Gpu {
             bound.push(Bound { slot, view, sampler });
         }
 
+        lap.lap(4);
         // Target and state.
         let (ckey, dkey) = self.target_keys(st)?;
         let depth_fmt = dkey.map(|d| self.images[&d].format);
@@ -1586,7 +1590,9 @@ impl Gpu {
             samples: self.images[if ckey.n > 0 { &ckey.k[0] } else { dkey.as_ref().ok_or("no attachments")? }].samples,
         };
         let pipe = self.pipeline(&key, depth_fmt)?;
+        lap.lap(5);
         self.begin_target(ckey, dkey)?;
+        lap.lap(6);
         let area = self.r.active.unwrap().area;
 
         // Descriptor set.
@@ -1614,6 +1620,7 @@ impl Gpu {
         // SAFETY: the infos outlive the call.
         unsafe { self.device.update_descriptor_sets(&w, &[]) };
 
+        lap.lap(7);
         // Viewport (the translated shaders already negate Y, so D3D's up stays up) and scissor.
         let (vx, vy, vw, vh, z0, z1, sc) = if let Some(tl) = self.r.tiling {
             let r = tl.rect;
@@ -1638,10 +1645,16 @@ impl Gpu {
         let half = if std::env::var_os("WN_NO_HALF_PIXEL").is_some() { 0.0 } else { 0.5 };
         let viewport = vk::Viewport { x: vx + half, y: vy + half, width: vw, height: vh, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: sc.0 as i32, y: sc.1 as i32 }, extent: vk::Extent2D { width: sc.2 - sc.0, height: sc.3 - sc.1 } };
+        lap.lap(8);
         // SAFETY: recording inside the rendering instance, everything bound is alive until the fence.
         unsafe {
             let d = &self.device;
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            if let Some(vid) = &self.r.vid {
+                let b2: Vec<_> = bindings.iter().map(|&(b, stride)| vk::VertexInputBindingDescription2EXT::default().binding(b).stride(stride).input_rate(vk::VertexInputRate::VERTEX).divisor(1)).collect();
+                let a2: Vec<_> = attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription2EXT::default().location(l).binding(b).format(vk::Format::from_raw(f)).offset(o)).collect();
+                vid.cmd_set_vertex_input(self.cmd, &b2, &a2);
+            }
             d.cmd_set_viewport(self.cmd, 0, &[viewport]);
             d.cmd_set_scissor(self.cmd, 0, &[scissor]);
             if key.stencil.is_some() {
@@ -1666,6 +1679,7 @@ impl Gpu {
                 d.cmd_draw(self.cmd, vcount, 1, 0, 0);
             }
         }
+        lap.lap(9);
         if self.r.prof.as_ref().is_some_and(|p| p.per_draw) {
             let a = self.r.prof.as_ref().unwrap().last;
             let b = self.prof_stamp();
@@ -1682,11 +1696,6 @@ impl Gpu {
         }
     }
 }
-            if let Some(vid) = &self.r.vid {
-                let b2: Vec<_> = bindings.iter().map(|&(b, stride)| vk::VertexInputBindingDescription2EXT::default().binding(b).stride(stride).input_rate(vk::VertexInputRate::VERTEX).divisor(1)).collect();
-                let a2: Vec<_> = attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription2EXT::default().location(l).binding(b).format(vk::Format::from_raw(f)).offset(o)).collect();
-                vid.cmd_set_vertex_input(self.cmd, &b2, &a2);
-            }
 
 #[cfg(test)]
 mod tests {
@@ -1829,6 +1838,38 @@ static FLUSH_STATS: std::sync::Mutex<(u32, f64)> = std::sync::Mutex::new((0, 0.0
 
 /// Render-pass ends (with their barrier), layout transitions, render-pass opens, pipelines built since the last report.
 static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Per-stage nanoseconds of `Gpu::draw` since the last report (`WN_FPS_LOG`).
+static STAGES: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+pub(crate) const STAGE_NAMES: [&str; 11] = ["setup", "indices", "vertices", "consts", "textures", "pipeline", "target", "descset", "state", "record", "sync-cpu"];
+
+/// Stage clock: `lap(i)` charges the time since the previous lap to stage `i`; free when `WN_FPS_LOG` is unset.
+pub(crate) struct Lap(Option<u64>);
+
+/// CPU time of the calling thread in ns (preemption and lock waits are not counted).
+pub(crate) fn thread_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+impl Lap {
+    pub(crate) fn new() -> Lap {
+        Lap(crate::native::fps_enabled().then(thread_ns))
+    }
+    pub(crate) fn lap(&mut self, i: usize) {
+        if let Some(t) = &mut self.0 {
+            let n = thread_ns();
+            STAGES[i].fetch_add(n - *t, std::sync::atomic::Ordering::Relaxed);
+            *t = n;
+        }
+    }
+}
+
+pub(crate) fn take_stages() -> [u64; 11] {
+    std::array::from_fn(|i| STAGES[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 
 fn count(i: usize) {
     COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
