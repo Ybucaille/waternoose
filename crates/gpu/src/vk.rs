@@ -50,6 +50,11 @@ pub struct Gpu {
     fence: vk::Fence,
     front: vk::Image,
     pub(crate) garbage: Vec<crate::res::GpuImage>,
+    /// Replaced images kept for reuse (same size, format and kind).
+    pub(crate) tick: u64,
+    /// `tick` at the ends of the last two frames.
+    pub(crate) frame_ticks: [u64; 2],
+    pub(crate) pool: Vec<crate::res::GpuImage>,
     pub(crate) r: crate::draw::Renderer,
     last_front: u32,
     readback: Option<(vk::Buffer, *mut u8)>,
@@ -218,6 +223,9 @@ impl Gpu {
         let mut g = Gpu {
             r,
             garbage: Vec::new(),
+            pool: Vec::new(),
+            tick: 0,
+            frame_ticks: [0; 2],
             last_front: 0,
             shaders,
             rt_shaders: std::collections::HashMap::new(),
@@ -478,6 +486,17 @@ impl Gpu {
         }
         for g in self.garbage.drain(..) {
             g.destroy(&self.device);
+        }
+        self.evict_images();
+        if frame.is_multiple_of(120) && std::env::var_os("WN_GPU_IMGSTAT").is_some() {
+            let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+            for i in self.images.values() {
+                *by.entry(format!("{}x{}x{} {:?} {:?}", i.width, i.height, i.depth, i.format, i.kind)).or_default() += 1;
+            }
+            eprintln!("[gpu] stat frame {frame}: images {} pool {}", self.images.len(), self.pool.len());
+            for (k, n) in by.iter().filter(|(_, n)| **n > 8) {
+                eprintln!("[gpu] stat   {n} x {k}");
+            }
         }
         if dump {
             self.write_png(frame, sw.min(WIDTH), sh.min(HEIGHT), &format!("frame-{frame}"))?;

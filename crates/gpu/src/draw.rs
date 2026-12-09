@@ -22,7 +22,7 @@ const DUMMY_3D: u32 = 0xFFFF_0004;
 /// Tile colour images of render targets 1..3 (`TILE_COLOUR_N + i`).
 const TILE_COLOUR_N: u32 = 0xFFFF_0010;
 /// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
-const RESOLVE_TMP: u32 = 0xFFFF_0004;
+const RESOLVE_TMP: u32 = 0xFFFF_0005;
 
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;

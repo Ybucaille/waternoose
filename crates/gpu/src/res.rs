@@ -18,6 +18,11 @@ pub enum Kind {
     Depth { samples: u32 },
 }
 
+/// Most images parked for reuse.
+const POOL_MAX: usize = 16;
+/// Device memory the images may take before the least recently used are freed.
+const IMAGE_BUDGET: u64 = 3 << 30;
+
 pub struct GpuImage {
     pub image: vk::Image,
     /// Attachment view (identity swizzle).
@@ -36,6 +41,10 @@ pub struct GpuImage {
     pub kind: Kind,
     /// Samples per pixel actually used (the header's count, or 1 when the device lacks it or `WN_NO_MSAA` is set).
     pub samples: u32,
+    /// Device memory taken, in bytes.
+    pub bytes: u64,
+    /// `Gpu::tick` at the last `ensure_image` that returned it (eviction order).
+    pub used: u64,
 }
 
 impl GpuImage {
@@ -203,15 +212,32 @@ impl Gpu {
 
     pub(crate) fn ensure_image_3d(&mut self, obj: u32, size: (u32, u32, u32), format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
         let (w, h, d) = size;
+        self.tick += 1;
+        let tick = self.tick;
         if self.images.get(&obj).is_some_and(|i| i.matches(size, format, kind)) {
-            return Ok(&self.images[&obj]);
+            let i = self.images.get_mut(&obj).unwrap();
+            i.used = tick;
+            return Ok(&*i);
         }
         if let Some(old) = self.images.remove(&obj) {
             if std::env::var_os("WN_GPU_IMGLOG").is_some() { eprintln!("[gpu] image {obj:#x} recreated: old {}x{} {:?} {:?} -> {w}x{h} {format:?} {kind:?}", old.width, old.height, old.format, old.kind); }
-            // The old image may still be referenced by recorded work: freed after the frame's fence.
-            self.garbage.push(old);
+            // Kept for reuse by another object of the same shape (a surface address flips between
+            // formats and sizes within a frame); the oldest entries beyond the cap are freed after the
+            // frame's fence, as recorded work may still reference them.
+            self.pool.push(old);
+            while self.pool.len() > POOL_MAX {
+                let g = self.pool.remove(0);
+                self.garbage.push(g);
+            }
             // Its contents are gone: the next upload must not be skipped as unchanged.
             self.r.cpu_hash.remove(&obj);
+        }
+        if let Some(i) = self.pool.iter().position(|i| i.matches(size, format, kind)) {
+            let mut img = self.pool.swap_remove(i);
+            img.resolved = false;
+            img.used = tick;
+            self.images.insert(obj, img);
+            return Ok(&self.images[&obj]);
         }
         let depth = matches!(kind, Kind::Depth { .. });
         let volume = matches!(kind, Kind::Texture { volume: true, .. });
@@ -259,10 +285,42 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, depth: d, format, kind, samples }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, depth: d, format, kind, samples, bytes: req.size, used: 0 }
         };
+        let mut img = img;
+        img.used = tick;
         self.images.insert(obj, img);
         Ok(&self.images[&obj])
+    }
+
+    /// Frees the least recently used images while over `IMAGE_BUDGET`, sparing those used during the last
+    /// two frames and the fixed internal ones. The guest never tells us an object is gone, so this is what
+    /// bounds the memory. Called once the frame's fence has signalled.
+    pub(crate) fn evict_images(&mut self) {
+        let keep_from = self.frame_ticks[0];
+        self.frame_ticks = [self.frame_ticks[1], self.tick];
+        let total: u64 = self.images.values().map(|i| i.bytes).sum();
+        if total <= IMAGE_BUDGET {
+            return;
+        }
+        let mut old: Vec<(u64, u32)> = self.images.iter().filter(|(k, i)| **k < 0xFFFF_0000 && i.used < keep_from).map(|(k, i)| (i.used, *k)).collect();
+        old.sort_unstable();
+        let mut total = total;
+        let mut n = 0;
+        for (_, k) in old {
+            if total <= IMAGE_BUDGET * 3 / 4 {
+                break;
+            }
+            let i = self.images.remove(&k).unwrap();
+            total -= i.bytes;
+            n += 1;
+            self.r.cpu_hash.remove(&k);
+            self.r.resolved_base.retain(|_, d| *d != k);
+            i.destroy(&self.device);
+        }
+        if std::env::var_os("WN_GPU_IMGLOG").is_some() {
+            eprintln!("[gpu] evicted {n} images, {} MiB left", total >> 20);
+        }
     }
 
     /// The loaded shader whose container sits at guest address `addr`.
