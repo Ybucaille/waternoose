@@ -26,14 +26,29 @@ pub fn tiled_size(wb: u32, hb: u32, bpb: u32) -> usize {
     (wb.next_multiple_of(32) as usize) * (hb.next_multiple_of(32) as usize) * bpb as usize
 }
 
-/// Copies a tiled 2D texture to a packed row-major buffer (`wb` x `hb` blocks of `bpb` bytes).
-pub fn untile_2d(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32) {
-    let aligned = wb.next_multiple_of(32);
+/// Offset in blocks of the base level inside its tile when the texture is so small (shortest side of 16
+/// texels or less) that the whole mip chain is packed into one tile: the chain is laid out along the long
+/// side, with the base level 16 texels in. Measured on Far Cry 3's 16x256, 128x4 and 32x256 BC3 gradients
+/// (the first two sit at block (4, 0) and (0, 4), the last one, wider than 16, at (0, 0)).
+pub fn packed_base_offset(width: u32, height: u32, bw: u32, bh: u32) -> (u32, u32) {
+    if width.min(height) > 16 {
+        (0, 0)
+    } else if width > height {
+        (0, 16 / bh)
+    } else {
+        (16 / bw, 0)
+    }
+}
+
+/// Copies a tiled 2D texture to a packed row-major buffer (`wb` x `hb` blocks of `bpb` bytes), the base
+/// level starting at block `origin` of the tiled area.
+pub fn untile_2d(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin: (u32, u32)) {
+    let aligned = (wb + origin.0).next_multiple_of(32);
     let l = bpb.trailing_zeros();
     let b = bpb as usize;
     for y in 0..hb {
         for x in 0..wb {
-            let s = tiled_offset_2d(x, y, aligned, l);
+            let s = tiled_offset_2d(x + origin.0, y + origin.1, aligned, l);
             let d = (y as usize * wb as usize + x as usize) * b;
             // Narrow formats can address a little past the 32-aligned area: those blocks stay zero.
             if let Some(from) = src.get(s..s + b) {
@@ -103,7 +118,7 @@ mod tests {
             }
         }
         let mut out = vec![0u8; (wb * hb * bpb) as usize];
-        untile_2d(&tiled, &mut out, wb, hb, bpb);
+        untile_2d(&tiled, &mut out, wb, hb, bpb, (0, 0));
         for y in 0..hb {
             for x in 0..wb {
                 let i = ((y * wb + x) * 4) as usize;
