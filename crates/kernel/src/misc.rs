@@ -217,7 +217,6 @@ crate::exports! { EXPORTS;
     };
     0x018a, xboxkrnl_018a, "XeCryptRandom", |c| { xe_crypt_random(c.arg(3), c.arg(4)); c.ret(0) };
     0x00f1, xboxkrnl_00f1, "NtReadFileScatter", |c| c.ret(STATUS_INVALID_PARAMETER);
-    0x00ff, xboxkrnl_00ff, "NtWriteFile", |c| c.ret(STATUS_INVALID_PARAMETER);
     0x01f3, xboxkrnl_01f3, "XAudioRegisterRenderDriverClient", |c| { let r = audio_register(c.arg(3), c.arg(4)); c.ret(r) };
     0x01f4, xboxkrnl_01f4, "XAudioUnregisterRenderDriverClient", |c| { audio_unregister(c.arg(3)); c.ret(0) };
     0x01f5, xboxkrnl_01f5, "XAudioSubmitRenderDriverFrame", |c| { audio_submit(c.arg(3), c.arg(4)); c.ret(0) };

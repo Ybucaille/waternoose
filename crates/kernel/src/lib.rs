@@ -21,6 +21,8 @@ pub mod vars;
 pub mod video;
 pub mod game_stubs;
 pub mod xam_stubs;
+pub mod xam_content;
+pub mod xam_trace;
 pub mod xma;
 pub mod xconfig;
 pub mod xecrypt;

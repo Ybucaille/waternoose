@@ -14,11 +14,16 @@ pub struct Export {
 
 pub(crate) static COUNTS: [AtomicU64; 0x400] = [const { AtomicU64::new(0) }; 0x400];
 
-static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TRACE: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
 /// True when `WN_KTRACE` is set: every kernel call is logged with its arguments and result.
 pub fn tracing() -> bool {
-    *TRACE.get_or_init(|| std::env::var_os("WN_KTRACE").is_some())
+    TRACE.get_or_init(|| std::sync::atomic::AtomicBool::new(std::env::var_os("WN_KTRACE").is_some())).load(Ordering::Relaxed)
+}
+
+/// Turns the kernel call log on or off while running (`WN_XAMTRACE` plus `WN_KTRACE_AFTER_SELECT`).
+pub fn set_tracing(on: bool) {
+    TRACE.get_or_init(|| std::sync::atomic::AtomicBool::new(false)).store(on, Ordering::Relaxed);
 }
 
 pub fn trace_call(name: &str, c: &runtime::PPCContext) {

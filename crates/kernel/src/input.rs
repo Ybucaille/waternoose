@@ -165,8 +165,8 @@ const XAM_DEVICE_TABLE_POINTER: u32 = 0x81A8_2FF4;
 /// `XamUserGetSigninInfo` and `XamUserGetName`).
 const XAM_USER_TABLE: u32 = 0x81AA_28E0;
 /// Offline XUID of the local profile (high nibble 0xE = offline account).
-const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
-const LOCAL_GAMERTAG: &[u8] = b"Player\0";
+pub const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
+const LOCAL_GAMERTAG: &str = "Player";
 
 static LOCAL_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -176,13 +176,19 @@ pub fn enable_local_user() {
 }
 
 /// There is no profile package to load, so the pad's user is signed in as a local, offline profile straight in
-/// xam's user record (`+0` state, bit 0 = signed in, bit 1 clear = no Live; `+8` offline XUID; `+0x1c` ASCII
+/// xam's user record (`+0` state, bit 0 = signed in, bit 1 clear = no Live; `+8` offline XUID; `+0x1c` UTF-16
 /// gamertag). Without it a title that asks for a user at "Press Start" (Far Cry 3: `XamUserGetSigninInfo` then
 /// `XamShowSigninUI`, whose scene never appears here) never gets past its title screen.
 fn sign_in_local_user() {
     let rec = XAM_USER_TABLE;
     mem::write_bytes(rec + 0x8, &LOCAL_XUID.to_be_bytes());
-    mem::write_bytes(rec + 0x1c, LOCAL_GAMERTAG);
+    // 15 UTF-16 characters, big-endian (`XamUserGetName` copies 0x1e bytes and narrows them: an ASCII name there
+    // read as wide characters comes out as "???").
+    let mut name = [0u8; 0x1e];
+    for (i, ch) in LOCAL_GAMERTAG.encode_utf16().take(14).enumerate() {
+        name[2 * i..2 * i + 2].copy_from_slice(&ch.to_be_bytes());
+    }
+    mem::write_bytes(rec + 0x1c, &name);
     mem::w32(rec, 1);
 }
 

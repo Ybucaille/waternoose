@@ -36,7 +36,6 @@ crate::stubs! { XAM_STUBS;
     0x00c3, xboxkrnl_00c3, "MmPersistPhysicalMemoryAllocation", 0;
     0x00c4, xboxkrnl_00c4, "MmQueryAddressProtect", 0;
     0x00c5, xboxkrnl_00c5, "MmQueryAllocationSize", 0;
-    0x00d8, xboxkrnl_00d8, "NtDeleteFile", 0;
     0x00d9, xboxkrnl_00d9, "NtDeviceIoControlFile", 0;
     0x00db, xboxkrnl_00db, "NtFlushBuffersFile", 0;
     0x00e1, xboxkrnl_00e1, "NtProtectVirtualMemory", 0;

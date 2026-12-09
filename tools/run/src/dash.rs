@@ -240,6 +240,15 @@ pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
             return fail(&e);
         }
         eprintln!("[run] \\Device\\CdRom0 = {}", d.display());
+        // The hard disk exists for the game role only (the dashboard keeps booting as on a console without one).
+        let hdd = hdd_dir();
+        if let Err(e) = kernel::fs::mount_hdd(&hdd) {
+            return fail(&e);
+        }
+        eprintln!("[run] \\Device\\Harddisk0\\Partition1 = {}", hdd.display());
+        if let Some(t) = std::fs::read(dash_path).ok().and_then(|b| Xex::parse(&b).ok().and_then(|x| x.execution_info.map(|e| e.title_id))) {
+            kernel::xam_content::set_title_id(t);
+        }
     }
     // The boot animation is the reference build of D3D (`crates/sigs`); the title's shaders go to the cache.
     let reference_path = std::env::var("WN_BOOTANIM").unwrap_or_else(|_| if game { flash_module("$flash_bootanim.xex") } else { dash_path.replace("dash.xex", "bootanim.xex") });
@@ -376,4 +385,17 @@ pub fn run(dash_path: &str, rebuild: bool, mut opt: Options) -> i32 {
     eprint!("{}", kernel::summary());
     // SAFETY: ends the process without waiting for guest threads.
     unsafe { libc::_exit(code) }
+}
+
+/// Host directory behind the hard disk: `$WN_HDD_PATH`, else `$XDG_DATA_HOME/waternoose/hdd` (`~/.local/share/...`).
+fn hdd_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("WN_HDD_PATH") {
+        return p.into();
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/share")))
+        .unwrap_or_else(|| ".".into());
+    base.join("waternoose/hdd")
 }
