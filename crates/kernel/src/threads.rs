@@ -1,6 +1,6 @@
 //! Guest threads, handles and object references.
 
-use crate::sync::{self, lock, notify, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use crate::sync::{self, lock, notify, notify_obj, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 use runtime::mem;
 use runtime::{rt, thread, PPCContext};
 
@@ -26,7 +26,7 @@ fn thread_finished(kthread: u32, status: u32) {
     let _g = lock();
     mem::w32(kthread + KTHREAD_EXIT_STATUS, status);
     mem::w32(kthread + 4, 1); // signal state: terminated
-    notify();
+    notify_obj(kthread);
 }
 
 /// ExCreateThread(handle*, stack_size, thread_id*, xapi_startup, start_address, start_context, flags).

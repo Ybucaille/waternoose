@@ -2,7 +2,7 @@
 //! read/write locks, counted strings, the module handle lookup.
 
 use crate::sync::{
-    current_kthread, dpc_insert, event_set, init_header, lock, new_handle, notify, resolve, set_state, wait_cv, STATUS_INVALID_HANDLE,
+    current_kthread, dpc_insert, event_set, init_header, lock, new_handle, resolve, set_state, STATUS_INVALID_HANDLE,
     STATUS_SUCCESS, T_MUTANT, T_NOTIFICATION_TIMER, T_SYNCHRONIZATION_TIMER,
 };
 use runtime::mem;
@@ -50,7 +50,7 @@ fn rw_acquire(l: u32, exclusive: bool, wait: bool) -> bool {
         if !wait {
             return false;
         }
-        g = wait_cv(g, Some(Duration::from_millis(50)));
+        g = crate::sync::wait_cv_on(g, Some(Duration::from_millis(50)), &[l]);
     }
 }
 
@@ -58,7 +58,7 @@ fn rw_release(l: u32) {
     let _g = lock();
     let st = mem::r32(l) as i32;
     mem::w32(l, if st > 0 { (st - 1) as u32 } else { 0 });
-    notify();
+    crate::sync::notify_obj(l);
 }
 
 // ---- counted strings: `{ u16 length, u16 maximum, u32 buffer }`, bytes (ANSI) or big-endian units (Unicode)
@@ -122,7 +122,7 @@ fn timer_set(t: u32, due: i64, period_ms: u32, dpc: u32, apc: (u32, u32, u32)) -
                 {
                     let _g = lock();
                     set_state(t, 1);
-                    notify();
+                    crate::sync::notify_obj(t);
                 }
                 if dpc != 0 {
                     dpc_insert(dpc, 0, 0);
@@ -207,7 +207,7 @@ crate::exports! { EXPORTS;
         let _g = lock();
         let prev = crate::sync::state_of(c.arg(3));
         set_state(c.arg(3), 1);
-        notify();
+        crate::sync::notify_obj(c.arg(3));
         set_state(c.arg(3), 0);
         c.ret(prev as u32);
     };
@@ -231,7 +231,7 @@ crate::exports! { EXPORTS;
                 set_state(o, st.min(1));
                 if st >= 1 {
                     mem::w32(o + 0x18, 0);
-                    notify();
+                    crate::sync::notify_obj(o);
                 }
                 c.ret(STATUS_SUCCESS);
             }

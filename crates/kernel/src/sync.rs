@@ -8,7 +8,7 @@
 use runtime::mem;
 use runtime::{rt, thread};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const STATUS_SUCCESS: u32 = 0;
@@ -46,7 +46,15 @@ pub struct State {
 }
 
 static K: Mutex<Option<State>> = Mutex::new(None);
-pub static CV: Condvar = Condvar::new();
+
+/// Threads blocked in `wait_cv`: their private condition variable and the dispatcher objects they wait on
+/// (empty = woken by any notification). One shared condition variable woke every blocked thread at each
+/// event, and the herd fought over the kernel lock.
+static SLEEPERS: Mutex<Vec<(Arc<Condvar>, Vec<u32>)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MY_CV: Arc<Condvar> = Arc::new(Condvar::new());
+}
 
 pub struct Guard(MutexGuard<'static, Option<State>>);
 
@@ -71,16 +79,41 @@ pub fn lock() -> Guard {
     Guard(g)
 }
 
+/// Wakes every blocked thread.
 pub fn notify() {
-    CV.notify_all();
+    for (cv, _) in SLEEPERS.lock().unwrap().iter() {
+        cv.notify_one();
+    }
 }
 
-/// Waits on the kernel condition variable.
-pub fn wait_cv(g: Guard, timeout: Option<Duration>) -> Guard {
-    match timeout {
-        None => Guard(CV.wait(g.0).unwrap()),
-        Some(d) => Guard(CV.wait_timeout(g.0, d).unwrap().0),
+/// Wakes the threads that wait on `obj` (and those that wait on nothing in particular).
+pub fn notify_obj(obj: u32) {
+    for (cv, objs) in SLEEPERS.lock().unwrap().iter() {
+        if objs.is_empty() || objs.contains(&obj) {
+            cv.notify_one();
+        }
     }
+}
+
+/// Waits on the kernel condition variable (woken by any notification).
+pub fn wait_cv(g: Guard, timeout: Option<Duration>) -> Guard {
+    wait_cv_on(g, timeout, &[])
+}
+
+/// Waits for a notification about one of `objs` (any notification when empty).
+pub fn wait_cv_on(g: Guard, timeout: Option<Duration>, objs: &[u32]) -> Guard {
+    let cv = MY_CV.with(Arc::clone);
+    SLEEPERS.lock().unwrap().push((cv.clone(), objs.to_vec()));
+    let g = match timeout {
+        None => Guard(cv.wait(g.0).unwrap()),
+        Some(d) => Guard(cv.wait_timeout(g.0, d).unwrap().0),
+    };
+    let mut s = SLEEPERS.lock().unwrap();
+    if let Some(i) = s.iter().position(|e| Arc::ptr_eq(&e.0, &cv)) {
+        s.swap_remove(i);
+    }
+    drop(s);
+    g
 }
 
 /// Registers an object and returns its handle.
@@ -326,7 +359,7 @@ pub fn wait_objects_ex(objs: &[u32], all: bool, timeout: Option<Duration>, alert
             mark = Some(WaitMark::new(objs));
         }
         match deadline {
-            None => g = wait_cv(g, None),
+            None => g = wait_cv_on(g, None, objs),
             Some(d) => {
                 let now = Instant::now();
                 if now >= d {
@@ -337,7 +370,7 @@ pub fn wait_objects_ex(objs: &[u32], all: bool, timeout: Option<Duration>, alert
                     }
                     return STATUS_TIMEOUT;
                 }
-                g = wait_cv(g, Some(d - now));
+                g = wait_cv_on(g, Some(d - now), objs);
             }
         }
     }
@@ -351,7 +384,7 @@ pub fn event_set(ev: u32) -> u32 {
     let _g = lock();
     let prev = state_of(ev);
     set_state(ev, 1);
-    notify();
+    notify_obj(ev);
     prev as u32
 }
 
@@ -368,7 +401,7 @@ fn cs_enter(cs: u32) {
             mem::w32(cs + 0x10, mem::r32(cs + 0x10).wrapping_add(1));
             return;
         }
-        g = wait_cv(g, Some(Duration::from_millis(50)));
+        g = wait_cv_on(g, Some(Duration::from_millis(50)), &[cs]);
     }
 }
 
@@ -379,7 +412,7 @@ fn cs_leave(cs: u32) {
     mem::w32(cs + 0x10, mem::r32(cs + 0x10).wrapping_sub(1));
     if rec == 0 {
         mem::w32(cs + 0x18, 0);
-        notify();
+        notify_obj(cs);
     }
 }
 
@@ -474,7 +507,7 @@ crate::exports! { EXPORTS;
             c.ret(STATUS_SEMAPHORE_LIMIT_EXCEEDED);
         } else {
             set_state(s, new);
-            notify();
+            notify_obj(s);
             c.ret(prev as u32);
         }
     };
