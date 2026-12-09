@@ -94,7 +94,23 @@ pub unsafe extern "C" fn rt_unimplemented(_c: *mut PPCContext, addr: u32, word: 
 /// # Safety
 /// Live context.
 #[no_mangle]
-pub unsafe extern "C" fn rt_trap(_c: *mut PPCContext, addr: u32, kind: u32) {
+pub unsafe extern "C" fn rt_trap(c: *mut PPCContext, addr: u32, kind: u32) {
+    // The guest call chain (back-chain words, saved lr at -8 of each caller frame) for the report.
+    if !c.is_null() {
+        // SAFETY: the live context of the trapping thread.
+        let c = unsafe { &*c };
+        let mut sp = c.r[1] as u32;
+        let mut chain = format!(" lr={:#x}", c.lr as u32);
+        for _ in 0..12 {
+            let bc = crate::mem::r32(sp);
+            if bc <= sp {
+                break;
+            }
+            chain.push_str(&format!(" {:#x}", crate::mem::r32(bc.wrapping_sub(8))));
+            sp = bc;
+        }
+        eprintln!("    guest call chain:{chain}");
+    }
     fatal(&format!("rt_trap: trap instruction {kind:#010x} at {addr:#010x}"))
 }
 
@@ -142,6 +158,16 @@ extern "C" fn on_segv(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut 
     backtrace();
     if let Some(regs) = thread::register_dump() {
         eprintln!("    guest registers: {regs}");
+    }
+    // `WN_FAULT_PEEK=addr|rN,…` dumps WN_FAULT_PEEK_N (16) guest words at each address (diagnosis aid).
+    let peeks = std::env::var("WN_FAULT_PEEK").unwrap_or_default();
+    let regs = peeks.split(',').filter_map(|a| match a.strip_prefix('r') {
+        Some(n) => thread::register(n.parse().ok()?).map(|v| v as u32),
+        None => u32::from_str_radix(a.trim_start_matches("0x"), 16).ok(),
+    });
+    for a in regs {
+        let words: Vec<String> = (0..std::env::var("WN_FAULT_PEEK_N").ok().and_then(|n| n.parse().ok()).unwrap_or(16u32)).map(|i| format!("{:08x}", mem::r32(a.wrapping_add(i * 4)))).collect();
+        eprintln!("    peek {a:#010x}: {}", words.join(" "));
     }
     if guest < mem::RESERVATION {
         fatal(&format!("access fault at guest address {guest:#010x} (host {addr:#x}); thread blocks {cur:x?}"));

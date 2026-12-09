@@ -85,6 +85,13 @@ pub fn register_dump() -> Option<String> {
     Some(s)
 }
 
+/// Register `n` of the calling guest thread (diagnosis aid).
+pub fn register(n: usize) -> Option<u64> {
+    let p = CTX.with(|p| p.get());
+    // SAFETY: the pointer is the live context of this thread when non-null.
+    (!p.is_null()).then(|| unsafe { (*p).r[n] })
+}
+
 /// The blocks of the calling guest thread.
 pub fn current() -> Option<Blocks> {
     CURRENT.with(|c| *c.borrow())
