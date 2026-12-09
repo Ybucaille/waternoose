@@ -213,7 +213,10 @@ crate::exports! { EXPORTS;
     };
     0x00d4, xboxkrnl_00d4, "NtCreateMutant", |c| {
         let owned = c.arg(5) != 0;
-        let (h, _) = new_object(0x20, |o| init_header(o, T_MUTANT, i32::from(!owned)));
+        let (h, _) = new_object(0x20, |o| {
+            init_header(o, T_MUTANT, i32::from(!owned));
+            mem::w32(o + 0x18, if owned { crate::sync::current_kthread() } else { 0 });
+        });
         if c.arg(3) != 0 {
             mem::w32(c.arg(3), h);
         }
@@ -223,8 +226,13 @@ crate::exports! { EXPORTS;
         let g = lock();
         match resolve(&g, c.arg(3)) {
             Some(o) => {
-                set_state(o, 1);
-                notify();
+                // Release one level of ownership; the mutant frees up at state 1.
+                let st = crate::sync::state_of(o) + 1;
+                set_state(o, st.min(1));
+                if st >= 1 {
+                    mem::w32(o + 0x18, 0);
+                    notify();
+                }
                 c.ret(STATUS_SUCCESS);
             }
             None => c.ret(STATUS_INVALID_HANDLE),

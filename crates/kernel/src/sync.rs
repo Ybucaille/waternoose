@@ -118,14 +118,20 @@ pub fn init_header(a: u32, kind: u8, state: i32) {
 
 fn ready(a: u32) -> bool {
     match mem::r8(a) & 0x7f {
-        T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_MUTANT | T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
+        // A mutant is free (state 1) or recursively acquirable by its owner (OwnerThread at +0x18).
+        T_MUTANT => state_of(a) > 0 || mem::r32(a + 0x18) == current_kthread(),
+        T_NOTIFICATION_EVENT | T_SYNCHRONIZATION_EVENT | T_NOTIFICATION_TIMER | T_SYNCHRONIZATION_TIMER | T_SEMAPHORE | T_THREAD => state_of(a) > 0,
         t => rt::fatal(&format!("wait on unsupported dispatcher object type {t} at {a:#010x}")),
     }
 }
 
 fn consume(a: u32) {
     match mem::r8(a) & 0x7f {
-        T_SYNCHRONIZATION_EVENT | T_SYNCHRONIZATION_TIMER | T_MUTANT => set_state(a, 0),
+        T_SYNCHRONIZATION_EVENT | T_SYNCHRONIZATION_TIMER => set_state(a, 0),
+        T_MUTANT => {
+            set_state(a, state_of(a) - 1);
+            mem::w32(a + 0x18, current_kthread());
+        }
         T_SEMAPHORE => set_state(a, state_of(a) - 1),
         _ => {}
     }
