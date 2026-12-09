@@ -71,7 +71,7 @@ struct Tiling {
     rect: (u32, u32, u32, u32),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct PipeKey {
     vs: u32,
     ps: u32,
@@ -118,6 +118,8 @@ pub struct Renderer {
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     pipelines: HashMap<PipeKey, vk::Pipeline>,
+    /// `VK_EXT_vertex_input_dynamic_state`: vertex layouts are set per draw and left out of the pipeline key.
+    vid: Option<ash::ext::vertex_input_dynamic_state::Device>,
     samplers: HashMap<(u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
     pub(crate) cpu_hash: HashMap<u32, u64>,
@@ -184,7 +186,7 @@ impl Renderer {
         self.slots[self.cur].pending = true;
     }
 
-    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)]) -> Result<Renderer, String> {
+    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)], dyn_vi: bool) -> Result<Renderer, String> {
         // SAFETY: valid device; every object is kept for the life of the process.
         unsafe {
             let new_ring = || -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
@@ -251,6 +253,7 @@ impl Renderer {
                 pipelines: HashMap::new(),
                 samplers: HashMap::new(),
                 default_sampler,
+                vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 cpu_hash: HashMap::new(),
                 resolved_base: HashMap::new(),
                 edram_writer: HashMap::new(),
@@ -1141,6 +1144,9 @@ impl Gpu {
         let attrs: Vec<_> = key.attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription { location: l, binding: b, format: vk::Format::from_raw(f), offset: o }).collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
         // Strips and fans of 16-bit indices use 0xFFFF as the reset index (Xenos VGT_MULTI_PRIM_IB_RESET_INDX).
+        if std::env::var_os("WN_PIPE_LOG").is_some() {
+            eprintln!("[pipe] {key:?}");
+        }
         let restart = matches!(vk::PrimitiveTopology::from_raw(key.topology), vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN | vk::PrimitiveTopology::LINE_STRIP);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::from_raw(key.topology)).primitive_restart_enable(restart);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
@@ -1150,6 +1156,7 @@ impl Gpu {
         let (cf, cb, ccw) = key.cull;
         let cull = match (cf, cb) {
             (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
+        let dynamic_vi = self.r.vid.is_some();
             (true, false) => vk::CullModeFlags::FRONT,
             (false, true) => vk::CullModeFlags::BACK,
             _ => vk::CullModeFlags::NONE,
@@ -1194,7 +1201,10 @@ impl Gpu {
             })
             .collect();
         let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
-        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK];
+        let mut dyns = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK];
+        if dynamic_vi {
+            dyns.push(vk::DynamicState::VERTEX_INPUT_EXT);
+        }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
         let cfmt: Vec<vk::Format> = key.colours.iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
         let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
@@ -1533,8 +1543,8 @@ impl Gpu {
         let key = PipeKey {
             vs: vs_addr,
             ps: ps_addr,
-            attrs,
-            bindings: bindings.clone(),
+            attrs: if self.r.vid.is_some() { Vec::new() } else { attrs.clone() },
+            bindings: if self.r.vid.is_some() { Vec::new() } else { bindings.clone() },
             topology: topology.as_raw(),
             blend: if sh.blend_enabled() { sh.blend_control0 } else { 0 },
             colours: ckey.keys().iter().enumerate().map(|(i, k)| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF)).collect(),
@@ -1640,6 +1650,11 @@ impl Gpu {
         }
     }
 }
+            if let Some(vid) = &self.r.vid {
+                let b2: Vec<_> = bindings.iter().map(|&(b, stride)| vk::VertexInputBindingDescription2EXT::default().binding(b).stride(stride).input_rate(vk::VertexInputRate::VERTEX).divisor(1)).collect();
+                let a2: Vec<_> = attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription2EXT::default().location(l).binding(b).format(vk::Format::from_raw(f)).offset(o)).collect();
+                vid.cmd_set_vertex_input(self.cmd, &b2, &a2);
+            }
 
 #[cfg(test)]
 mod tests {

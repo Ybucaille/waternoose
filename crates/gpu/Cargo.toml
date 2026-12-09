@@ -13,3 +13,4 @@ xenos = { path = "../xenos" }
 ash = "0.38"
 raw-window-handle = "0.6"
 png = "0.18"
+libc = "0.2"

@@ -643,6 +643,7 @@ name = "gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libc",
  "png",
  "raw-window-handle",
  "runtime",

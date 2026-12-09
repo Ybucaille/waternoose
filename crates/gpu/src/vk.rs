@@ -171,9 +171,22 @@ impl Gpu {
 
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-        let dev_exts = if windowed { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
+        let mut dev_exts = if windowed { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
+        // Vertex layouts then are not part of the pipeline: Far Cry 3 draws with thousands of layout/shader pairs
+        // and compiling a pipeline for each cost milliseconds of CPU.
+        // SAFETY: valid physical device.
+        let dyn_vi = unsafe { instance.enumerate_device_extension_properties(phys) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ash::ext::vertex_input_dynamic_state::NAME)))
+            && std::env::var_os("WN_NO_DYN_VI").is_none();
+        if dyn_vi {
+            dev_exts.push(ash::ext::vertex_input_dynamic_state::NAME.as_ptr());
+        }
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dev_exts).push_next(&mut f13);
+        let mut fvi = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(true);
+        let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dev_exts).push_next(&mut f13);
+        if dyn_vi {
+            dci = dci.push_next(&mut fvi);
+        }
         // SAFETY: valid physical device and structures.
         let device = unsafe { instance.create_device(phys, &dci, None) }.map_err(vkerr)?;
         // SAFETY: queue 0 of the family was requested.
@@ -223,7 +236,7 @@ impl Gpu {
         for d in &cfg.more_shader_dirs {
             shaders.extend(crate::shaders::load(&device, d)?);
         }
-        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds)?;
+        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds, dyn_vi)?;
         let mut g = Gpu {
             r,
             garbage: Vec::new(),
