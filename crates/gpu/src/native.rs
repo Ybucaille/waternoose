@@ -471,6 +471,9 @@ fn with_gpu(what: &str, f: impl FnOnce(&mut Gpu, &State) -> Result<(), String>) 
     let mut g = GPU.lock().unwrap();
     if let Some(g) = g.as_mut() {
         if let Err(e) = f(g, st) {
+            if log_frame() {
+                eprintln!("[gpu] f{} FAILED {what}: {e}", frame());
+            }
             warn_once(&format!("{what}: {e}"));
         }
     }
@@ -539,7 +542,30 @@ pub fn resolve(c: &mut PPCContext) {
 }
 
 static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
+/// Replaces the shader, declaration and stream bindings recorded by the wrapped setters with what the device
+/// structure holds: the guest also binds by storing the slots directly, which the hooks never see.
+fn sync_bindings(dev: u32) {
+    let (vs, ps) = (mem::r32(dev + t::DEV_VERTEX_SHADER), mem::r32(dev + t::DEV_PIXEL_SHADER));
+    for obj in [vs, ps] {
+        bind_shader(obj);
+    }
+    with_state(|s| {
+        s.vs = vs;
+        s.ps = ps;
+        s.decl = mem::r32(dev + t::DEV_VERTEX_DECL);
+        for i in 0..16u32 {
+            let vb = mem::r32(dev + t::DEV_STREAM_VB + 4 * i);
+            let stride = 4 * u32::from(mem::r8(dev + t::DEV_STREAM_STRIDE + i));
+            let size = if vb == 0 { 0 } else { mem::r32(vb + t::VB_SIZE) };
+            let left = mem::r32(dev + t::DEV_STREAM_REMAINING - 8 * i);
+            let offset = if size >= left { size - left } else { 0 };
+            s.set_stream(i, vb, offset, stride);
+        }
+    });
+}
+
 fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
+    sync_bindings(device());
     log_consumer(name, c);
     let dev = device();
     with_gpu(name, |g, st| {

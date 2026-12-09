@@ -33,6 +33,18 @@ pub const SURF_FORMAT: u32 = 40;
 // Device structure: bindings and constants.
 /// The index buffer object bound by `SetIndices` (its guest body stores it here; some call sites inline the store).
 pub const DEV_INDEX_BUFFER: u32 = 0x320C;
+/// The vertex declaration, pixel shader and vertex shader objects bound by `SetVertexDeclaration`,
+/// `SetPixelShader` and `SetVertexShader` (Far Cry 3 inlines the setters at some call sites, so the wrapped
+/// hooks miss them: the device's slots are the truth).
+pub const DEV_VERTEX_DECL: u32 = 0x2FD0;
+pub const DEV_PIXEL_SHADER: u32 = 0x330C;
+pub const DEV_VERTEX_SHADER: u32 = 0x3310;
+/// `SetStreamSource` (0x836611B0 in Far Cry 3) stores, for stream `s`: the vertex buffer object at
+/// `dev + 0x3224 + 4 s`, the stride in dwords as a byte at `dev + 0x3268 + s`, and the size left after the
+/// offset in dword 1 of the vertex fetch constant at `dev + 0x77C - 8 s`.
+pub const DEV_STREAM_VB: u32 = 0x3224;
+pub const DEV_STREAM_STRIDE: u32 = 0x3268;
+pub const DEV_STREAM_REMAINING: u32 = 0x77C;
 /// Current render target `i` (internal `SetRenderTarget`): `dev + 0x3210 + 4*i`.
 pub const DEV_RENDER_TARGETS: u32 = 0x3210;
 /// Current depth-stencil surface (`SetDepthStencilSurface`).
