@@ -1630,7 +1630,8 @@ impl Gpu {
         // Viewport (the translated shaders already negate Y, so D3D's up stays up) and scissor.
         let (vx, vy, vw, vh, z0, z1, sc) = if let Some(tl) = self.r.tiling {
             let r = tl.rect;
-            (r.0 as f32, r.1 as f32, (r.2 - r.0) as f32, (r.3 - r.1) as f32, 0.0, 1.0, r)
+            let (z0, z1) = sh.depth_range();
+            (r.0 as f32, r.1 as f32, (r.2 - r.0) as f32, (r.3 - r.1) as f32, z0, z1, r)
         } else {
             let (x, y, w, h) = sh.viewport_rect();
             let (z0, z1) = sh.depth_range();
