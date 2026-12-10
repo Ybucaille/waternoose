@@ -812,9 +812,15 @@ impl<'a> Gen<'a> {
         let ps = kind == ShaderKind::Pixel;
         // Pixel shader interpolators arrive in r0..: the mask of the info block.
         let interp_in: BTreeSet<u32> = if ps { (0..16).filter(|&i| info.get(6).copied().unwrap_or(0) >> i & 1 != 0).collect() } else { BTreeSet::new() };
+        // `SQ_PROGRAM_CNTL.param_gen` (info[2] bit 18): the register `SQ_CONTEXT_MISC.param_gen_pos` (info[3] bits 8..16)
+        // holds the pixel position (VPOS) instead of an interpolator.
+        let param_gen: Option<u32> = (ps && info.get(2).copied().unwrap_or(0) & 0x4_0000 != 0).then(|| info.get(3).copied().unwrap_or(0) >> 8 & 0xff);
         let mut reg_count = (self.max_reg + 1) as u32;
         if let Some(&m) = interp_in.iter().next_back() {
             reg_count = reg_count.max(m + 1);
+        }
+        if let Some(g) = param_gen {
+            reg_count = reg_count.max(g + 1);
         }
         if self.max_reg < 0 && interp_in.is_empty() {
             reg_count = 1;
@@ -885,12 +891,16 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(s, "#define r{i} r[{i}]");
                 if interp_in.contains(&i) {
                     let _ = writeln!(s, "    r[{i}] = ps_in{i};");
+                } else if param_gen == Some(i) {
+                    let _ = writeln!(s, "    r[{i}] = vec4(floor(gl_FragCoord.xy), 0.0, 0.0);");
                 }
             }
         }
         for i in (0..reg_count).filter(|_| !self.rel_regs) {
             if interp_in.contains(&i) {
                 let _ = writeln!(s, "    vec4 r{i} = ps_in{i};");
+            } else if param_gen == Some(i) {
+                let _ = writeln!(s, "    vec4 r{i} = vec4(floor(gl_FragCoord.xy), 0.0, 0.0);");
             } else {
                 let _ = writeln!(s, "    vec4 r{i} = vec4(0.0);");
             }
@@ -1292,6 +1302,16 @@ mod tests {
             assert!(t.glsl.contains(&format!("texture({call}, {comps})")), "{}", t.glsl);
             assert!(t.meta.contains(&format!("fetch_constant=2 dimension={dim:?}")), "{}", t.meta);
         }
+    }
+
+    #[test]
+    fn param_gen_register_holds_the_pixel_position() {
+        // info[2] bit 18 = SQ_PROGRAM_CNTL.param_gen, info[3] bits 8..16 = param_gen_pos (r4); interpolators r0..r1.
+        let info = [0, 0, 0x1004_0400, 0x40a, 0, 0, 0x0003_0003];
+        let t = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::D2), &ctab(), &[], &info).unwrap();
+        assert!(t.glsl.contains("vec4 r4 = vec4(floor(gl_FragCoord.xy), 0.0, 0.0);"), "{}", t.glsl);
+        let plain = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::D2), &ctab(), &[], &[0, 0, 0x1000_0400, 0x4, 0, 0, 0x0003_0003]).unwrap();
+        assert!(!plain.glsl.contains("gl_FragCoord.xy"), "{}", plain.glsl);
     }
 
     #[test]
