@@ -1533,6 +1533,21 @@ impl Gpu {
                     }
                 }
             }
+            // The device's fetch constant is what the console samples: a texture object left over from an earlier
+            // binding (a game reuses its header objects) may not describe it. If the fetch constant points at memory
+            // a Resolve wrote, sample that image (`WN_NO_FC_ALIAS=1` disables this).
+            if obj != 0 && std::env::var_os("WN_NO_FC_ALIAS").is_none() && !self.images.get(&obj).is_some_and(|i| i.resolved) {
+                let f = decode::read_fetch_constant(dev, slot);
+                let key = f.base.wrapping_sub(0x1000) | 0xE000_0000;
+                if let Some(&k) = self.r.resolved_base.get(&key) {
+                    if k != obj && self.images.get(&k).is_some_and(|i| i.resolved && i.width == f.width && i.height == f.height && i.depth == 1) {
+                        if crate::native::log_frame() {
+                            eprintln!("[gpu]    texture {obj:#x} stale: fetch constant base {:#x} is the resolve target {k:#x}", f.base);
+                        }
+                        obj = k;
+                    }
+                }
+            }
             // A shader declaring a 3D texture needs a volume view, and a 2D one a plane: a mismatch gets the fallback.
             let want_volume = s.dimension == "D3";
             let dummy = |me: &mut Gpu| -> Result<Bound, String> {
