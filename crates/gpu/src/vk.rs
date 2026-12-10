@@ -246,7 +246,7 @@ impl Gpu {
             last_front: 0,
             shaders,
             rt_shaders: std::collections::HashMap::new(),
-            rt_dir: cfg.shader_dir.as_ref().map(|d| d.join("rt")),
+            rt_dir: cfg.shader_dir.as_ref().map(|d| d.join(format!("rt-v{}", crate::shaders::RT_CACHE_VERSION))),
             images: std::collections::HashMap::new(),
             _entry: entry,
             instance,
