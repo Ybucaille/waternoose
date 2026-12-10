@@ -19,6 +19,8 @@ const TILE_DEPTH: u32 = 0xFFFF_0002;
 const DUMMY: u32 = 0xFFFF_0003;
 /// A 1x1x1 white volume bound where a shader samples a 3D texture and the guest's is missing or not 3D.
 const DUMMY_3D: u32 = 0xFFFF_0004;
+/// A 6-face white cube map, likewise for cube samplers.
+const DUMMY_CUBE: u32 = 0xFFFF_0005;
 /// Tile colour images of render targets 1..3 (`TILE_COLOUR_N + i`).
 const TILE_COLOUR_N: u32 = 0xFFFF_0010;
 /// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
@@ -595,7 +597,7 @@ impl Gpu {
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(img.image)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if matches!(img.kind, Kind::Texture { cube: true, .. }) { 6 } else { 1 } });
         // SAFETY: recording, outside a rendering instance.
         unsafe { self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]) };
         img.layout = to;
@@ -1039,14 +1041,14 @@ impl Gpu {
 
     /// The 1x1 (and 1x1x1) white fallback images, created on first use.
     fn dummy(&mut self) -> Result<(), String> {
-        if self.images.contains_key(&DUMMY_3D) {
+        if self.images.contains_key(&DUMMY_CUBE) {
             return Ok(());
         }
-        for (key, volume) in [(DUMMY, false), (DUMMY_3D, true)] {
-            self.ensure_image_3d(key, (1, 1, 1), vk::Format::R8G8B8A8_UNORM, Kind::Texture { tiled: true, format: 6, volume })?;
+        for (key, volume, cube) in [(DUMMY, false, false), (DUMMY_3D, true, false), (DUMMY_CUBE, false, true)] {
+            self.ensure_image_3d(key, (1, 1, if cube { 6 } else { 1 }), vk::Format::R8G8B8A8_UNORM, Kind::Texture { tiled: true, format: 6, volume, cube })?;
             self.end_rendering();
             self.transition(key, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-            let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            let sub = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if cube { 6 } else { 1 } };
             // SAFETY: recording, image in TRANSFER_DST.
             unsafe { self.device.cmd_clear_color_image(self.cmd, self.images[&key].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0; 4] }, &[sub]) };
         }
@@ -1058,7 +1060,8 @@ impl Gpu {
     fn upload_cpu_texture(&mut self, obj: u32, f: &TextureFetch) -> Result<(), String> {
         let (bw, bh, bpb) = tiling::block_info(f.format).ok_or_else(|| format!("texture {obj:#x}: unknown texel size of format {}", f.format))?;
         let volume = f.dimension == 2;
-        let (wb, hb, d) = (f.width.div_ceil(bw), f.height.div_ceil(bh), if volume { f.depth } else { 1 });
+        let cube = f.dimension == 3;
+        let (wb, hb, d) = (f.width.div_ceil(bw), f.height.div_ceil(bh), if volume { f.depth } else if cube { 6 } else { 1 });
         let out_len = wb as usize * hb as usize * d as usize * bpb as usize;
         if out_len > (RING_SIZE / 2) {
             return Err(format!("texture {obj:#x}: {}x{}x{} format {} (pitch {}, dimension {}) is implausible, not uploaded", f.width, f.height, d, f.format, f.pitch, f.dimension));
@@ -1066,7 +1069,14 @@ impl Gpu {
         let origin = if f.tiled && f.packed_mips { tiling::packed_base_offset(f.width, f.height, bw, bh) } else { (0, 0) };
         let pitch_b = (f.pitch / bw).max(wb);
         let slice_rows = hb.next_multiple_of(32);
-        let src_len = if f.tiled && volume {
+        // Cube faces follow each other in the base region, `face_stride` bytes apart: the face's size rounded
+        // up to 4 KiB (Xenia `texture_util.cc`, `array_slice_stride_bytes` aligned to
+        // `kTextureSubresourceAlignmentBytes`).
+        let face_len = if f.tiled { tiling::tiled_size(wb + origin.0, hb + origin.1, bpb) } else { ((hb as usize - 1) * pitch_b as usize + wb as usize) * bpb as usize };
+        let face_stride = if f.tiled { tiling::tiled_size((wb + origin.0).max(pitch_b), hb + origin.1, bpb) } else { slice_rows as usize * pitch_b as usize * bpb as usize }.next_multiple_of(4096);
+        let src_len = if cube {
+            face_stride * 5 + face_len
+        } else if f.tiled && volume {
             tiling::tiled_size_3d(wb, hb, d, bpb)
         } else if f.tiled {
             tiling::tiled_size(wb + origin.0, hb + origin.1, bpb)
@@ -1093,7 +1103,18 @@ impl Gpu {
         let off = self.ring_alloc(out_len, 16)?;
         RING_BYTES[1].fetch_add(out_len as u64, std::sync::atomic::Ordering::Relaxed);
         let dst = self.ring_slice(off, out_len);
-        if f.tiled && volume {
+        if cube {
+            let face_out = wb as usize * hb as usize * bpb as usize;
+            for face in 0..6 {
+                let src_face = &words[face * face_stride..];
+                let dst_face = &mut dst[face * face_out..(face + 1) * face_out];
+                if f.tiled {
+                    tiling::untile_2d(src_face, dst_face, wb, hb, bpb, origin);
+                } else {
+                    tiling::linear_3d(src_face, dst_face, (wb, hb, 1), pitch_b, slice_rows, bpb);
+                }
+            }
+        } else if f.tiled && volume {
             tiling::untile_3d(&words, dst, (wb, hb, d), bpb);
         } else if f.tiled {
             tiling::untile_2d(&words, dst, wb, hb, bpb, origin);
@@ -1104,8 +1125,8 @@ impl Gpu {
         self.transition(obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let region = vk::BufferImageCopy::default()
             .buffer_offset(off as u64)
-            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(vk::Extent3D { width: f.width, height: f.height, depth: d });
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: if cube { 6 } else { 1 } })
+            .image_extent(vk::Extent3D { width: f.width, height: f.height, depth: if cube { 1 } else { d } });
         // SAFETY: recording, image in TRANSFER_DST, region inside the ring.
         unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
         self.r.cpu_hash.insert(obj, hash);
@@ -1122,10 +1143,10 @@ impl Gpu {
         let m = vk::ComponentMapping { r: swizzle(code[0], C::R), g: swizzle(code[1], C::G), b: swizzle(code[2], C::B), a: swizzle(code[3], C::A) };
         let ci = vk::ImageViewCreateInfo::default()
             .image(img.image)
-            .view_type(if img.is_volume() { vk::ImageViewType::TYPE_3D } else { vk::ImageViewType::TYPE_2D })
+            .view_type(if img.is_volume() { vk::ImageViewType::TYPE_3D } else if img.is_cube() { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D })
             .format(img.format)
             .components(m)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if img.is_cube() { 6 } else { 1 } });
         // SAFETY: valid image.
         let v = unsafe { self.device.create_image_view(&ci, None) }.map_err(vkerr)?;
         img.views.insert(code, v);
@@ -1563,8 +1584,9 @@ impl Gpu {
             }
             // A shader declaring a 3D texture needs a volume view, and a 2D one a plane: a mismatch gets the fallback.
             let want_volume = s.dimension == "D3";
+            let want_cube = s.dimension == "Cube";
             let dummy = |me: &mut Gpu| -> Result<Bound, String> {
-                let key = if want_volume { DUMMY_3D } else { DUMMY };
+                let key = if want_cube { DUMMY_CUBE } else if want_volume { DUMMY_3D } else { DUMMY };
                 let view = me.sample_view(key, None)?;
                 me.transition(key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 Ok(Bound { slot, view, sampler: me.r.default_sampler })
@@ -1583,12 +1605,13 @@ impl Gpu {
                 bound.push(dummy(self)?);
                 continue;
             }
-            let (is_volume, resolved) = {
+            let (is_volume, is_cube, resolved) = {
                 let i = &self.images[&obj];
-                (i.is_volume(), i.resolved)
+                (i.is_volume(), i.is_cube(), i.resolved)
             };
-            if is_volume != want_volume {
-                crate::native::warn_once(&format!("texture {obj:#x} is {} but the shader samples a {} (slot {slot})", if is_volume { "3D" } else { "2D" }, if want_volume { "3D texture" } else { "2D texture" }));
+            if is_volume != want_volume || is_cube != want_cube {
+                let name = |v: bool, c: bool| if c { "cube" } else if v { "3D" } else { "2D" };
+                crate::native::warn_once(&format!("texture {obj:#x} is {} but the shader samples a {} (slot {slot})", name(is_volume, is_cube), name(want_volume, want_cube)));
                 bound.push(dummy(self)?);
                 continue;
             }

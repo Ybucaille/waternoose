@@ -134,6 +134,9 @@ const HELPERS: &[(&str, &str)] = &[
     ("dp2x", "float dp2x(vec4 a, vec4 b) { return lmul1(a.x, b.x) + lmul1(a.y, b.y); }"),
     // cube: the face coordinates of the direction (x, y, z) = (b.y, b.x, b.z); the result is
     // (tc, sc, 2 * major axis, face) with the faces ordered +x, -x, +y, -y, +z, -z.
+    // cube fetch: (s, t, face) as produced from the cubev result (s and t in 1..2) to the direction to sample;
+    // the inverse of cubev (Xenia's spirv_shader_translator_fetch.cc, kCube).
+    ("cubedir", "vec3 cubedir(vec3 c) {\n    float sc = c.x * 2.0 - 3.0;\n    float tc = c.y * 2.0 - 3.0;\n    int f = int(clamp(c.z, 0.0, 5.0));\n    bool neg = (f & 1) != 0;\n    float sg = neg ? -1.0 : 1.0;\n    int axis = f >> 1;\n    if (axis == 0) return vec3(sg, -tc, neg ? sc : -sc);\n    if (axis == 1) return vec3(sc, sg, neg ? -tc : tc);\n    return vec3(neg ? -sc : sc, -tc, sg);\n}"),
     ("cubev", "vec4 cubev(vec4 a, vec4 b) {\n    vec3 p = vec3(b.y, b.x, b.z);\n    vec3 q = abs(p);\n    if (q.z >= q.x && q.z >= q.y) return vec4(-p.y, p.z < 0.0 ? -p.x : p.x, 2.0 * p.z, p.z < 0.0 ? 5.0 : 4.0);\n    if (q.y >= q.x) return vec4(p.y < 0.0 ? -p.z : p.z, p.x, 2.0 * p.y, p.y < 0.0 ? 3.0 : 2.0);\n    return vec4(-p.y, p.x < 0.0 ? p.z : -p.z, 2.0 * p.x, p.x < 0.0 ? 1.0 : 0.0);\n}"),
     // max/min as `a op b ? a : b`: the Shader Model 3 NaN behaviour.
     ("vmax", "vec4 vmax(vec4 a, vec4 b) { return vec4(a.x >= b.x ? a.x : b.x, a.y >= b.y ? a.y : b.y, a.z >= b.z ? a.z : b.z, a.w >= b.w ? a.w : b.w); }"),
@@ -452,8 +455,8 @@ impl<'a> Gen<'a> {
         if t.op != TexOp::Fetch && t.op != TexOp::Weights {
             return unsupported(format!("texture fetch operation {:?}", t.op));
         }
-        if t.dimension == Dimension::Cube {
-            return unsupported("cube map fetch");
+        if t.dimension == Dimension::Cube && t.op == TexOp::Weights {
+            return unsupported("cube map filter weights");
         }
         if t.unnormalized {
             return unsupported("unnormalized texture coordinates");
@@ -469,9 +472,10 @@ impl<'a> Gen<'a> {
         let n = t.dimension.components() as usize;
         let src = self.reg(t.src);
         let coords: Vec<String> = t.src_swizzle[..n].iter().map(|c| format!("{src}.{}", c.ch())).collect();
+        let cube = t.dimension == Dimension::Cube;
         let coord = if n == 1 { coords[0].clone() } else { format!("vec{n}({})", coords.join(", ")) };
-        let sampler = format!("sampler{}D(tex{}, smp{})", n, t.fetch_constant, t.fetch_constant);
-        let size = if n == 1 { format!("float(textureSize({sampler}, 0))") } else { format!("vec{n}(textureSize({sampler}, 0))") };
+        let sampler = if cube { format!("samplerCube(tex{}, smp{})", t.fetch_constant, t.fetch_constant) } else { format!("sampler{}D(tex{}, smp{})", n, t.fetch_constant, t.fetch_constant) };
+        let size = if cube { String::new() } else if n == 1 { format!("float(textureSize({sampler}, 0))") } else { format!("vec{n}(textureSize({sampler}, 0))") };
         if t.op == TexOp::Weights {
             // The bilinear filter weights of the coordinate: the fraction of its position between texel centres.
             self.open_block(t.predicated, t.pred_condition);
@@ -482,7 +486,11 @@ impl<'a> Gen<'a> {
             return Ok(());
         }
         // Offsets are in texels.
-        let coord = if t.offset[..n].iter().any(|&o| o != 0.0) {
+        let coord = if cube {
+            // Only the face index takes an offset (Xenia).
+            let c = if t.offset[2] != 0.0 { format!("({coord} + vec3(0.0, 0.0, {}))", float_lit(t.offset[2])) } else { coord };
+            format!("cubedir({c})")
+        } else if t.offset[..n].iter().any(|&o| o != 0.0) {
             let off: Vec<String> = t.offset[..n].iter().map(|&o| float_lit(o)).collect();
             let off = if n == 1 { off[0].clone() } else { format!("vec{n}({})", off.join(", ")) };
             format!("({coord} + {off} / {size})")
@@ -1284,8 +1292,15 @@ mod tests {
             assert!(t.glsl.contains(&format!("texture({call}, {comps})")), "{}", t.glsl);
             assert!(t.meta.contains(&format!("fetch_constant=2 dimension={dim:?}")), "{}", t.meta);
         }
-        let e = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::Cube), &ctab(), &[], &[]).unwrap_err();
-        assert!(e.0.contains("cube"), "{e}");
+    }
+
+    #[test]
+    fn cube_fetch_samples_a_cube_with_the_decoded_direction() {
+        let t = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::Cube), &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("uniform textureCube tex2;"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec3 cubedir(vec3 c)"), "{}", t.glsl);
+        assert!(t.glsl.contains("texture(samplerCube(tex2, smp2), cubedir(vec3(r0.x, r0.y, r0.z)))"), "{}", t.glsl);
+        assert!(t.meta.contains("fetch_constant=2 dimension=Cube"), "{}", t.meta);
     }
 
     #[test]

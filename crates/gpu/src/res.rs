@@ -13,7 +13,8 @@ use ash::vk;
 pub enum Kind {
     /// A texture: `tiled` is the Xenos layout of its guest data, `format` the `TextureFormat` code.
     /// `volume` is a 3D texture (its image is `TYPE_3D`, `depth` slices deep).
-    Texture { tiled: bool, format: u32, volume: bool },
+    /// `cube` is a cube map (6 layers, `CUBE_COMPATIBLE`, sampled through a cube view).
+    Texture { tiled: bool, format: u32, volume: bool, cube: bool },
     Colour { samples: u32 },
     Depth { samples: u32 },
 }
@@ -67,6 +68,10 @@ impl GpuImage {
 
     pub fn is_volume(&self) -> bool {
         matches!(self.kind, Kind::Texture { volume: true, .. })
+    }
+
+    pub fn is_cube(&self) -> bool {
+        matches!(self.kind, Kind::Texture { cube: true, .. })
     }
 }
 
@@ -167,9 +172,9 @@ impl Gpu {
         let f: TextureFetch = decode::read_texture_header(obj);
         let fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
         match f.dimension {
-            2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true }),
-            3 => Err(format!("texture {obj:#x}: cube textures are not handled ({}x{} format {})", f.width, f.height, f.format)),
-            _ => self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false }),
+            2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true, cube: false }),
+            3 => self.ensure_image_3d(obj, (f.width, f.height, 6), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: true }),
+            _ => self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: false }),
         }
     }
 
@@ -245,6 +250,8 @@ impl Gpu {
         }
         let depth = matches!(kind, Kind::Depth { .. });
         let volume = matches!(kind, Kind::Texture { volume: true, .. });
+        let cube = matches!(kind, Kind::Texture { cube: true, .. });
+        let layers = if cube { 6 } else { 1 };
         let samples = match kind {
             Kind::Colour { samples } | Kind::Depth { samples } => self.supported_samples(samples),
             Kind::Texture { .. } => 1,
@@ -263,11 +270,12 @@ impl Gpu {
                 .device
                 .create_image(
                     &vk::ImageCreateInfo::default()
+                        .flags(if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
                         .image_type(if volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                         .format(format)
-                        .extent(vk::Extent3D { width: w, height: h, depth: d })
+                        .extent(vk::Extent3D { width: w, height: h, depth: if cube { 1 } else { d } })
                         .mip_levels(1)
-                        .array_layers(1)
+                        .array_layers(layers)
                         .samples(vk::SampleCountFlags::from_raw(samples))
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
@@ -283,8 +291,8 @@ impl Gpu {
             let view = self
                 .device
                 .create_image_view(
-                    &vk::ImageViewCreateInfo::default().image(image).view_type(if volume { vk::ImageViewType::TYPE_3D } else { vk::ImageViewType::TYPE_2D }).format(format).subresource_range(
-                        vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(if volume { vk::ImageViewType::TYPE_3D } else if cube { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D }).format(format).subresource_range(
+                        vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers },
                     ),
                     None,
                 )
