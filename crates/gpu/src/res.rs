@@ -113,20 +113,21 @@ pub fn texture_format(code: u32) -> Option<vk::Format> {
 
 /// Vulkan format of a colour render target from its `RB_COLOR_INFO` format (bits 16-19, `ColorRenderTargetFormat`):
 /// 0 8_8_8_8, 1 8_8_8_8_GAMMA, 2 2_10_10_10, 3 2_10_10_10_FLOAT, 4 16_16, 5 16_16_16_16, 6 16_16_FLOAT,
-/// 7 16_16_16_16_FLOAT, 8 2_10_10_10_unknown, 10 32_FLOAT, 11 32_32_FLOAT. The fixed-point 16-bit formats
+/// 7 16_16_16_16_FLOAT, 10 2_10_10_10_AS_10_10_10_10, 12 2_10_10_10_FLOAT_AS_16_16_16_16, 14 32_FLOAT,
+/// 15 32_32_FLOAT (numbers of Xenia's `xenos.h`; FC3's half-resolution depth is 14 = `color_info` 0xe0000). The fixed-point 16-bit formats
 /// span -32..32 on the console (not 0..1): held as 16-bit floats so values above 1 survive, 2_10_10_10_FLOAT as 16-bit floats (no
 /// Vulkan equivalent, and Resolve to texture 54 uses the same format). Unknown codes fall back to 8_8_8_8.
 pub fn colour_format(code: u32) -> vk::Format {
     use vk::Format as F;
     match code {
-        2 | 8 => F::A2B10G10R10_UNORM_PACK32,
-        3 => F::R16G16B16A16_SFLOAT,
+        2 | 8 | 10 => F::A2B10G10R10_UNORM_PACK32,
+        3 | 12 => F::R16G16B16A16_SFLOAT,
         4 => F::R16G16_SFLOAT,
         5 => F::R16G16B16A16_SFLOAT,
         6 => F::R16G16_SFLOAT,
         7 => F::R16G16B16A16_SFLOAT,
-        10 => F::R32_SFLOAT,
-        11 => F::R32G32_SFLOAT,
+        14 => F::R32_SFLOAT,
+        15 => F::R32G32_SFLOAT,
         _ => F::R8G8B8A8_UNORM,
     }
 }
@@ -375,12 +376,12 @@ mod tests {
         use vk::Format as F;
         let t = [(0, F::R8G8B8A8_UNORM), (1, F::R8G8B8A8_UNORM), (2, F::A2B10G10R10_UNORM_PACK32), (3, F::R16G16B16A16_SFLOAT),
                  (4, F::R16G16_SFLOAT), (5, F::R16G16B16A16_SFLOAT), (6, F::R16G16_SFLOAT), (7, F::R16G16B16A16_SFLOAT),
-                 (10, F::R32_SFLOAT), (11, F::R32G32_SFLOAT), (15, F::R8G8B8A8_UNORM)];
+                 (14, F::R32_SFLOAT), (15, F::R32G32_SFLOAT), (9, F::R8G8B8A8_UNORM)];
         for (c, f) in t {
             assert_eq!(colour_format(c), f, "code {c}");
         }
         // The format of a Resolve to a float texture matches the surface's, so no conversion is needed.
         assert_eq!(colour_format(6), texture_format(31).unwrap());
-        assert_eq!(colour_format(10), texture_format(36).unwrap());
+        assert_eq!(colour_format(14), texture_format(36).unwrap());
     }
 }
