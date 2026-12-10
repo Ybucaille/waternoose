@@ -636,7 +636,7 @@ impl Gpu {
             self.surface_image(o, false)?;
             let (a, b) = (&self.images[&rt], &self.images[&o]);
             if (a.samples, a.width, a.height) != (b.samples, b.width, b.height) {
-                crate::native::warn_once(&format!("render target {o:#x} differs from {rt:#x} in size or samples: dropped"));
+                crate::native::warn_once(&format!("render target {o:#x} ({}x{} x{}) differs from {rt:#x} ({}x{} x{}) in size or samples: dropped", b.width, b.height, b.samples, a.width, a.height, a.samples));
                 break;
             }
             cols.k[cols.n] = o;
@@ -648,7 +648,7 @@ impl Gpu {
             if self.images[&st.depth].samples == self.images[&rt].samples {
                 Some(st.depth)
             } else {
-                crate::native::warn_once(&format!("depth {:#x} and colour {rt:#x} differ in sample count: depth test off", st.depth));
+                crate::native::warn_once(&format!("depth {:#x} (x{}) and colour {rt:#x} (x{}) differ in sample count: depth test off", st.depth, self.images[&st.depth].samples, self.images[&rt].samples));
                 None
             }
         } else {
