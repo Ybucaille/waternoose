@@ -98,6 +98,7 @@ struct Gen<'a> {
     /// Fetch constant of the last full vertex fetch (what a mini fetch reuses).
     last_full_fetch: Option<u32>,
     last_full_stride: u32,
+    uses_lod_state: bool,
     point_size_written: bool,
     /// Boolean and loop constants read (indices, per stage).
     bool_consts: BTreeSet<u32>,
@@ -131,6 +132,9 @@ const HELPERS: &[(&str, &str)] = &[
     ("dp4x", "float dp4x(vec4 a, vec4 b) { return ((lmul1(a.x, b.x) + lmul1(a.y, b.y)) + lmul1(a.z, b.z)) + lmul1(a.w, b.w); }"),
     ("dp3x", "float dp3x(vec4 a, vec4 b) { return (lmul1(a.x, b.x) + lmul1(a.y, b.y)) + lmul1(a.z, b.z); }"),
     ("dp2x", "float dp2x(vec4 a, vec4 b) { return lmul1(a.x, b.x) + lmul1(a.y, b.y); }"),
+    // cube: the face coordinates of the direction (x, y, z) = (b.y, b.x, b.z); the result is
+    // (tc, sc, 2 * major axis, face) with the faces ordered +x, -x, +y, -y, +z, -z.
+    ("cubev", "vec4 cubev(vec4 a, vec4 b) {\n    vec3 p = vec3(b.y, b.x, b.z);\n    vec3 q = abs(p);\n    if (q.z >= q.x && q.z >= q.y) return vec4(-p.y, p.z < 0.0 ? -p.x : p.x, 2.0 * p.z, p.z < 0.0 ? 5.0 : 4.0);\n    if (q.y >= q.x) return vec4(p.y < 0.0 ? -p.z : p.z, p.x, 2.0 * p.y, p.y < 0.0 ? 3.0 : 2.0);\n    return vec4(-p.y, p.x < 0.0 ? p.z : -p.z, 2.0 * p.x, p.x < 0.0 ? 1.0 : 0.0);\n}"),
     // max/min as `a op b ? a : b`: the Shader Model 3 NaN behaviour.
     ("vmax", "vec4 vmax(vec4 a, vec4 b) { return vec4(a.x >= b.x ? a.x : b.x, a.y >= b.y ? a.y : b.y, a.z >= b.z ? a.z : b.z, a.w >= b.w ? a.w : b.w); }"),
     ("vmin", "vec4 vmin(vec4 a, vec4 b) { return vec4(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w); }"),
@@ -171,6 +175,7 @@ impl<'a> Gen<'a> {
             depth_written: false,
             last_full_fetch: None,
             last_full_stride: 0,
+            uses_lod_state: false,
             point_size_written: false,
             bool_consts: BTreeSet::new(),
             loop_consts: BTreeSet::new(),
@@ -427,6 +432,23 @@ impl<'a> Gen<'a> {
     }
 
     fn texture_fetch(&mut self, t: &TextureFetch) -> Result<()> {
+        if matches!(t.op, TexOp::SetLod | TexOp::SetGradientsH | TexOp::SetGradientsV) {
+            if t.src_rel {
+                return unsupported("relative fetch source");
+            }
+            // The LOD and the gradients are state of the shader, read by later fetches that ask for them.
+            self.uses_lod_state = true;
+            let src = self.reg(t.src);
+            let c = |k: usize| format!("{src}.{}", t.src_swizzle[k].ch());
+            self.open_block(t.predicated, t.pred_condition);
+            match t.op {
+                TexOp::SetLod => self.line(format!("  tex_lod = {};", c(0))),
+                TexOp::SetGradientsH => self.line(format!("  tex_gh = vec3({}, {}, {});", c(0), c(1), c(2))),
+                _ => self.line(format!("  tex_gv = vec3({}, {}, {});", c(0), c(1), c(2))),
+            }
+            self.line("}");
+            return Ok(());
+        }
         if t.op != TexOp::Fetch && t.op != TexOp::Weights {
             return unsupported(format!("texture fetch operation {:?}", t.op));
         }
@@ -435,9 +457,6 @@ impl<'a> Gen<'a> {
         }
         if t.unnormalized {
             return unsupported("unnormalized texture coordinates");
-        }
-        if t.use_register_lod || t.use_register_gradients || !t.use_computed_lod {
-            return unsupported("texture fetch with register or explicit LOD or gradients");
         }
         if t.src_rel {
             return unsupported("relative fetch source");
@@ -470,8 +489,16 @@ impl<'a> Gen<'a> {
         } else {
             coord
         };
-        let sample = if self.kind == ShaderKind::Vertex {
-            format!("textureLod({sampler}, {coord}, {})", float_lit(t.lod_bias))
+        let bias = float_lit(t.lod_bias);
+        let sample = if t.use_register_gradients {
+            self.uses_lod_state = true;
+            let sw = &"xyz"[..n];
+            format!("textureGrad({sampler}, {coord}, tex_gh.{sw}, tex_gv.{sw})")
+        } else if t.use_register_lod {
+            self.uses_lod_state = true;
+            format!("textureLod({sampler}, {coord}, tex_lod + {bias})")
+        } else if self.kind == ShaderKind::Vertex || !t.use_computed_lod {
+            format!("textureLod({sampler}, {coord}, {bias})")
         } else if t.lod_bias != 0.0 {
             format!("texture({sampler}, {coord}, {})", float_lit(t.lod_bias))
         } else {
@@ -603,6 +630,7 @@ impl<'a> Gen<'a> {
             VectorOp::Dp4 => format!("vec4(dp4x({a}, {b}))"),
             VectorOp::Dp3 => format!("vec4(dp3x({a}, {b}))"),
             VectorOp::Dp2Add => format!("vec4(dp2x({a}, {b}) + {c}.x)"),
+            VectorOp::Cube => format!("cubev({a}, {b})"),
             VectorOp::Max4 => format!("vec4(max(max({a}.x, {a}.y), max({a}.z, {a}.w)))"),
             other => return unsupported(format!("vector opcode {}", other.name())),
         })
@@ -861,6 +889,9 @@ impl<'a> Gen<'a> {
         }
         if !ps {
             s.push_str("    r0.x = float(gl_VertexIndex);\n");
+        }
+        if self.uses_lod_state {
+            s.push_str("    float tex_lod = 0.0;\n    vec3 tex_gh = vec3(0.0);\n    vec3 tex_gv = vec3(0.0);\n");
         }
         s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n    int a0 = 0;\n    int aL = 0;\n");
         if self.position_written {
@@ -1161,9 +1192,9 @@ mod tests {
 
     #[test]
     fn unsupported_opcodes_are_named() {
-        let w = alu_words(18, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let w = alu_words(28, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
         let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
-        assert!(e.0.contains("unsupported") && e.0.contains("cube"), "{e}");
+        assert!(e.0.contains("unsupported") && e.0.contains("dst"), "{e}");
         let w = alu_words(NOP_VECTOR, 31, false, 1, 0, 1, 0b0001, [&src(true, 0), &src(true, 0), &src(true, 0)]);
         let e = translate_alus(ShaderKind::Vertex, &[w], &[]).unwrap_err();
         assert!(e.0.contains("setp_inv"), "{e}");
@@ -1255,5 +1286,52 @@ mod tests {
         }
         let e = translate_parts(ShaderKind::Pixel, &tfetch(Dimension::Cube), &ctab(), &[], &[]).unwrap_err();
         assert!(e.0.contains("cube"), "{e}");
+    }
+
+    #[test]
+    fn cube_vector_op_uses_the_face_helper() {
+        let w = alu_words(18, NOP_SCALAR, false, 1, 0b1111, 0, 0, [&src(true, 0), &src(true, 1), &src(true, 0)]);
+        let t = translate_alus(ShaderKind::Pixel, &[w], &[]).unwrap();
+        assert!(t.glsl.contains("vec4 cubev(vec4 a, vec4 b)"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vr = cubev("), "{}", t.glsl);
+    }
+
+    #[test]
+    fn explicit_lod_and_gradients_use_the_register_state() {
+        let mut prog = tfetch(Dimension::D2);
+        let Some(Instr::TextureFetch(f)) = prog.instrs[0] else { panic!() };
+        let base = prog.clone();
+        let mk = |f: &TextureFetch| Program { instrs: vec![Some(Instr::TextureFetch(*f))], ..base.clone() };
+        // Explicit LOD without computation: the bias is the level.
+        let mut g = f;
+        g.use_computed_lod = false;
+        g.lod_bias = 1.5;
+        let t = translate_parts(ShaderKind::Pixel, &mk(&g), &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("textureLod(sampler2D(tex2, smp2), vec2(r0.x, r0.y), 1.5)"), "{}", t.glsl);
+        // LOD from the register set by SetLod.
+        let mut set = f;
+        set.op = TexOp::SetLod;
+        let mut g = f;
+        g.use_register_lod = true;
+        prog.instrs = vec![Some(Instr::TextureFetch(set)), Some(Instr::TextureFetch(g))];
+        prog.cf = vec![Cf { op: CfOp::Exec(Exec { cond: ExecCond::Always, address: 0, count: 2, sequence: 0, end: true, predicate_clean: true, yield_: false }), abs_addressing: false }];
+        let t = translate_parts(ShaderKind::Pixel, &prog, &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("float tex_lod = 0.0;"), "{}", t.glsl);
+        assert!(t.glsl.contains("tex_lod = r0.x;"), "{}", t.glsl);
+        assert!(t.glsl.contains("textureLod(sampler2D(tex2, smp2), vec2(r0.x, r0.y), tex_lod + 0.0)"), "{}", t.glsl);
+        // Gradients.
+        let mut h = f;
+        h.op = TexOp::SetGradientsH;
+        let mut v = f;
+        v.op = TexOp::SetGradientsV;
+        let mut g = f;
+        g.use_register_gradients = true;
+        prog.instrs = vec![Some(Instr::TextureFetch(h)), Some(Instr::TextureFetch(v)), Some(Instr::TextureFetch(g))];
+        if let CfOp::Exec(e) = &mut prog.cf[0].op {
+            e.count = 3;
+        }
+        let t = translate_parts(ShaderKind::Pixel, &prog, &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("tex_gh = vec3(r0.x, r0.y, r0.z);"), "{}", t.glsl);
+        assert!(t.glsl.contains("textureGrad(sampler2D(tex2, smp2), vec2(r0.x, r0.y), tex_gh.xy, tex_gv.xy)"), "{}", t.glsl);
     }
 }
