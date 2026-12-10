@@ -1251,7 +1251,7 @@ impl Gpu {
         let (ps_addr, samplers) = if st.ps == 0 {
             (0, Vec::new())
         } else {
-            let psh = self.shaders.get(&st.ps_container()).ok_or("pixel shader not loaded")?;
+            let psh = self.shaders.get(&st.ps_container()).ok_or_else(|| format!("pixel shader {:#x} (container {:#x}) not loaded", st.ps, st.ps_container()))?;
             (psh.address, psh.meta.samplers.clone())
         };
         // A pass with no colour target (shadow maps: the guest leaves the previous pixel shader bound) gains nothing

@@ -345,7 +345,7 @@ impl<'a> Gen<'a> {
     }
 
     fn texture_fetch(&mut self, t: &TextureFetch) -> Result<()> {
-        if t.op != TexOp::Fetch {
+        if t.op != TexOp::Fetch && t.op != TexOp::Weights {
             return unsupported(format!("texture fetch operation {:?}", t.op));
         }
         if t.dimension == Dimension::Cube {
@@ -353,9 +353,6 @@ impl<'a> Gen<'a> {
         }
         if t.unnormalized {
             return unsupported("unnormalized texture coordinates");
-        }
-        if t.offset[..t.dimension.components() as usize].iter().any(|&o| o != 0.0) {
-            return unsupported("texture fetch offsets");
         }
         if t.use_register_lod || t.use_register_gradients || !t.use_computed_lod {
             return unsupported("texture fetch with register or explicit LOD or gradients");
@@ -373,6 +370,24 @@ impl<'a> Gen<'a> {
         let coords: Vec<String> = t.src_swizzle[..n].iter().map(|c| format!("{src}.{}", c.ch())).collect();
         let coord = if n == 1 { coords[0].clone() } else { format!("vec{n}({})", coords.join(", ")) };
         let sampler = format!("sampler{}D(tex{}, smp{})", n, t.fetch_constant, t.fetch_constant);
+        let size = if n == 1 { format!("float(textureSize({sampler}, 0))") } else { format!("vec{n}(textureSize({sampler}, 0))") };
+        if t.op == TexOp::Weights {
+            // The bilinear filter weights of the coordinate: the fraction of its position between texel centres.
+            self.open_block(t.predicated, t.pred_condition);
+            self.line(format!("  vec4 tx = vec4(0.0);"));
+            self.line(format!("  tx.{} = fract({coord} * {size} - 0.5);", &"xyz"[..n]));
+            self.fetch_store(t.dest, t.dest_rel, &t.dest_swizzle, "tx", "  ")?;
+            self.line("}");
+            return Ok(());
+        }
+        // Offsets are in texels.
+        let coord = if t.offset[..n].iter().any(|&o| o != 0.0) {
+            let off: Vec<String> = t.offset[..n].iter().map(|&o| float_lit(o)).collect();
+            let off = if n == 1 { off[0].clone() } else { format!("vec{n}({})", off.join(", ")) };
+            format!("({coord} + {off} / {size})")
+        } else {
+            coord
+        };
         let sample = if self.kind == ShaderKind::Vertex {
             format!("textureLod({sampler}, {coord}, {})", float_lit(t.lod_bias))
         } else if t.lod_bias != 0.0 {
