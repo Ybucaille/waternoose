@@ -257,7 +257,7 @@ pub fn create_declaration(c: &mut PPCContext, a: &[u64; 8]) {
     let (obj, p) = (u(c.r[3]), u(a[0]));
     let elems = decode::read_vertex_elements(p);
     if logging() {
-        let f: Vec<String> = elems.iter().map(|e| format!("s{} +{} usage {}/{} fmt {} {:?}", e.stream, e.offset, e.usage, e.usage_index, e.format(), crate::res::vertex_format(e.format()))).collect();
+        let f: Vec<String> = elems.iter().map(|e| format!("s{} +{} usage {}/{} ty {:#x} fmt {} {:?}", e.stream, e.offset, e.usage, e.usage_index, e.ty, e.format(), crate::res::vertex_format(e.format()))).collect();
         eprintln!("[gpu] declaration {obj:#x}: {}", f.join("; "));
     }
     with_state(|s| s.create_decl(obj, elems));
