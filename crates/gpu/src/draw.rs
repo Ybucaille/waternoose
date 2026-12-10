@@ -1410,8 +1410,12 @@ impl Gpu {
             let el = match (found, va.usage) {
                 (Some(e), _) => e,
                 (None, Some(_)) => &unmatched,
+                // No usage (a fetch constant the guest wrote itself): the instruction's own stream (fetch constant
+                // 95 - stream) and dword offset pick the element; the declaration order is the last resort.
                 (None, None) => elements
-                    .get(i)
+                    .iter()
+                    .find(|e| u32::from(e.stream) == 95u32.wrapping_sub(va.fetch_constant) && u32::from(e.offset) == 4 * va.offset)
+                    .or_else(|| elements.get(i))
                     .or_else(|| elements.first())
                     .ok_or_else(|| format!("no declaration element for location {}", va.location))?,
             };
@@ -1541,6 +1545,19 @@ impl Gpu {
         if crate::native::log_frame() && std::env::var_os("WN_BL_LOG").is_some() {
             let w: Vec<String> = guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE).as_chunks::<4>().0.iter().map(|c| format!("{:x}", u32::from_be_bytes(*c))).collect();
             eprintln!("[gpu]    bool/loop constants: {}", w.join(" "));
+        }
+
+        if crate::native::log_frame() && std::env::var_os("WN_VDBG").is_some() && self.r.tiling.is_some() {
+            let fc: Vec<f32> = self.ring_slice(vs_off, UBO_SIZE).as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            eprintln!("[gpu]    vdbg vs {vs_addr:#x} c0..7 {:?} c75 {:?} c76 {:?}", &fc[0..32], &fc[300..308], &fc[304..312]);
+            for &(l, s, f, o) in &attrs {
+                if let Some(&(off, stride)) = stream_off.get(&s) {
+                    let n = (vcount as usize).min(3);
+                    let sl = self.ring_slice(off, stride as usize * n);
+                    let v: Vec<String> = (0..n).map(|i| sl[i * stride as usize + o as usize..].iter().take(vk_bytes(f)).map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                    eprintln!("[gpu]    vdbg attr loc {l} stream {s} fmt {f} +{o} stride {stride}: {}", v.join(" "));
+                }
+            }
         }
 
         lap.lap(3);
@@ -1980,3 +1997,7 @@ pub(crate) fn take_flush_stats() -> (u32, f64, u64, u64) {
 
 /// Ring bytes since the last report: vertex streams, CPU texture uploads.
 static RING_BYTES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn vk_bytes(f: i32) -> usize {
+    crate::res::format_bytes(vk::Format::from_raw(f))
+}

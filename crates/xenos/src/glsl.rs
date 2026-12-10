@@ -78,6 +78,8 @@ struct VertexAttr {
     swizzle: String,
     /// Stride of the fetch instruction, in dwords (0: left to the draw).
     stride: u32,
+    /// Dword offset of the fetch instruction inside the vertex.
+    offset: i32,
 }
 
 struct Gen<'a> {
@@ -430,7 +432,7 @@ impl<'a> Gen<'a> {
                 FetchDest::Comp(c) => c.ch(),
             })
             .collect();
-        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle, stride: self.last_full_stride });
+        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle, stride: self.last_full_stride, offset: v.offset });
         self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vin_{location}"), "")
     }
 
@@ -959,6 +961,9 @@ impl<'a> Gen<'a> {
             }
             if a.stride != 0 {
                 let _ = write!(m, " stride={}", a.stride);
+            }
+            if a.offset > 0 {
+                let _ = write!(m, " offset={}", a.offset);
             }
             let _ = writeln!(m, " format=from_draw");
         }

@@ -553,6 +553,9 @@ pub fn begin_tiling(c: &mut PPCContext) {
     log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
     let (p, stencil) = (u(c.r[7]), u(c.r[8]));
+    if log_frame() {
+        eprintln!("[gpu]    tiling tiles {tiles:?} flags {flags:#x} z {z} stencil {stencil:#x} clearcolour ptr {p:#x}");
+    }
     sync_surfaces(device());
     let colour = if p == 0 {
         0
