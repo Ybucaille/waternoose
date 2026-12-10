@@ -240,13 +240,31 @@ impl crate::vk::Gpu {
 
     fn translate_runtime(&self, o: &ObjectShader, key: u64, index: u32, addr: u32) -> Result<Shader, String> {
         let cached = self.rt_dir.as_ref().map(|d| (d.join(format!("{key:016x}.spv")), d.join(format!("{key:016x}.meta"))));
-        let from_disk = cached.as_ref().and_then(|(spv, meta)| Some((std::fs::read(spv).ok()?, std::fs::read_to_string(meta).ok()?)));
+        // Diagnostic: WN_RT_GLSL_DIR=<dir> retranslates and writes `<key>.glsl` (with the source instructions).
+        let glsl_dir = std::env::var_os("WN_RT_GLSL_DIR").map(std::path::PathBuf::from);
+        // Diagnostic: WN_RT_GLSL_OVERRIDE=<dir> compiles `<dir>/<key>.glsl`, when present, in place of the translation.
+        let over = std::env::var_os("WN_RT_GLSL_OVERRIDE")
+            .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join(format!("{key:016x}.glsl"))).ok());
+        if let Some(glsl) = over {
+            let words = xenos::spirv::glsl_to_spirv(&glsl, o.kind).map_err(|e| e.to_string())?;
+            let meta_text = {
+                let p = xenos::ucode::Program::decode(&o.ucode, o.kind).map_err(|e| e.to_string())?;
+                let ctab = xenos::ctab::Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() };
+                xenos::glsl::translate_parts(o.kind, &p, &ctab, &o.literals, &o.info).map_err(|e| e.to_string())?.meta
+            };
+            return self.shader_from_words(&words, &meta_text, index, addr);
+        }
+        let from_disk = cached.as_ref().filter(|_| glsl_dir.is_none()).and_then(|(spv, meta)| Some((std::fs::read(spv).ok()?, std::fs::read_to_string(meta).ok()?)));
         let (spv, meta_text) = match from_disk {
             Some(x) => x,
             None => {
                 let p = xenos::ucode::Program::decode(&o.ucode, o.kind).map_err(|e| e.to_string())?;
                 let ctab = xenos::ctab::Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() };
                 let t = xenos::glsl::translate_parts(o.kind, &p, &ctab, &o.literals, &o.info).map_err(|e| e.to_string())?;
+                if let Some(d) = &glsl_dir {
+                    let _ = std::fs::create_dir_all(d);
+                    let _ = std::fs::write(d.join(format!("{key:016x}.glsl")), &t.glsl);
+                }
                 let words = xenos::spirv::glsl_to_spirv(&t.glsl, o.kind).map_err(|e| e.to_string())?;
                 let spv = xenos::spirv::spirv_bytes(&words);
                 if let Some((spv_path, meta_path)) = &cached {
@@ -263,11 +281,15 @@ impl crate::vk::Gpu {
             return Err(format!("cached SPIR-V of {} bytes", spv.len()));
         }
         let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        let meta = Meta::parse(&meta_text)?;
+        self.shader_from_words(&words, &meta_text, index, addr)
+    }
+
+    fn shader_from_words(&self, words: &[u32], meta_text: &str, index: u32, addr: u32) -> Result<Shader, String> {
+        let meta = Meta::parse(meta_text)?;
         // SAFETY: valid device and SPIR-V words.
-        let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
+        let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
             .map_err(|e| format!("vkCreateShaderModule {e:?}"))?;
-        Ok(Shader { index, address: addr, module, meta, writes_depth: spv_writes_depth(&words) })
+        Ok(Shader { index, address: addr, module, meta, writes_depth: spv_writes_depth(words) })
     }
 }
 

@@ -522,7 +522,13 @@ impl Gpu {
             // Debug: WN_DUMP_OBJS=0x1032f2c0,... (or `float`, `all`) also writes those images (`obj-<addr>-<frame>.png`).
             if let Ok(v) = std::env::var("WN_DUMP_OBJS") {
                 // `all`: every single-sample 8-bit RGBA image of at least 160 pixels wide.
-                let v = if v == "float" {
+                let v = if v == "both" {
+                    // `both`: the `float` and the `all` sets together.
+                    let mut ks: Vec<u32> = self.images.iter().filter(|(_, i)| i.samples == 1 && i.width >= 40 && matches!(i.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32_SFLOAT)
+                        || i.samples == 1 && i.width >= 160 && matches!(i.format, vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32)).map(|(k, _)| *k).collect();
+                    ks.sort_unstable();
+                    ks.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",")
+                } else if v == "float" {
                     // Every single-sample float image: the statistics of the raw values are logged.
                     let mut ks: Vec<u32> = self.images.iter().filter(|(_, i)| i.samples == 1 && i.width >= 40 && matches!(i.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32_SFLOAT)).map(|(k, _)| *k).collect();
                     ks.sort_unstable();
