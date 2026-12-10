@@ -27,6 +27,8 @@ const RESOLVE_TMP: u32 = 0xFFFF_0005;
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
 const UBO_SIZE: usize = 4096;
+/// Boolean constants (8 words) and loop constants (32 words) of both stages.
+const BOOL_LOOP_SIZE: usize = 160;
 
 fn vkerr(e: vk::Result) -> String {
     format!("{e:?}")
@@ -217,6 +219,8 @@ impl Renderer {
             let mut b = vec![
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                // boolean and loop constants of both stages (`xenos::glsl::BOOL_LOOP_BINDING`)
+                vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS),
             ];
             for i in 0..16 {
                 b.push(vk::DescriptorSetLayoutBinding::default().binding(16 + i).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS));
@@ -226,7 +230,7 @@ impl Renderer {
             let layouts = [set_layout];
             let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(vkerr)?;
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 2 * MAX_SETS },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 3 * MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 16 * MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 16 * MAX_SETS },
             ];
@@ -1509,6 +1513,15 @@ impl Gpu {
         let ps_off = self.ring_alloc(UBO_SIZE, 256)?;
         swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + t::DEV_PS_CONSTANTS, UBO_SIZE), 2);
 
+        // Boolean and loop constants: the device's register shadows of 0x4900.. (8 words) and 0x4908.. (32 words).
+        let bl_off = self.ring_alloc(BOOL_LOOP_SIZE, 256)?;
+        swap_copy(self.ring_slice(bl_off, BOOL_LOOP_SIZE), guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE), 2);
+
+        if crate::native::log_frame() && std::env::var_os("WN_BL_LOG").is_some() {
+            let w: Vec<String> = guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE).as_chunks::<4>().0.iter().map(|c| format!("{:x}", u32::from_be_bytes(*c))).collect();
+            eprintln!("[gpu]    bool/loop constants: {}", w.join(" "));
+        }
+
         lap.lap(3);
         // Textures: prepare every sampled image (uploads and layout changes happen outside rendering).
         self.dummy()?;
@@ -1628,6 +1641,7 @@ impl Gpu {
         let bi = [
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
+            vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: BOOL_LOOP_SIZE as u64 },
         ];
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = bound
             .iter()
@@ -1637,6 +1651,7 @@ impl Gpu {
         let mut w = vec![
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[0..1]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[1..2]),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[2..3]),
         ];
         for (k, b) in bound.iter().enumerate() {
             w.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(16 + b.slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii[k]));
@@ -1690,7 +1705,7 @@ impl Gpu {
                     d.cmd_set_stencil_write_mask(self.cmd, face, w);
                 }
             }
-            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.r.pipe_layout, 0, &[set], &[vs_off as u32, ps_off as u32]);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.r.pipe_layout, 0, &[set], &[vs_off as u32, ps_off as u32, bl_off as u32]);
             for &(s, _) in &bindings {
                 d.cmd_bind_vertex_buffers(self.cmd, s, &[self.r.ring], &[stream_off[&s].0 as u64]);
             }

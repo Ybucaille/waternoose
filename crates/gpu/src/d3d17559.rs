@@ -56,6 +56,11 @@ pub const FETCH_CONSTANT_SIZE: u32 = 24;
 pub const DEV_VS_CONSTANTS: u32 = 0x780;
 /// Pixel shader float constants, 256 big-endian float4.
 pub const DEV_PS_CONSTANTS: u32 = 0x1780;
+/// Boolean constants (`SetVertexShaderConstantB` 0x8365E010 sets bit `i % 32` of the word `i / 32` at
+/// `dev + 0x2780`, the pixel one `SetPixelShaderConstantB` 0x8365E070 at `dev + 0x2790`: registers 0x4900-0x4907,
+/// 128 per stage, the microcode indexes the 256 together: pixel shaders use 128-255) followed by the loop constants (registers 0x4908-0x4927, 16 per stage: vertex ids 0-15 at `dev + 0x27A0`,
+/// pixel ids 16-31 at `dev + 0x27E0`). `SetVertexShader` copies the shader object's own defaults (compiled loops) there.
+pub const DEV_BOOL_CONSTANTS: u32 = 0x2780;
 
 // Device structure: Xenos register shadows (all 32-bit; D3D also writes them to the ring as PM4, which
 // the native side does not need). Found in the guest code of `SetViewport` 0x980245B0, `SetScissorRect`

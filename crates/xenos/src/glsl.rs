@@ -24,6 +24,11 @@ pub const SAMPLER_BINDING_BASE: u32 = 32;
 pub const VS_CONSTANTS_BINDING: u32 = 0;
 /// Binding of the float constants uniform block of pixel shaders.
 pub const PS_CONSTANTS_BINDING: u32 = 1;
+/// Binding of the boolean and loop constants block, shared by both stages: 10 `uvec4` (40 words) copied from the
+/// device's register shadows 0x4900.. and 0x4908... Words 0-7: booleans (bit `i % 32` of word `i / 32`), 8-39: loop
+/// constants (count bits 0-7, start 8-15, signed step 16-23). The indices of the microcode address the whole
+/// array: a vertex shader uses booleans 0-127 and loops 0-15, a pixel shader 128-255 and 16-31.
+pub const BOOL_LOOP_BINDING: u32 = 2;
 
 /// The result of translating one shader.
 #[derive(Clone, Debug)]
@@ -94,6 +99,11 @@ struct Gen<'a> {
     last_full_fetch: Option<u32>,
     last_full_stride: u32,
     point_size_written: bool,
+    /// Boolean and loop constants read (indices, per stage).
+    bool_consts: BTreeSet<u32>,
+    loop_consts: BTreeSet<u32>,
+    /// A register is addressed relative to `aL`: registers live in an array.
+    rel_regs: bool,
 }
 
 fn comp_ch(k: usize) -> char {
@@ -162,7 +172,30 @@ impl<'a> Gen<'a> {
             last_full_fetch: None,
             last_full_stride: 0,
             point_size_written: false,
+            bool_consts: BTreeSet::new(),
+            loop_consts: BTreeSet::new(),
+            rel_regs: false,
         }
+    }
+
+    /// A GLSL `bool` expression reading boolean constant `index`.
+    fn bool_const(&mut self, index: u32) -> Result<String> {
+        if index >= 256 {
+            return unsupported("boolean constant index above 255");
+        }
+        self.bool_consts.insert(index);
+        let w = index >> 5;
+        Ok(format!("((bl[{}].{} >> {}u) & 1u) != 0u", w >> 2, comp_ch((w & 3) as usize), index & 31))
+    }
+
+    /// A GLSL `uint` expression reading loop constant `id`.
+    fn loop_const(&mut self, id: u32) -> Result<String> {
+        if id >= 32 {
+            return unsupported("loop constant index above 31");
+        }
+        self.loop_consts.insert(id);
+        let w = 8 + id;
+        Ok(format!("bl[{}].{}", w >> 2, comp_ch((w & 3) as usize)))
     }
 
     fn literal_count(&self) -> u32 {
@@ -190,6 +223,14 @@ impl<'a> Gen<'a> {
             // Skinning matrices and the like: `c[index + a0]`, a0 set by `maxas`.
             self.float_consts.insert(o.index);
             return Ok(format!("fc[clamp({} + a0, 0, 255)]", o.index));
+        }
+        if o.mode == IndexMode::Loop && o.file == SrcFile::Constant {
+            self.float_consts.insert(o.index);
+            return Ok(format!("fc[clamp({} + aL, 0, 255)]", o.index));
+        }
+        if o.mode == IndexMode::Loop && o.file == SrcFile::Register {
+            self.rel_regs = true;
+            return Ok(format!("r[clamp({} + aL, 0, 127)]", o.index));
         }
         if o.mode != IndexMode::Absolute {
             return unsupported(format!(
@@ -240,6 +281,8 @@ impl<'a> Gen<'a> {
             }
         }
         let jumps = !targets.is_empty();
+        // Open loops: (control-flow index of the `loop`, loop id, index the skip jumps to).
+        let mut loops: Vec<(usize, u32)> = Vec::new();
         for (i, c) in p.cf.iter().enumerate() {
             if targets.contains(&i) {
                 self.line(format!("if (jmp == {i}) jmp = 0;"));
@@ -250,9 +293,32 @@ impl<'a> Gen<'a> {
                     let when = match cond {
                         JumpCond::Always => "true".to_string(),
                         JumpCond::Predicate { condition } => (if condition { "p0" } else { "!p0" }).to_string(),
-                        JumpCond::Bool { .. } => return unsupported("conditional jump on a boolean constant"),
+                        JumpCond::Bool { index, condition } => {
+                            let b = self.bool_const(index)?;
+                            if condition { format!("({b})") } else { format!("!({b})") }
+                        }
                     };
                     self.line(format!("if (jmp == 0 && {when}) jmp = {address};"));
+                }
+                CfOp::LoopStart { address, loop_id, .. } => {
+                    // The loop runs `count` times, `aL` going from `start` by `step`; `address` is where it
+                    // jumps when the count is 0, i.e. just past the matching `endloop`.
+                    let lv = self.loop_const(loop_id)?;
+                    let depth = loops.len();
+                    loops.push((i, address));
+                    let count = if jumps { format!("(jmp == 0 ? int({lv} & 255u) : 0)") } else { format!("int({lv} & 255u)") };
+                    self.line(format!("for (int lc{depth} = {count}, aL{depth} = int(({lv} >> 8) & 255u), ls{depth} = (int({lv} >> 16) << 24) >> 24; lc{depth} > 0; lc{depth}--, aL{depth} += ls{depth}) {{"));
+                    self.line(format!("int aL = aL{depth};"));
+                }
+                CfOp::LoopEnd { loop_id, predicated_break, condition, .. } => {
+                    let Some((start, _)) = loops.pop() else { return unsupported("endloop without loop") };
+                    if !matches!(p.cf[start].op, CfOp::LoopStart { loop_id: l, .. } if l == loop_id) {
+                        return unsupported("mismatched loop and endloop");
+                    }
+                    if predicated_break {
+                        self.line(format!("if ({}p0) break;", if condition { "" } else { "!" }));
+                    }
+                    self.line("}");
                 }
                 CfOp::Exec(e) => {
                     let mut guards = Vec::new();
@@ -262,7 +328,10 @@ impl<'a> Gen<'a> {
                     match e.cond {
                         ExecCond::Always => {}
                         ExecCond::Predicate { condition } => guards.push((if condition { "p0" } else { "!p0" }).to_string()),
-                        ExecCond::Bool { .. } => return unsupported(format!("conditional exec ({})", c.kind_name())),
+                        ExecCond::Bool { index, condition } => {
+                            let b = self.bool_const(index)?;
+                            guards.push(if condition { format!("({b})") } else { format!("!({b})") });
+                        }
                     }
                     let open = !guards.is_empty();
                     if open {
@@ -273,18 +342,21 @@ impl<'a> Gen<'a> {
                         let Some(Some(ins)) = p.instrs.get(a) else { return err(format!("cf {i}: no instruction at {a}")) };
                         self.instruction(a, ins)?;
                     }
-                    if e.end && jumps {
+                    if e.end && (jumps || !loops.is_empty()) {
                         self.line("return;");
                     }
                     if open {
                         self.line("}");
                     }
-                    if e.end && !jumps && !open {
+                    if e.end && !jumps && !open && loops.is_empty() {
                         break;
                     }
                 }
                 _ => return unsupported(format!("control flow {}", c.kind_name())),
             }
+        }
+        if !loops.is_empty() {
+            return unsupported("loop without endloop");
         }
         Ok(())
     }
@@ -607,6 +679,10 @@ impl<'a> Gen<'a> {
 
     /// The assignable GLSL lvalue of a destination, for the components `mask`.
     fn target(&mut self, r: &AluResult, mask: u8) -> Result<String> {
+        if r.mode == IndexMode::Loop && r.target == Target::Register {
+            self.rel_regs = true;
+            return Ok(format!("r[clamp({} + aL, 0, 127)]", r.index));
+        }
         if r.mode != IndexMode::Absolute {
             return unsupported("relative register destination");
         }
@@ -714,6 +790,9 @@ impl<'a> Gen<'a> {
             let b = if ps { PS_CONSTANTS_BINDING } else { VS_CONSTANTS_BINDING };
             let _ = writeln!(s, "layout(set = 0, binding = {b}, std140) uniform FloatConstants {{ vec4 fc[256]; }};");
         }
+        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() {
+            let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[10]; }};");
+        }
         for &n in &self.literal_consts {
             let i = (n - (256 - self.literal_count())) as usize * 4;
             let v: Vec<String> = self.literals[i..i + 4].iter().map(|&w| float_lit(f32::from_bits(w))).collect();
@@ -763,7 +842,17 @@ impl<'a> Gen<'a> {
             s.push('\n');
         }
         s.push_str("void main() {\n");
-        for i in 0..reg_count {
+        if self.rel_regs {
+            // Registers addressed with `aL` need an array; the plain names alias its elements.
+            let _ = writeln!(s, "    vec4 r[128];\n    for (int k = 0; k < 128; k++) r[k] = vec4(0.0);");
+            for i in 0..reg_count {
+                let _ = writeln!(s, "#define r{i} r[{i}]");
+                if interp_in.contains(&i) {
+                    let _ = writeln!(s, "    r[{i}] = ps_in{i};");
+                }
+            }
+        }
+        for i in (0..reg_count).filter(|_| !self.rel_regs) {
             if interp_in.contains(&i) {
                 let _ = writeln!(s, "    vec4 r{i} = ps_in{i};");
             } else {
@@ -773,7 +862,7 @@ impl<'a> Gen<'a> {
         if !ps {
             s.push_str("    r0.x = float(gl_VertexIndex);\n");
         }
-        s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n    int a0 = 0;\n");
+        s.push_str("    float ps = 0.0;\n    bool p0 = false;\n    int jmp = 0;\n    int a0 = 0;\n    int aL = 0;\n");
         if self.position_written {
             s.push_str("    gl_Position = vec4(0.0);\n");
         }
@@ -806,8 +895,9 @@ impl<'a> Gen<'a> {
         for &n in &self.literal_consts {
             let _ = writeln!(m, "literal_constant c{n}");
         }
-        let _ = writeln!(m, "bool_constants none");
-        let _ = writeln!(m, "loop_constants none");
+        let list = |set: &BTreeSet<u32>| if set.is_empty() { "none".to_string() } else { set.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",") };
+        let _ = writeln!(m, "bool_constants {}", list(&self.bool_consts));
+        let _ = writeln!(m, "loop_constants {}", list(&self.loop_consts));
         let patches = self.fetch_patches(info);
         for (a, patch) in self.attrs.iter().zip(&patches) {
             let _ = write!(
@@ -899,11 +989,117 @@ mod tests {
         Program::decode(&words, kind).unwrap()
     }
 
+    /// A program from control-flow instructions `(d0, d1)` (padded to whole triplets) followed by the instructions
+    /// of its exec clauses, which must start at address `ceil(cfs / 2)`.
+    fn cf_program(kind: ShaderKind, cfs: &[(u32, u32)], alus: &[[u32; 3]]) -> Program {
+        let mut cfs = cfs.to_vec();
+        if cfs.len() % 2 == 1 {
+            cfs.push((0, 0));
+        }
+        let mut words = Vec::new();
+        for pair in cfs.chunks(2) {
+            let ((a0, a1), (b0, b1)) = (pair[0], pair[1]);
+            words.extend_from_slice(&[a0, a1 & 0xffff | b0 << 16, b0 >> 16 | b1 << 16]);
+        }
+        for a in alus {
+            words.extend_from_slice(a);
+        }
+        Program::decode(&words, kind).unwrap()
+    }
+
+    const ADD: u32 = 0;
+    const CF_EXEC: u32 = 1 << 12;
+    const CF_EXEC_END: u32 = 2 << 12;
+    const CF_CEXEC: u32 = 3 << 12;
+    const CF_LOOP: u32 = 7 << 12;
+    const CF_ENDLOOP: u32 = 8 << 12;
+    const CF_JUMP: u32 = 11 << 12;
+
     const NOP_SCALAR: u32 = 50; // retain_prev
     const NOP_VECTOR: u32 = 2; // max
 
     fn translate_alus(kind: ShaderKind, alus: &[[u32; 3]], lits: &[u32]) -> Result<Translation> {
         translate_parts(kind, &program(kind, alus), &ctab(), lits, &[])
+    }
+
+    /// `r1.xyz = r1 + fc[3 + aL]` as a loop body.
+    fn add_indexed_alu() -> [u32; 3] {
+        let mut w = alu_words(ADD, NOP_SCALAR, false, 1, 0b0111, 0, 0, [&src(false, 3), &src(true, 1), &src(true, 0)]);
+        w[1] |= 1 << 31; // source 0 is addressed; bit 29 clear: with aL
+        w
+    }
+
+    #[test]
+    fn loop_runs_the_loop_constant_and_indexes_with_al() {
+        // 0: loop i2 (skip to 3)   1: exec 1 instr at 2   2: endloop i2 (body at 1)   3: exece (no instruction)
+        // cf 0: loop id 2, skip to 3; cf 1: exec, 1 instruction at address 2; cf 2: endloop id 2; cf 3: exece
+        let cfs = [(3 | 2 << 16, CF_LOOP), (2 | 1 << 12, CF_EXEC), (1 | 2 << 16, CF_ENDLOOP), (2, CF_EXEC_END)];
+        let p = cf_program(ShaderKind::Vertex, &cfs, &[add_indexed_alu()]);
+        let t = translate_parts(ShaderKind::Vertex, &p, &ctab(), &[], &[]).unwrap();
+        // loop constants start at word 8: loop 2 is word 10, in bl[2].z
+        assert!(t.glsl.contains("lc0 = int(bl[2].z & 255u)"), "{}", t.glsl);
+        assert!(t.glsl.contains("aL0 = int((bl[2].z >> 8) & 255u)"), "{}", t.glsl);
+        assert!(t.glsl.contains("ls0 = (int(bl[2].z >> 16) << 24) >> 24"), "{}", t.glsl);
+        assert!(t.glsl.contains("int aL = aL0;"), "{}", t.glsl);
+        assert!(t.glsl.contains("fc[clamp(3 + aL, 0, 255)]"), "{}", t.glsl);
+        assert!(t.glsl.contains("uniform BoolLoopConstants { uvec4 bl[10]; }"));
+        assert!(t.meta.contains("loop_constants 2\n") && t.meta.contains("bool_constants none"), "{}", t.meta);
+    }
+
+    #[test]
+    fn pixel_loops_use_the_upper_indices_and_predicated_break_ends_the_body() {
+        let cfs = [(3 | 17 << 16, CF_LOOP), (2 | 1 << 12, CF_EXEC), (1 | 17 << 16 | 1 << 21, CF_ENDLOOP | 1 << 10), (2, CF_EXEC_END)];
+        let p = cf_program(ShaderKind::Pixel, &cfs, &[add_indexed_alu()]);
+        let t = translate_parts(ShaderKind::Pixel, &p, &ctab(), &[], &[]).unwrap();
+        // pixel loop 17 is word 25, in bl[6].y
+        assert!(t.glsl.contains("lc0 = int(bl[6].y & 255u)"), "{}", t.glsl);
+        assert!(t.glsl.contains("if (p0) break;"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn nested_loops_keep_their_own_counters_and_al() {
+        let cfs = [
+            (5, CF_LOOP),
+            (4 | 1 << 16, CF_LOOP),
+            (3 | 2 << 12, CF_EXEC),
+            (2 | 1 << 16, CF_ENDLOOP),
+            (1, CF_ENDLOOP),
+            (3, CF_EXEC_END),
+        ];
+        let p = cf_program(ShaderKind::Vertex, &cfs, &[add_indexed_alu(), add_indexed_alu()]);
+        let t = translate_parts(ShaderKind::Vertex, &p, &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("lc0 =") && t.glsl.contains("lc1 =") && t.glsl.contains("int aL = aL1;"), "{}", t.glsl);
+        assert_eq!(t.glsl.matches("break;").count(), 0);
+        assert!(t.meta.contains("loop_constants 0,1"), "{}", t.meta);
+    }
+
+    #[test]
+    fn unbalanced_loops_are_rejected() {
+        let cfs = [(1, CF_LOOP), (1, CF_EXEC_END)];
+        let p = cf_program(ShaderKind::Vertex, &cfs, &[]);
+        assert!(translate_parts(ShaderKind::Vertex, &p, &ctab(), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn register_addressed_by_al_uses_a_register_array() {
+        let w = alu_words(ADD, NOP_SCALAR, false, 1, 0b0111, 0, 0, [&src(true, 0x40 | 2), &src(true, 1), &src(true, 0)]);
+        let cfs = [(3, CF_LOOP), (2 | 1 << 12, CF_EXEC), (1, CF_ENDLOOP), (2, CF_EXEC_END)];
+        let p = cf_program(ShaderKind::Vertex, &cfs, &[w]);
+        let t = translate_parts(ShaderKind::Vertex, &p, &ctab(), &[], &[]).unwrap();
+        assert!(t.glsl.contains("r[clamp(2 + aL, 0, 127)]") && t.glsl.contains("vec4 r[128];") && t.glsl.contains("#define r1 r[1]"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn conditional_exec_and_jump_on_boolean_constants() {
+        // 0: cexec b165 (true) 1 instr at 2   1: jump if !b131 to 3   2: (exec at 2 reused)  3: exece
+        let alu = alu_words(ADD, NOP_SCALAR, false, 1, 0b0111, 0, 0, [&src(true, 0), &src(true, 1), &src(true, 0)]);
+        let cfs = [(2 | 1 << 12, CF_CEXEC | 165 << 2 | 1 << 10), (3, CF_JUMP | 131 << 2), (2 | 1 << 12, CF_EXEC), (2, CF_EXEC_END)];
+        let p = cf_program(ShaderKind::Pixel, &cfs, &[alu]);
+        let t = translate_parts(ShaderKind::Pixel, &p, &ctab(), &[], &[]).unwrap();
+        // b165 is word 5 (bl[1].y) bit 5, b131 is word 4 (bl[1].x) bit 3
+        assert!(t.glsl.contains("((bl[1].y >> 5u) & 1u) != 0u"), "{}", t.glsl);
+        assert!(t.glsl.contains("jmp = 3;") && t.glsl.contains("!(((bl[1].x >> 3u) & 1u) != 0u)"), "{}", t.glsl);
+        assert!(t.meta.contains("bool_constants 131,165"), "{}", t.meta);
     }
 
     #[test]
