@@ -128,11 +128,11 @@ pub struct Renderer {
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
     pub(crate) resolved_base: HashMap<u32, u32>,
-    /// (width, height, samples) -> colour surface drawn into last, and the surfaces ever drawn into. The console's
+    /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
     pub(crate) edram_writer: HashMap<(u32, u32, u32), u32>,
-    pub(crate) drawn: std::collections::HashSet<u32>,
+    pub(crate) drawn: HashMap<u32, u64>,
     active: Option<Active>,
     tiling: Option<Tiling>,
     /// `WN_GPU_PROF=1`: GPU timestamps around every render pass and draw.
@@ -676,7 +676,7 @@ impl Gpu {
             if k < 0xFFFF_0000 {
                 let i = &self.images[&k];
                 self.r.edram_writer.insert((i.width, i.height, i.samples), k);
-                self.r.drawn.insert(k);
+                self.r.drawn.insert(k, crate::native::frame());
             }
         }
         let (cw, ch) = {
@@ -875,9 +875,13 @@ impl Gpu {
             return Err(format!("resolve of render target {idx}, only {} bound", c.n));
         }
         let mut from = c.k[idx];
-        if from < 0xFFFF_0000 && !self.r.drawn.contains(&from) {
+        if crate::native::log_frame() && from < 0xFFFF_0000 {
+            let i = &self.images[&from];
+            eprintln!("[gpu]    resolve source {from:#x} {}x{} drawn {} edram writer {:?}", i.width, i.height, self.r.drawn.get(&from) == Some(&crate::native::frame()), self.r.edram_writer.get(&(i.width, i.height, i.samples)));
+        }
+        if from < 0xFFFF_0000 && self.r.drawn.get(&from) != Some(&crate::native::frame()) {
             // EDRAM aliasing: Far Cry 3 resolves its HDR scene through a second surface object of the same size
-            // (a different colour format) which it never draws to.
+            // (a different colour format) which it never draws to (it may have been drawn to in an earlier frame).
             let i = &self.images[&from];
             if let Some(&w) = self.r.edram_writer.get(&(i.width, i.height, i.samples)) {
                 if self.images.contains_key(&w) {
