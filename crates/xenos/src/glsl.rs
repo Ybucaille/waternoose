@@ -374,7 +374,7 @@ impl<'a> Gen<'a> {
         if t.op == TexOp::Weights {
             // The bilinear filter weights of the coordinate: the fraction of its position between texel centres.
             self.open_block(t.predicated, t.pred_condition);
-            self.line(format!("  vec4 tx = vec4(0.0);"));
+            self.line("  vec4 tx = vec4(0.0);");
             self.line(format!("  tx.{} = fract({coord} * {size} - 0.5);", &"xyz"[..n]));
             self.fetch_store(t.dest, t.dest_rel, &t.dest_swizzle, "tx", "  ")?;
             self.line("}");
