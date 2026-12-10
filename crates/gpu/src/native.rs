@@ -578,11 +578,18 @@ pub fn resolve(c: &mut PPCContext) {
     log_consumer("Resolve", c);
     let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
     let rect = read_rects(1, u(c.r[5])).first().copied();
+    // pDestPoint (two big-endian words, x then y): where the source rectangle lands in the texture; null = origin.
+    let at = match u(c.r[7]) {
+        0 => (0, 0),
+        p => (mem::r32(p), mem::r32(p + 4)),
+    };
     sync_surfaces(device());
     with_gpu("Resolve", |g, st| {
-        g.resolve(st, flags, dest, rect)?;
-        // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL (unused by the animation, flags are 0).
-        if flags & 0x300 != 0 {
+        g.resolve(st, flags, dest, rect, at)?;
+        // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL. During predicted tiling the tile loop is replayed by D3D
+        // on the console; here the scene is drawn once into the whole tile buffer, so a per-tile clear would wipe
+        // the tiles still to be resolved.
+        if flags & 0x300 != 0 && !g.tiling() {
             g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z, 0)?;
         }
         Ok(())

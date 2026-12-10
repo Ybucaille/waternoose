@@ -841,13 +841,18 @@ impl Gpu {
             // no tiling in progress, or nothing to resolve to (the frame is presented from the tiles)
             return Ok(());
         }
-        self.copy_to_texture(TILE_COLOUR, dest, None)
+        self.copy_to_texture(TILE_COLOUR, dest, None, (0, 0))
+    }
+
+    /// Whether a `BeginTiling` is in progress.
+    pub fn tiling(&self) -> bool {
+        self.r.tiling.is_some()
     }
 
     /// `Resolve(flags)`: a colour surface (`D3DRESOLVE_RENDERTARGET0..3` = index 0..3 in the low two bits), or the
     /// depth surface when `D3DRESOLVE_DEPTHSTENCIL` (4) is set, from the source rectangle (or the destination's
     /// extent) into `dest`, converting formats when they differ.
-    pub fn resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>) -> Result<(), String> {
+    pub fn resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
         self.ensure_recording()?;
         self.end_rendering();
         if dest == 0 {
@@ -856,13 +861,13 @@ impl Gpu {
         if flags & 0x4 != 0 {
             if self.r.tiling.is_some() {
                 self.target_keys(st)?;
-                return self.resolve_depth(TILE_DEPTH, dest, src);
+                return self.resolve_depth(TILE_DEPTH, dest, src, at);
             }
             if st.depth == 0 {
                 return Err("depth resolve without a depth surface".into());
             }
             self.surface_image(st.depth, true)?;
-            return self.resolve_depth(st.depth, dest, src);
+            return self.resolve_depth(st.depth, dest, src, at);
         }
         let (c, _) = self.target_keys(st)?;
         let idx = (flags & 3) as usize;
@@ -880,11 +885,11 @@ impl Gpu {
                 }
             }
         }
-        self.copy_to_texture(from, dest, src)
+        self.copy_to_texture(from, dest, src, at)
     }
 
     /// Depth read-back: the depth aspect copied through the ring into a texture of 32-bit floats.
-    fn resolve_depth(&mut self, depth: u32, dest: u32, rect: Option<Rect>) -> Result<(), String> {
+    fn resolve_depth(&mut self, depth: u32, dest: u32, rect: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
         self.texture_image(dest)?;
         let (dw, dh, dfmt) = {
             let d = &self.images[&dest];
@@ -897,7 +902,7 @@ impl Gpu {
         if dfmt != vk::Format::R32_SFLOAT || sfmt != vk::Format::D32_SFLOAT_S8_UINT || samples > 1 {
             return Err(format!("depth resolve {depth:#x} {sfmt:?} x{samples} into {dest:#x} {dfmt:?} not handled"));
         }
-        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh));
+        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh), at);
         if w == 0 || h == 0 {
             return Ok(());
         }
@@ -913,6 +918,7 @@ impl Gpu {
         let up = vk::BufferImageCopy::default()
             .buffer_offset(off as u64)
             .image_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .image_offset(vk::Offset3D { x: at.0 as i32, y: at.1 as i32, z: 0 })
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
         let dimg = self.images[&dest].image;
         let ring = self.r.ring;
@@ -927,7 +933,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn copy_to_texture(&mut self, src_key: u32, dest: u32, rect: Option<Rect>) -> Result<(), String> {
+    fn copy_to_texture(&mut self, src_key: u32, dest: u32, rect: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
         self.texture_image(dest)?;
         let (dw, dh, dfmt) = {
             let d = &self.images[&dest];
@@ -937,12 +943,12 @@ impl Gpu {
             let s = &self.images[&src_key];
             (s.width, s.height, s.format, s.image)
         };
-        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh));
+        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh), at);
         if w == 0 || h == 0 {
             return Ok(());
         }
         if sfmt != dfmt {
-            return self.blit_to_texture(src_key, dest, (l, tp, w, h));
+            return self.blit_to_texture(src_key, dest, (l, tp, w, h), at);
         }
         self.transition(src_key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -951,7 +957,7 @@ impl Gpu {
             src_subresource: layers,
             src_offset: vk::Offset3D { x: l as i32, y: tp as i32, z: 0 },
             dst_subresource: layers,
-            dst_offset: vk::Offset3D::default(),
+            dst_offset: vk::Offset3D { x: at.0 as i32, y: at.1 as i32, z: 0 },
             extent: vk::Extent3D { width: w, height: h, depth: 1 },
         };
         let dimg = self.images[&dest].image;
@@ -971,7 +977,7 @@ impl Gpu {
 
     /// Resolve with a conversion (`sfmt` differs from the texture's): a nearest-neighbour blit, after a
     /// multisample resolve into a single-sample copy when needed.
-    fn blit_to_texture(&mut self, src_key: u32, dest: u32, (l, tp, w, h): (u32, u32, u32, u32)) -> Result<(), String> {
+    fn blit_to_texture(&mut self, src_key: u32, dest: u32, (l, tp, w, h): (u32, u32, u32, u32), (dx, dy): (u32, u32)) -> Result<(), String> {
         let (sfmt, dfmt, samples, (sw, sh)) = {
             let (s, d) = (&self.images[&src_key], &self.images[&dest]);
             (s.format, d.format, s.samples, (s.width, s.height))
@@ -1003,7 +1009,7 @@ impl Gpu {
             src_subresource: layers,
             src_offsets: [vk::Offset3D { x: l as i32, y: tp as i32, z: 0 }, off(l + w, tp + h)],
             dst_subresource: layers,
-            dst_offsets: [vk::Offset3D::default(), off(w, h)],
+            dst_offsets: [vk::Offset3D { x: dx as i32, y: dy as i32, z: 0 }, off(dx + w, dy + h)],
         };
         // SAFETY: recording outside a rendering instance, layouts set above.
         unsafe {
@@ -1812,7 +1818,8 @@ fn f32_to_half(v: f32) -> u16 {
 }
 
 /// Source rectangle of a Resolve (or the destination's extent) clipped to both images: left, top, width, height.
-fn clip_rect(rect: Option<Rect>, (sw, sh): (u32, u32), (dw, dh): (u32, u32)) -> (u32, u32, u32, u32) {
+fn clip_rect(rect: Option<Rect>, (sw, sh): (u32, u32), (dw, dh): (u32, u32), (dx, dy): (u32, u32)) -> (u32, u32, u32, u32) {
+    let (dw, dh) = (dw.saturating_sub(dx), dh.saturating_sub(dy));
     let (l, tp, w, h) = match rect {
         Some((l, tp, r, b)) => (l.max(0) as u32, tp.max(0) as u32, (r - l).max(0) as u32, (b - tp).max(0) as u32),
         None => (0, 0, dw, dh),
@@ -1826,10 +1833,12 @@ mod clip_tests {
 
     #[test]
     fn clipping() {
-        assert_eq!(clip_rect(None, (640, 352), (320, 176)), (0, 0, 320, 176));
-        assert_eq!(clip_rect(Some((600, 300, 700, 400)), (640, 352), (320, 176)), (600, 300, 40, 52));
-        assert_eq!(clip_rect(Some((-5, 0, 10, 10)), (640, 352), (320, 176)), (0, 0, 15, 10));
-        assert_eq!(clip_rect(Some((700, 0, 800, 10)), (640, 352), (640, 352)).2, 0);
+        assert_eq!(clip_rect(None, (640, 352), (320, 176), (0, 0)), (0, 0, 320, 176));
+        assert_eq!(clip_rect(Some((600, 300, 700, 400)), (640, 352), (320, 176), (0, 0)), (600, 300, 40, 52));
+        assert_eq!(clip_rect(Some((-5, 0, 10, 10)), (640, 352), (320, 176), (0, 0)), (0, 0, 15, 10));
+        assert_eq!(clip_rect(Some((700, 0, 800, 10)), (640, 352), (640, 352), (0, 0)).2, 0);
+        assert_eq!(clip_rect(Some((864, 0, 1280, 704)), (1280, 720), (1280, 704), (864, 0)), (864, 0, 416, 704));
+        assert_eq!(clip_rect(None, (640, 352), (320, 176), (300, 0)), (0, 0, 20, 176));
     }
 }
 
