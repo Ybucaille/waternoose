@@ -1596,11 +1596,37 @@ impl Gpu {
                 continue;
             }
             let fc = decode::read_fetch_constant(dev, slot);
-            if std::env::var_os("WN_TEX_LOG").is_some() {
+            // The texture object's header may be stale (a game reuses its header objects): when it and the device's fetch
+            // constant disagree and only the fetch constant has the dimension the shader samples, decode that instead
+            // (`WN_NO_FC_TEX=1` disables this).
+            let mut hdr_override: Option<decode::TextureFetch> = None;
+            if std::env::var_os("WN_NO_FC_TEX").is_none() && !self.images.get(&obj).is_some_and(|i| i.resolved) {
                 let h = decode::read_texture_header(obj);
-                eprintln!("[tex] slot {slot} obj {obj:#x} dim {} {}x{}x{} fmt {} tiled {} pitch {} base {:#x} mipbase {:#x} packed {} fcdim {} fcsize {}x{}x{}", h.dimension, h.width, h.height, h.depth, h.format, h.tiled, h.pitch, h.base, h.mip_base, h.packed_mips, fc.dimension, fc.width, fc.height, fc.depth);
+                let dim_of = |d: u32| if d == 3 { "Cube" } else if d == 2 { "D3" } else { "D2" };
+                let h_base = (h.base & 0x1FFF_FFFF).wrapping_add(0x1000);
+                let differs = fc.base != h_base || fc.dimension != h.dimension || (fc.width, fc.height, fc.depth, fc.format) != (h.width, h.height, h.depth, h.format);
+                if fc.kind == 2 && fc.base != 0 && differs && dim_of(fc.dimension) == s.dimension.as_str() && dim_of(h.dimension) != s.dimension.as_str() {
+                    let mut f = fc.clone();
+                    f.base = fc.base.wrapping_sub(0x1000) | 0xE000_0000;
+                    f.mip_base = if fc.mip_base != 0 { fc.mip_base.wrapping_sub(0x1000) | 0xE000_0000 } else { 0 };
+                    // Synthetic image key: a hash of what describes the image.
+                    let mut x: u32 = 0x811C_9DC5;
+                    for v in [f.base, f.width, f.height, f.depth, f.format, f.dimension, f.pitch, f.tiled as u32, f.packed_mips as u32] {
+                        x = (x ^ v).wrapping_mul(0x0100_0193);
+                    }
+                    crate::native::warn_once(&format!("a texture header ({}x{}x{} dim {}) does not match its fetch constant ({}x{}x{} dim {}): decoding the fetch constant", h.width, h.height, h.depth, h.dimension, f.width, f.height, f.depth, f.dimension));
+                    obj = 0xFD00_0000 | (x & 0x00FF_FFFF);
+                    hdr_override = Some(f);
+                }
             }
-            if let Err(e) = self.texture_image(obj) {
+            if crate::native::log_frame() && std::env::var_os("WN_TEX_LOG").is_some() {
+                let h = hdr_override.clone().unwrap_or_else(|| decode::read_texture_header(obj));
+                eprintln!("[tex] slot {slot} obj {obj:#x} dim {} {}x{}x{} fmt {} tiled {} pitch {} base {:#x} mipbase {:#x} packed {} fcdim {} fcsize {}x{}x{} fcbase {:#x} fcfmt {} want {}", h.dimension, h.width, h.height, h.depth, h.format, h.tiled, h.pitch, h.base, h.mip_base, h.packed_mips, fc.dimension, fc.width, fc.height, fc.depth, fc.base, fc.format, s.dimension);
+            }
+            if let Err(e) = match &hdr_override {
+                Some(f) => self.texture_image_from(obj, f),
+                None => self.texture_image(obj),
+            } {
                 crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
                 bound.push(dummy(self)?);
                 continue;
@@ -1619,7 +1645,7 @@ impl Gpu {
                 eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x} | device fc base {:#x} {}x{} fmt {} -> resolved by base {:?}", decode::read_texture_header(obj).base, fc.base, fc.width, fc.height, fc.format, self.r.resolved_base.get(&decode::read_texture_header(obj).base));
             }
             if !resolved {
-                let hdr = decode::read_texture_header(obj);
+                let hdr = hdr_override.clone().unwrap_or_else(|| decode::read_texture_header(obj));
                 if let Err(e) = self.upload_cpu_texture(obj, &hdr) {
                     crate::native::warn_once(&e);
                 }

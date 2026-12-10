@@ -170,6 +170,11 @@ impl Gpu {
     /// The image of the texture object at `obj` (header fetch constant `+28..+48`), created on first use.
     pub fn texture_image(&mut self, obj: u32) -> Result<&GpuImage, String> {
         let f: TextureFetch = decode::read_texture_header(obj);
+        self.texture_image_from(obj, &f)
+    }
+
+    /// Like [`Gpu::texture_image`], from fetch constant words `f` (image key `obj`).
+    pub fn texture_image_from(&mut self, obj: u32, f: &TextureFetch) -> Result<&GpuImage, String> {
         let fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
         match f.dimension {
             2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true, cube: false }),
