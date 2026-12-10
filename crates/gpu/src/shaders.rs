@@ -183,34 +183,48 @@ struct ObjectShader {
 }
 
 fn read_object(obj: u32) -> Option<ObjectShader> {
-    match read_words(obj, 1)?[0] {
+    match read_object_checked(obj) {
+        Ok(o) => Some(o),
+        Err(why) => {
+            crate::native::warn_once(&format!("read_object {obj:#x}: {why}"));
+            None
+        }
+    }
+}
+
+fn read_object_checked(obj: u32) -> Result<ObjectShader, String> {
+    let rd = |ea: u32, n: usize| read_words(ea, n).ok_or_else(|| format!("unmapped read of {n} words at {ea:#x}"));
+    match rd(obj, 1)?[0] {
         7 => {
-            let head = read_words(obj + 0x28, 9)?;
+            let head = rd(obj + 0x28, 9)?;
             let (magic, ucode_offset, info_off) = (head[0], head[1] as usize, head[6] as usize);
             if magic != xenos::container::MAGIC_PS || info_off + 8 > ucode_offset || ucode_offset > 0x400 {
-                return None;
+                return Err(format!("bad pixel header (magic/ucode_offset/info_off), words {head:08x?}"));
             }
-            let info = read_words(obj + 0x28 + info_off as u32, (ucode_offset - info_off) / 4)?;
+            let info = rd(obj + 0x28 + info_off as u32, (ucode_offset - info_off) / 4)?;
             let (lit, code) = (info[0] as usize, info[1] as usize);
             if code == 0 || code % 12 != 0 || lit % 16 != 0 || lit + code > 0x1_0000 {
-                return None;
+                return Err(format!("bad sizes lit={lit:#x} code={code:#x}, header {head:08x?}, info {info:08x?}"));
             }
-            let data = read_words(read_words(obj + 0x18, 1)?[0], (lit + code) / 4)?;
-            Some(ObjectShader { kind: xenos::ShaderKind::Pixel, info, literals: data[..lit / 4].to_vec(), ucode: data[lit / 4..].to_vec() })
+            let data = rd(rd(obj + 0x18, 1)?[0], (lit + code) / 4)?;
+            Ok(ObjectShader { kind: xenos::ShaderKind::Pixel, info, literals: data[..lit / 4].to_vec(), ucode: data[lit / 4..].to_vec() })
         }
         6 => {
-            let ptr = read_words(obj + 0x20, 1)?[0];
+            let ptr = rd(obj + 0x20, 1)?[0];
             // the code is as long as its control flow says; read the largest window that is mapped
-            let window = [0x1000usize, 0x800, 0x400, 0x200, 0x100, 0x80].into_iter().find_map(|n| read_words(ptr, n))?;
-            let (lit, n) = xenos::ucode::locate_vertex_microcode(&window)?;
-            Some(ObjectShader {
+            let window = [0x1000usize, 0x800, 0x400, 0x200, 0x100, 0x80]
+                .into_iter()
+                .find_map(|n| read_words(ptr, n))
+                .ok_or_else(|| format!("vertex code at {ptr:#x} unmapped"))?;
+            let (lit, n) = xenos::ucode::locate_vertex_microcode(&window).ok_or("vertex microcode not located")?;
+            Ok(ObjectShader {
                 kind: xenos::ShaderKind::Vertex,
                 info: vec![4 * lit as u32, 4 * n as u32],
                 literals: window[..lit].to_vec(),
                 ucode: window[lit..lit + n].to_vec(),
             })
         }
-        _ => None,
+        t => Err(format!("not a shader object (type word {t:#x})")),
     }
 }
 
