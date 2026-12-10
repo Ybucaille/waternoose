@@ -39,6 +39,16 @@ pub struct Translation {
     pub interpolators_read: BTreeSet<u32>,
 }
 
+/// The GLSL vector comparison function of a comparison operator.
+fn glsl_cmp(op: &str) -> &'static str {
+    match op {
+        "==" => "equal",
+        ">" => "greaterThan",
+        ">=" => "greaterThanEqual",
+        _ => "notEqual",
+    }
+}
+
 fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     err(format!("unsupported: {what}"))
 }
@@ -417,7 +427,14 @@ impl<'a> Gen<'a> {
         self.open_block(a.predicated, a.pred_condition);
         // Read every source before anything is written.
         let mut vexpr = None;
-        if !vnop && vres.mask != 0 {
+        let vkill = match a.vector_op {
+            VectorOp::KillEq => Some("=="),
+            VectorOp::KillGt => Some(">"),
+            VectorOp::KillGe => Some(">="),
+            VectorOp::KillNe => Some("!="),
+            _ => None,
+        };
+        if !vnop && (vres.mask != 0 || vkill.is_some()) {
             let ops = a.vector_operands();
             let mut names = Vec::new();
             for (i, o) in ops.iter().enumerate() {
@@ -426,7 +443,15 @@ impl<'a> Gen<'a> {
                 self.line(format!("  vec4 {n} = {e};"));
                 names.push(n);
             }
-            vexpr = Some(self.vector_expr(a.vector_op, &names)?);
+            if let (Some(cmp), true) = (vkill, self.kind == ShaderKind::Pixel) {
+                // kill_*: the pixel is discarded when any component compares true; the result is 1.0 or 0.0.
+                let (x, y) = (names[0], names[1]);
+                self.line(format!("  bool killed = any({}(vec4({x}), vec4({y})));", glsl_cmp(cmp)));
+                self.line("  if (killed) discard;");
+                vexpr = Some("vec4(killed ? 1.0 : 0.0)".to_string());
+            } else {
+                vexpr = Some(self.vector_expr(a.vector_op, &names)?);
+            }
         }
         let mut sexpr = None;
         if !snop {
@@ -562,6 +587,19 @@ impl<'a> Gen<'a> {
                 };
                 self.line(format!("  p0 = {a} {cmp} 0.0;"));
                 "(p0 ? 0.0 : 1.0)".to_string()
+            }
+            // Discard the pixel when the comparison with zero (kills_one: with one) holds; the result is 1.0 or 0.0.
+            ScalarOp::KillsEq | ScalarOp::KillsGt | ScalarOp::KillsGe | ScalarOp::KillsNe | ScalarOp::KillsOne if self.kind == ShaderKind::Pixel => {
+                let cond = match op {
+                    ScalarOp::KillsEq => format!("{a} == 0.0"),
+                    ScalarOp::KillsGt => format!("{a} > 0.0"),
+                    ScalarOp::KillsGe => format!("{a} >= 0.0"),
+                    ScalarOp::KillsNe => format!("{a} != 0.0"),
+                    _ => format!("{a} == 1.0"),
+                };
+                self.line(format!("  bool skilled = {cond};"));
+                self.line("  if (skilled) discard;");
+                "(skilled ? 1.0 : 0.0)".to_string()
             }
             other => return unsupported(format!("scalar opcode {}", other.name())),
         }))
