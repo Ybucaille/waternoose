@@ -152,13 +152,40 @@ pub fn vertex_format(code: u32) -> Option<vk::Format> {
     })
 }
 
+/// Vulkan format of a vertex declaration element from its whole `ty` word: bit 8 (0x100) marks a signed
+/// component and bit 9 (0x200) an integer one (SHORT4 = 0x1A235A, SHORT4N = 0x1A215A, UBYTE4 = 0x1A2286,
+/// UBYTE4N = 0x1A2086). The shader's `NumFormat=integer` fetches expect the raw integer value (a position
+/// whose `w` is 1, a bone index), not the normalised one.
+pub fn vertex_format_ty(ty: u32) -> Option<vk::Format> {
+    use vk::Format as F;
+    let (signed, integer) = (ty & 0x100 != 0, ty & 0x200 != 0);
+    let pick = |un, sn, us, ss| match (signed, integer) {
+        (false, false) => un,
+        (true, false) => sn,
+        (false, true) => us,
+        (true, true) => ss,
+    };
+    Some(match ty & 0x3F {
+        6 => pick(F::R8G8B8A8_UNORM, F::R8G8B8A8_SNORM, F::R8G8B8A8_USCALED, F::R8G8B8A8_SSCALED),
+        25 => pick(F::R16G16_UNORM, F::R16G16_SNORM, F::R16G16_USCALED, F::R16G16_SSCALED),
+        26 => pick(F::R16G16B16A16_UNORM, F::R16G16B16A16_SNORM, F::R16G16B16A16_USCALED, F::R16G16B16A16_SSCALED),
+        code => return vertex_format(code),
+    })
+}
+
 /// Size in bytes of one texel or vertex element of `f` (the vertex formats of `vertex_format`).
 pub fn format_bytes(f: vk::Format) -> usize {
     use vk::Format as F;
     match f {
         F::R32G32B32_SFLOAT => 12,
         F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT => 16,
-        F::R32G32_SFLOAT | F::R32G32_UINT | F::R16G16B16A16_SNORM | F::R16G16B16A16_SFLOAT => 8,
+        F::R32G32_SFLOAT
+        | F::R32G32_UINT
+        | F::R16G16B16A16_SFLOAT
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SSCALED
+        | F::R16G16B16A16_USCALED => 8,
         _ => 4,
     }
 }
@@ -365,6 +392,16 @@ mod tests {
         assert_eq!(vertex_format(57), Some(vk::Format::R32G32B32_SFLOAT));
         assert_eq!(vertex_format(37), Some(vk::Format::R32G32_SFLOAT));
         assert_eq!(vertex_format(1), None);
+        use vk::Format as F;
+        assert_eq!(vertex_format_ty(0x1A235A), Some(F::R16G16B16A16_SSCALED));
+        assert_eq!(vertex_format_ty(0x1A215A), Some(F::R16G16B16A16_SNORM));
+        assert_eq!(vertex_format_ty(0x2C2359), Some(F::R16G16_SSCALED));
+        assert_eq!(vertex_format_ty(0x2C2159), Some(F::R16G16_SNORM));
+        assert_eq!(vertex_format_ty(0x1A2286), Some(F::R8G8B8A8_USCALED));
+        assert_eq!(vertex_format_ty(0x1A2086), Some(F::R8G8B8A8_UNORM));
+        assert_eq!(vertex_format_ty(0x182886), Some(F::R8G8B8A8_UNORM));
+        assert_eq!(vertex_format_ty(0x1A2325), Some(vk::Format::R32G32_SFLOAT));
+        assert_eq!(format_bytes(F::R16G16B16A16_SSCALED), 8);
         // EDRAM resolve targets and depth read-backs.
         assert_eq!(texture_format(54), Some(vk::Format::R16G16B16A16_SFLOAT));
         assert_eq!(texture_format(23), Some(vk::Format::R32_SFLOAT));

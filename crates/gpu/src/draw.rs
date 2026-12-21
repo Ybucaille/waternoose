@@ -1419,7 +1419,7 @@ impl Gpu {
                     .or_else(|| elements.first())
                     .ok_or_else(|| format!("no declaration element for location {}", va.location))?,
             };
-            let fmt = crate::res::vertex_format(el.format()).ok_or_else(|| format!("vertex format {}", el.format()))?;
+            let fmt = crate::res::vertex_format_ty(el.ty).ok_or_else(|| format!("vertex format {}", el.format()))?;
             let stream = u32::from(el.stream);
             if let std::collections::hash_map::Entry::Vacant(v) = stream_off.entry(stream) {
                 let (base, stride) = match src {
@@ -1876,13 +1876,13 @@ fn extrapolate(f: vk::Format, a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) {
                 o.copy_from_slice(&f32_to_half(b[i] + c[i] - a[i]).to_le_bytes());
             }
         }
-        F::R16G16_SNORM | F::R16G16B16A16_SNORM => {
+        F::R16G16_SNORM | F::R16G16B16A16_SNORM | F::R16G16_SSCALED | F::R16G16B16A16_SSCALED => {
             for (i, o) in out.chunks_mut(2).enumerate() {
                 let g = |x: &[u8]| i32::from(i16::from_le_bytes([x[2 * i], x[2 * i + 1]]));
                 o.copy_from_slice(&((g(b) + g(c) - g(a)).clamp(-32767, 32767) as i16).to_le_bytes());
             }
         }
-        F::R8G8B8A8_UNORM => {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_USCALED => {
             for (i, o) in out.iter_mut().enumerate() {
                 *o = (i32::from(b[i]) + i32::from(c[i]) - i32::from(a[i])).clamp(0, 255) as u8;
             }
