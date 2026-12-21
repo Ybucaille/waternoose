@@ -1,7 +1,10 @@
 # Recompiler design
 
-How a XEX2 module (game, `xam.xex`, dashboard) becomes native x86-64 code. Static only: every
-guest instruction is translated ahead of time; nothing is interpreted or JIT-compiled at run time.
+How a XEX2 module (game, `xam.xex`, dashboard) becomes native x86-64 code. Guest code is translated
+ahead of time; nothing is interpreted. Static analysis can miss code that a title only reaches through a
+pointer. The rule (2026-12-21) is that everything runs natively, and that what was not converted ahead of
+time is converted when the title needs it, then kept. That second part is not designed or written yet:
+this document describes the ahead-of-time pass.
 Reference studied: XenonRecomp (MIT, hedge-dev, used by Unleashed Recompiled), itself built on Xenia's
 PPC frontend (BSD-3-Clause). We follow their proven choices where they fit and say where we differ.
 

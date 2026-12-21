@@ -6,15 +6,15 @@
 [![Vulkan](https://img.shields.io/badge/graphics-Vulkan-a41e22?logo=vulkan&logoColor=white)](docs/bootanim.md)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-yellow)](#status)
 
-**Xbox 360 on Linux, natively: static recompilation, no emulation, no JIT.**
+**Xbox 360 on Linux, natively: everything runs as native code.**
 
 > **Legal.** waternoose ships no game files, no console system files and nothing
 > extracted from them. You dump your own console and your own games. See
 > [Getting your own files](#getting-your-own-files).
 
 Xbox 360 system software and games are recompiled once, ahead of time, from
-PowerPC/VMX128 to native x86-64. At run time nothing is interpreted or translated on the
-fly. The kernel (`xboxkrnl`) is rewritten natively in Rust, the XDK's Direct3D code is
+PowerPC/VMX128 to native x86-64. Code that this pass misses is meant to be converted when
+the title first reaches it, then kept (planned: today such code stops the title). The kernel (`xboxkrnl`) is rewritten natively in Rust, the XDK's Direct3D code is
 recognised by signature and replaced with Vulkan, and Xenos GPU shaders are translated to
 SPIR-V at build time.
 
@@ -23,8 +23,8 @@ SPIR-V at build time.
 ## Why / how it works
 
 - **CPU.** `xex` decrypts and decompresses an executable, `ppc` decodes it, `recomp`
-  emits C, and clang builds it into a native shared object. There is no interpreter and no
-  JIT. Design: [docs/recomp.md](docs/recomp.md).
+  emits C, and clang builds it into a native shared object. There is no interpreter.
+  Converting missed code on demand is planned. Design: [docs/recomp.md](docs/recomp.md).
 - **GPU.** No Xenos emulation and no command-stream processing. Direct3D is linked into
   every title as XDK code; `sigs` finds its entry points by signature and `gpu` replaces
   the GPU side with a native Vulkan device. Xenos shader microcode is translated to SPIR-V
