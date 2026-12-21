@@ -25,6 +25,10 @@ const DUMMY_CUBE: u32 = 0xFFFF_0005;
 const TILE_COLOUR_N: u32 = 0xFFFF_0010;
 /// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
 const RESOLVE_TMP: u32 = 0xFFFF_0005;
+/// R8 copy of a colour surface's red channel, the intermediate of the EDRAM colour -> stencil report.
+const ALIAS_TMP: u32 = 0xFFFF_0006;
+/// First key of the stencil images attached to depth resolve targets (`Renderer::depth_resolved`).
+const STENCIL_ALIAS_BASE: u32 = 0xFFFF_1000;
 
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
@@ -38,6 +42,43 @@ const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 4;
 /// HDR scene with -5 and samples it with +2.
 fn resolve_exponent(flags: u32) -> i32 {
     flags as i32 >> 26
+}
+
+/// What the draw bound, for [`edram_alias`].
+struct AliasState {
+    colours: usize,
+    rgba8: bool,
+    color_info: u32,
+    depth_info: u32,
+    /// A depth surface is bound and not shared with a tile.
+    depth: bool,
+    z_test: bool,
+    z_write: bool,
+    stencil: bool,
+    /// `RB_COLOR_MASK` nibble of the first target.
+    mask: u32,
+}
+
+/// Far Cry 3 draws into a colour surface whose EDRAM base is the depth surface's: red lands in the stencil byte, green to
+/// alpha in the 24 depth bits. `Some(false)` when only red is written (stencil alone), `Some(true)` when all four are
+/// (stencil and depth).
+fn edram_alias(s: &AliasState) -> Option<bool> {
+    let same_base = s.color_info & 0xFFF == s.depth_info & 0xFFF;
+    if s.colours != 1 || !s.rgba8 || !s.depth || !same_base || s.z_test || s.z_write || s.stencil {
+        return None;
+    }
+    match s.mask & 0xF {
+        0x1 => Some(false),
+        0xF => Some(true),
+        _ => None,
+    }
+}
+
+/// The two 40-pixel halves of each 80-pixel EDRAM tile are swapped in a depth surface relative to a colour one (single
+/// sample), so the game draws its colour alias as 40-pixel strips already swapped. The `(from, to, width)` strips that
+/// put a `w` pixels wide colour surface back in the depth surface's order.
+fn edram_half_tiles(w: u32) -> Vec<(u32, u32, u32)> {
+    (0..w.div_ceil(40)).map(|i| (i * 40, (i ^ 1) * 40)).filter(|&(_, to)| to < w).map(|(from, to)| (from, to, 40.min(w - from).min(w - to))).collect()
 }
 
 fn vkerr(e: vk::Result) -> String {
@@ -144,6 +185,10 @@ pub struct Renderer {
     /// Texture objects of a 16-bit fixed-point format (24-26) that received a Resolve from a floating-point target: held as
     /// floats while they stay resolved (see `res::float_texture_format`).
     pub(crate) float_dest: std::collections::HashSet<u32>,
+    /// Depth resolve targets (R32_SFLOAT, filled by `resolve_depth`) to the key of their R8 stencil image and whether it is
+    /// current (cleared when a colour resolve overwrites the target). Dropped with the target on eviction.
+    pub(crate) depth_resolved: HashMap<u32, (u32, bool)>,
+    next_stencil_key: u32,
     /// Mip layouts by (width, height, format, `mip_max`) of the textures whose chain is known.
     mip_chains: HashMap<(u32, u32, u32, u32), Option<std::sync::Arc<Vec<tiling::MipLevel>>>>,
     /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
@@ -280,6 +325,8 @@ impl Renderer {
                 cpu_checked: HashMap::new(),
                 resolved_base: HashMap::new(),
                 float_dest: Default::default(),
+                depth_resolved: HashMap::new(),
+                next_stencil_key: STENCIL_ALIAS_BASE,
                 mip_chains: HashMap::new(),
                 edram_writer: HashMap::new(),
                 drawn: Default::default(),
@@ -941,8 +988,14 @@ impl Gpu {
             return Ok(());
         }
         let off = self.ring_alloc(w as usize * h as usize * 4, 16)?;
+        // The stencil bytes go to an R8 image of their own (a 8_8_8_8 header over this memory reads them as blue); without
+        // one the alias keeps reading the depth floats.
+        let stencil = self.stencil_image(dest, dw, dh).and_then(|a| self.ring_alloc(w as usize * h as usize, 16).ok().map(|o| (a, o)));
         self.transition(depth, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        if let Some((a, _)) = stencil {
+            self.transition(a, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        }
         let layers = |a| vk::ImageSubresourceLayers { aspect_mask: a, mip_level: 0, base_array_layer: 0, layer_count: 1 };
         let down = vk::BufferImageCopy::default()
             .buffer_offset(off as u64)
@@ -957,13 +1010,111 @@ impl Gpu {
         let dimg = self.images[&dest].image;
         let ring = self.r.ring;
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        // SAFETY: recording outside a rendering instance, layouts set above, region inside the ring.
+        // SAFETY: recording outside a rendering instance, layouts set above, regions inside the ring.
         unsafe {
             self.device.cmd_copy_image_to_buffer(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[down]);
+            if let Some((_, so)) = stencil {
+                let sdown = down.buffer_offset(so as u64).image_subresource(layers(vk::ImageAspectFlags::STENCIL));
+                self.device.cmd_copy_image_to_buffer(self.cmd, simg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[sdown]);
+            }
             self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
             self.device.cmd_copy_buffer_to_image(self.cmd, ring, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[up]);
+            if let Some((a, so)) = stencil {
+                let sup = up.buffer_offset(so as u64);
+                self.device.cmd_copy_buffer_to_image(self.cmd, ring, self.images[&a].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[sup]);
+            }
         }
         self.note_resolved(dest);
+        if let Some((a, _)) = stencil {
+            self.r.depth_resolved.insert(dest, (a, true));
+        }
+        Ok(())
+    }
+
+    /// The R8 stencil image of depth resolve target `dest` (created on first use), or `None` when it cannot be had.
+    fn stencil_image(&mut self, dest: u32, w: u32, h: u32) -> Option<u32> {
+        let key = match self.r.depth_resolved.get(&dest) {
+            Some(&(k, _)) => k,
+            None => {
+                let k = self.r.next_stencil_key;
+                self.r.next_stencil_key += 1;
+                k
+            }
+        };
+        match self.ensure_image(key, w, h, vk::Format::R8_UNORM, Kind::Texture { tiled: false, format: 2, volume: false, cube: false }) {
+            Ok(_) => {
+                self.r.depth_resolved.entry(dest).or_insert((key, false));
+                Some(key)
+            }
+            Err(e) => {
+                crate::native::warn_once(&format!("stencil image of {dest:#x}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// EDRAM alias colour -> depth/stencil (see [`edram_alias`]): the red channel of colour surface `col` becomes the
+    /// stencil of depth surface `depth`, and with `from_depth` the depth too, copied from the depth resolve target `src`.
+    fn report_edram_alias(&mut self, col: u32, depth: u32, src: u32, from_depth: bool) -> Result<(), String> {
+        self.end_rendering();
+        let (cw, ch, cs) = {
+            let i = &self.images[&col];
+            (i.width, i.height, i.samples)
+        };
+        let (dw, dh, ds, dfmt) = {
+            let i = &self.images[&depth];
+            (i.width, i.height, i.samples, i.format)
+        };
+        let (kw, kh) = {
+            let i = &self.images[&src];
+            (i.width, i.height)
+        };
+        if cs > 1 || ds > 1 || dfmt != vk::Format::D32_SFLOAT_S8_UINT {
+            return Err(format!("edram alias {col:#x} -> {depth:#x} not handled ({cs}x/{ds}x samples, {dfmt:?})"));
+        }
+        let (mut w, mut h) = (cw.min(dw), ch.min(dh));
+        if from_depth {
+            (w, h) = (w.min(kw), h.min(kh));
+        }
+        self.ensure_image(ALIAS_TMP, cw, ch, vk::Format::R8_UNORM, Kind::Colour { samples: 1 })?;
+        let soff = self.ring_alloc(w as usize * h as usize, 16)?;
+        let doff = if from_depth { Some(self.ring_alloc(w as usize * h as usize * 4, 16)?) } else { None };
+        self.transition(col, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        self.transition(ALIAS_TMP, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let layers = |a| vk::ImageSubresourceLayers { aspect_mask: a, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let blits: Vec<vk::ImageBlit> = edram_half_tiles(w)
+            .into_iter()
+            .map(|(from, to, n)| {
+                let strip = |x: u32| [vk::Offset3D { x: x as i32, y: 0, z: 0 }, vk::Offset3D { x: (x + n) as i32, y: h as i32, z: 1 }];
+                vk::ImageBlit { src_subresource: layers(vk::ImageAspectFlags::COLOR), src_offsets: strip(from), dst_subresource: layers(vk::ImageAspectFlags::COLOR), dst_offsets: strip(to) }
+            })
+            .collect();
+        // SAFETY: recording outside a rendering instance, layouts set above.
+        unsafe { self.device.cmd_blit_image(self.cmd, self.images[&col].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.images[&ALIAS_TMP].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blits, vk::Filter::NEAREST) };
+        self.transition(ALIAS_TMP, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        if from_depth {
+            self.transition(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        }
+        self.transition(depth, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let extent = vk::Extent3D { width: w, height: h, depth: 1 };
+        let region = |off: usize, a| vk::BufferImageCopy::default().buffer_offset(off as u64).image_subresource(layers(a)).image_extent(extent);
+        let (tmp, kimg, dimg, ring) = (self.images[&ALIAS_TMP].image, self.images[&src].image, self.images[&depth].image, self.r.ring);
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // SAFETY: recording outside a rendering instance, layouts set above, regions inside the ring.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.cmd, tmp, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[region(soff, vk::ImageAspectFlags::COLOR)]);
+            if let Some(o) = doff {
+                self.device.cmd_copy_image_to_buffer(self.cmd, kimg, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[region(o, vk::ImageAspectFlags::COLOR)]);
+            }
+            self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            self.device.cmd_copy_buffer_to_image(self.cmd, ring, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region(soff, vk::ImageAspectFlags::STENCIL)]);
+            if let Some(o) = doff {
+                self.device.cmd_copy_buffer_to_image(self.cmd, ring, dimg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region(o, vk::ImageAspectFlags::DEPTH)]);
+            }
+        }
+        if crate::native::log_frame() {
+            eprintln!("[gpu]    edram alias: colour {col:#x} -> stencil{} of {depth:#x} ({w}x{h})", if from_depth { "+depth" } else { "" });
+        }
         Ok(())
     }
 
@@ -1058,6 +1209,9 @@ impl Gpu {
         let img = self.images.get_mut(&dest).unwrap();
         img.resolved = true;
         img.resolve_exp = 0;
+        if let Some(e) = self.r.depth_resolved.get_mut(&dest) {
+            e.1 = false;
+        }
         let base = decode::read_texture_header(dest).base;
         if crate::native::log_frame() {
             eprintln!("[gpu]    resolved dest {dest:#x} base {base:#x}");
@@ -1713,9 +1867,12 @@ impl Gpu {
             word: u32,
         }
         let mut bound = Vec::new();
+        // The depth resolve target whose stencil a bound texture reads (see the EDRAM alias report after the draw).
+        let mut stencil_src: Option<u32> = None;
         for s in &samplers {
             let slot = s.fetch_constant;
             let mut obj = st.texture(slot);
+            let header_obj = obj;
             // A texture header may alias memory an earlier Resolve wrote through another header: sample that image.
             if obj != 0 {
                 let h = decode::read_texture_header(obj);
@@ -1811,6 +1968,24 @@ impl Gpu {
                 crate::native::warn_once(&format!("texture {obj:#x} is {} but the shader samples a {} (slot {slot})", name(is_volume, is_cube), name(want_volume, want_cube)));
                 bound.push(dummy(self)?);
                 continue;
+            }
+            // An 8_8_8_8 header over the memory of a depth resolve: its blue is the stencil byte, held apart (no exponent bias).
+            if obj != header_obj && header_obj != 0 && decode::read_texture_header(header_obj).format == 6 {
+                if let Some(&(a, true)) = self.r.depth_resolved.get(&obj) {
+                    if self.images.contains_key(&a) {
+                        self.end_rendering_if_layout_differs(a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                        self.transition(a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                        let view = self.sample_view(a, Some([4, 4, 0, 5]), false)?;
+                        let sampler = self.sampler(&fc, 1)?;
+                        self.images.get_mut(&a).unwrap().used = self.tick;
+                        if crate::native::log_frame() {
+                            eprintln!("[gpu]    texture {header_obj:#x} reads the stencil of the depth resolve {obj:#x}");
+                        }
+                        stencil_src = Some(obj);
+                        bound.push(Bound { slot, view, sampler, word: 0 });
+                        continue;
+                    }
+                }
             }
             if crate::native::log_frame() {
                 eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x} | device fc base {:#x} {}x{} fmt {} -> resolved by base {:?}", decode::read_texture_header(obj).base, fc.base, fc.width, fc.height, fc.format, self.r.resolved_base.get(&decode::read_texture_header(obj).base));
@@ -1952,6 +2127,15 @@ impl Gpu {
             let l = format!("vs{} ps{} area {}x{} verts {} z{:?} blend {:#x} sc {}x{}", idx(vs_addr), idx(ps_addr), area.0, area.1, vcount.min(100), key.depth, key.blend, sc.2 - sc.0, sc.3 - sc.1);
             self.r.prof.as_mut().unwrap().dspans.push((a, b, l));
         }
+        if let Some(src) = stencil_src {
+            let rgba8 = ckey.n == 1 && self.images[&ckey.k[0]].format == vk::Format::R8G8B8A8_UNORM;
+            let state = AliasState { colours: ckey.n, rgba8, color_info: sh.color_info, depth_info: sh.depth_info, depth: dkey.is_some() && self.r.tiling.is_none(), z_test: sh.z_enable(), z_write: sh.z_write(), stencil: sh.stencil().is_some(), mask: sh.color_mask() };
+            if let (Some(from_depth), Some(d)) = (edram_alias(&state), dkey) {
+                if let Err(e) = self.report_edram_alias(ckey.k[0], d, src, from_depth) {
+                    crate::native::warn_once(&e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1971,6 +2155,25 @@ mod tests {
         assert_eq!(resolve_exponent(0xEC00_0000), -5);
         assert_eq!(resolve_exponent(0x2C00_0000), 11);
         assert_eq!(resolve_exponent(0x0000_0302), 0);
+    }
+
+    #[test]
+    fn edram_alias_detection() {
+        let ok = AliasState { colours: 1, rgba8: true, color_info: 0x750, depth_info: 0x10750, depth: true, z_test: false, z_write: false, stencil: false, mask: 1 };
+        assert_eq!(edram_alias(&ok), Some(false));
+        assert_eq!(edram_alias(&AliasState { mask: 0xF, color_info: 0x540, depth_info: 0x10540, ..ok }), Some(true));
+        assert_eq!(edram_alias(&AliasState { mask: 0x7, ..ok }), None);
+        assert_eq!(edram_alias(&AliasState { depth_info: 0x10540, ..ok }), None);
+        assert_eq!(edram_alias(&AliasState { z_write: true, ..ok }), None);
+        assert_eq!(edram_alias(&AliasState { stencil: true, ..ok }), None);
+        assert_eq!(edram_alias(&AliasState { rgba8: false, ..ok }), None);
+        assert_eq!(edram_alias(&AliasState { depth: false, ..ok }), None);
+    }
+
+    #[test]
+    fn edram_half_tile_strips() {
+        assert_eq!(edram_half_tiles(160), [(0, 40, 40), (40, 0, 40), (80, 120, 40), (120, 80, 40)]);
+        assert_eq!(edram_half_tiles(1280).len(), 32);
     }
 
     #[test]

@@ -414,6 +414,13 @@ impl Gpu {
             self.r.edram_writer.retain(|_, d| *d != k);
             self.r.drawn.remove(&k);
             i.destroy(&self.device);
+            // Its stencil image would outlive it, out of the eviction order (internal keys are spared).
+            if let Some((a, _)) = self.r.depth_resolved.remove(&k) {
+                if let Some(g) = self.images.remove(&a) {
+                    total -= g.bytes.min(total);
+                    g.destroy(&self.device);
+                }
+            }
         }
         if std::env::var_os("WN_GPU_IMGLOG").is_some() {
             eprintln!("[gpu] evicted {n} images, {} MiB left", total >> 20);
