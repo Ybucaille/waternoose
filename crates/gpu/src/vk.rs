@@ -512,7 +512,16 @@ impl Gpu {
             for i in self.images.values() {
                 *by.entry(format!("{}x{}x{} {:?} {:?}", i.width, i.height, i.depth, i.format, i.kind)).or_default() += 1;
             }
-            eprintln!("[gpu] stat frame {frame}: images {} pool {}", self.images.len(), self.pool.len());
+            let total: u64 = self.images.values().map(|i| i.bytes).sum();
+            let mipped = self.images.values().filter(|i| i.levels > 1);
+            eprintln!(
+                "[gpu] stat frame {frame}: images {} pool {} memory {} MiB, {} with mips ({} MiB)",
+                self.images.len(),
+                self.pool.len(),
+                total >> 20,
+                mipped.clone().count(),
+                mipped.map(|i| i.bytes).sum::<u64>() >> 20
+            );
             for (k, n) in by.iter().filter(|(_, n)| **n > 8) {
                 eprintln!("[gpu] stat   {n} x {k}");
             }

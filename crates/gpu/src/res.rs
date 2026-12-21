@@ -39,6 +39,8 @@ pub struct GpuImage {
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
+    /// Mip levels the image holds (1 for surfaces, resolve targets, volumes and cubes).
+    pub levels: u32,
     /// Slices of a volume texture, 1 otherwise.
     pub depth: u32,
     pub format: vk::Format,
@@ -65,8 +67,9 @@ impl GpuImage {
         }
     }
 
-    fn matches(&self, (w, h, d): (u32, u32, u32), f: vk::Format, k: Kind) -> bool {
-        (self.width, self.height, self.depth, self.format, self.kind) == (w, h, d, f, k)
+    /// `levels` 0 accepts any level count.
+    fn matches(&self, (w, h, d): (u32, u32, u32), f: vk::Format, k: Kind, levels: u32) -> bool {
+        (self.width, self.height, self.depth, self.format, self.kind) == (w, h, d, f, k) && (levels == 0 || self.levels == levels)
     }
 
     pub fn is_volume(&self) -> bool {
@@ -230,16 +233,23 @@ impl Gpu {
         self.texture_image_from(obj, &f)
     }
 
-    /// Like [`Gpu::texture_image`], from fetch constant words `f` (image key `obj`).
+    /// Like [`Gpu::texture_image`], from fetch constant words `f` (image key `obj`). An existing image keeps its mip
+    /// levels, a new one has one.
     pub fn texture_image_from(&mut self, obj: u32, f: &TextureFetch) -> Result<&GpuImage, String> {
+        self.texture_image_levels(obj, f, 0)
+    }
+
+    /// Like [`Gpu::texture_image_from`] with `levels` mip levels (0: whatever the image has, else 1): a different
+    /// count recreates the image.
+    pub fn texture_image_levels(&mut self, obj: u32, f: &TextureFetch, levels: u32) -> Result<&GpuImage, String> {
         let mut fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
         if f.dimension < 2 && self.r.float_dest.contains(&obj) {
             fmt = float_texture_format(f.format).unwrap_or(fmt);
         }
         match f.dimension {
-            2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true, cube: false }),
-            3 => self.ensure_image_3d(obj, (f.width, f.height, 6), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: true }),
-            _ => self.ensure_image(obj, f.width, f.height, fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: false }),
+            2 => self.ensure_image_levels(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true, cube: false }, 1),
+            3 => self.ensure_image_levels(obj, (f.width, f.height, 6), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: true }, 1),
+            _ => self.ensure_image_levels(obj, (f.width, f.height, 1), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: false }, levels),
         }
     }
 
@@ -285,10 +295,15 @@ impl Gpu {
     }
 
     pub(crate) fn ensure_image_3d(&mut self, obj: u32, size: (u32, u32, u32), format: vk::Format, kind: Kind) -> Result<&GpuImage, String> {
+        self.ensure_image_levels(obj, size, format, kind, 1)
+    }
+
+    /// `levels` mip levels (0: any count of an existing image, one for a new image).
+    pub(crate) fn ensure_image_levels(&mut self, obj: u32, size: (u32, u32, u32), format: vk::Format, kind: Kind, levels: u32) -> Result<&GpuImage, String> {
         let (w, h, d) = size;
         self.tick += 1;
         let tick = self.tick;
-        if self.images.get(&obj).is_some_and(|i| i.matches(size, format, kind)) {
+        if self.images.get(&obj).is_some_and(|i| i.matches(size, format, kind, levels)) {
             let i = self.images.get_mut(&obj).unwrap();
             i.used = tick;
             return Ok(&*i);
@@ -306,7 +321,7 @@ impl Gpu {
             // Its contents are gone: the next upload must not be skipped as unchanged.
             self.r.cpu_hash.remove(&obj);
         }
-        if let Some(i) = self.pool.iter().position(|i| i.matches(size, format, kind)) {
+        if let Some(i) = self.pool.iter().position(|i| i.matches(size, format, kind, levels)) {
             let mut img = self.pool.swap_remove(i);
             img.resolved = false;
             img.used = tick;
@@ -342,7 +357,7 @@ impl Gpu {
                         .image_type(if volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                         .format(format)
                         .extent(vk::Extent3D { width: w, height: h, depth: if cube { 1 } else { d } })
-                        .mip_levels(1)
+                        .mip_levels(levels.max(1))
                         .array_layers(layers)
                         .samples(vk::SampleCountFlags::from_raw(samples))
                         .tiling(vk::ImageTiling::OPTIMAL)
@@ -365,7 +380,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, resolve_exp: 0, memory, width: w, height: h, depth: d, format, kind, samples, bytes: req.size, used: 0 }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, resolve_exp: 0, memory, width: w, height: h, levels: levels.max(1), depth: d, format, kind, samples, bytes: req.size, used: 0 }
         };
         let mut img = img;
         img.used = tick;

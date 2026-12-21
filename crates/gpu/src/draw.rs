@@ -132,7 +132,8 @@ pub struct Renderer {
     pipelines: HashMap<PipeKey, vk::Pipeline>,
     /// `VK_EXT_vertex_input_dynamic_state`: vertex layouts are set per draw and left out of the pipeline key.
     vid: Option<ash::ext::vertex_input_dynamic_state::Device>,
-    samplers: HashMap<(u32, u32, u32, u32, u32), vk::Sampler>,
+    /// Keyed by (mag, min, three address modes, mip filter, top LOD, bottom LOD).
+    samplers: HashMap<(u32, u32, u32, u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
     pub(crate) cpu_hash: HashMap<u32, u64>,
     /// Frame at which a large CPU texture's bytes were last hashed.
@@ -143,6 +144,8 @@ pub struct Renderer {
     /// Texture objects of a 16-bit fixed-point format (24-26) that received a Resolve from a floating-point target: held as
     /// floats while they stay resolved (see `res::float_texture_format`).
     pub(crate) float_dest: std::collections::HashSet<u32>,
+    /// Mip layouts by (width, height, format, `mip_max`) of the textures whose chain is known.
+    mip_chains: HashMap<(u32, u32, u32, u32), Option<std::sync::Arc<Vec<tiling::MipLevel>>>>,
     /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
@@ -277,6 +280,7 @@ impl Renderer {
                 cpu_checked: HashMap::new(),
                 resolved_base: HashMap::new(),
                 float_dest: Default::default(),
+                mip_chains: HashMap::new(),
                 edram_writer: HashMap::new(),
                 drawn: Default::default(),
                 active: None,
@@ -609,7 +613,7 @@ impl Gpu {
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(img.image)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if matches!(img.kind, Kind::Texture { cube: true, .. }) { 6 } else { 1 } });
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: if matches!(img.kind, Kind::Texture { cube: true, .. }) { 6 } else { 1 } });
         // SAFETY: recording, outside a rendering instance.
         unsafe { self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]) };
         img.layout = to;
@@ -1077,8 +1081,24 @@ impl Gpu {
         Ok(())
     }
 
-    /// Uploads a texture the guest filled (linear or tiled, 2D or volume) when its bytes changed (hash),
-    /// leaving it in TRANSFER_DST. Only the base level is read.
+    /// The mip levels of a CPU-filled texture that can be read from guest memory (level 0 first): the whole chain the
+    /// fetch constant announces (`mip_max`) for tiled, packed, power-of-two 2D DXT textures (see `tiling::mip_chain`), else
+    /// the base level alone. `WN_NO_MIPS=1` keeps the base level only.
+    fn mip_levels(&mut self, f: &TextureFetch) -> Option<std::sync::Arc<Vec<tiling::MipLevel>>> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if f.dimension != 1 || !f.tiled || !f.packed_mips || f.mip_max == 0 || f.mip_base == 0 || *OFF.get_or_init(|| std::env::var_os("WN_NO_MIPS").is_some()) {
+            return None;
+        }
+        let key = (f.width, f.height, f.format, f.mip_max);
+        let chain = self.r.mip_chains.entry(key).or_insert_with(|| {
+            let (bw, bh, bpb) = tiling::block_info(f.format)?;
+            tiling::mip_chain(f.width, f.height, bw, bh, bpb, f.mip_max + 1).filter(|c| c.len() > 1).map(std::sync::Arc::new)
+        });
+        chain.clone()
+    }
+
+    /// Uploads a texture the guest filled (linear or tiled, 2D or volume) when its bytes changed (hash), leaving it in
+    /// TRANSFER_DST. A 2D texture reads every mip level `mip_levels` knows the layout of, else the base level only.
     fn upload_cpu_texture(&mut self, obj: u32, f: &TextureFetch) -> Result<(), String> {
         let (bw, bh, bpb) = tiling::block_info(f.format).ok_or_else(|| format!("texture {obj:#x}: unknown texel size of format {}", f.format))?;
         let volume = f.dimension == 2;
@@ -1105,26 +1125,56 @@ impl Gpu {
         } else {
             (((d as usize - 1) * slice_rows as usize + hb as usize - 1) * pitch_b as usize + wb as usize) * bpb as usize
         };
+        let chain = if cube || volume { None } else { self.mip_levels(f) };
+        let levels = chain.as_ref().map_or(1, |c| c.len());
+        // The tail of the chain may sit in the base's own tiles, beyond what level 0 alone addresses.
+        let src_len = chain.as_ref().map_or(src_len, |c| c.iter().filter(|l| l.in_base).map(|l| l.end(bpb)).fold(src_len, usize::max));
         // D3D stores the guest address of the data (a physical view) in the base field.
         let addr = if f.base >= 0xA000_0000 { f.base } else { mem::physical_to_view(f.base, 0) };
         let src = guest_bytes(addr, src_len);
+        let mip_len = chain.as_ref().map_or(0, |c| c.iter().filter(|l| !l.in_base).map(|l| l.end(bpb)).max().unwrap_or(0));
+        let mip_addr = if f.mip_base >= 0xA000_0000 { f.mip_base } else { mem::physical_to_view(f.mip_base, 0) };
+        let mip_src = guest_bytes(mip_addr, mip_len);
         // Hashing a large texture costs more than a draw's whole recording, and the game fills textures between
         // frames: one check per frame (small textures, which UI code may rewrite between draws, are always checked).
         let frame = crate::native::frame();
-        if src_len > 0x4000 && self.r.cpu_checked.get(&obj) == Some(&frame) && self.r.cpu_hash.contains_key(&obj) {
+        if src_len + mip_len > 0x4000 && self.r.cpu_checked.get(&obj) == Some(&frame) && self.r.cpu_hash.contains_key(&obj) {
             return Ok(());
         }
         self.r.cpu_checked.insert(obj, frame);
-        let hash = hash_bytes(src) ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52 ^ u64::from(f.width) << 20 ^ u64::from(f.height) << 8 ^ u64::from(d);
+        let hash = hash_bytes(src) ^ if mip_len > 0 { hash_bytes(mip_src).rotate_left(17) } else { 0 } ^ (levels as u64) << 44 ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52 ^ u64::from(f.width) << 20 ^ u64::from(f.height) << 8 ^ u64::from(d);
         if self.r.cpu_hash.get(&obj) == Some(&hash) {
             return Ok(());
         }
         // Endianness is a property of the memory words: swap first, then rearrange.
         let mut words = vec![0u8; src_len];
         swap_copy(&mut words, src, f.endian);
-        let off = self.ring_alloc(out_len, 16)?;
-        RING_BYTES[1].fetch_add(out_len as u64, std::sync::atomic::Ordering::Relaxed);
-        let dst = self.ring_slice(off, out_len);
+        // Level n >= 1 follows level 0 in the upload, each at a 16-byte aligned offset.
+        let mut level_out: Vec<(usize, &tiling::MipLevel)> = Vec::new();
+        let mut total = out_len;
+        if let Some(c) = &chain {
+            for l in &c[1..] {
+                total = total.next_multiple_of(16);
+                level_out.push((total, l));
+                total += l.wb as usize * l.hb as usize * bpb as usize;
+            }
+        }
+        if total > RING_SIZE / 2 {
+            return Err(format!("texture {obj:#x}: {}x{} format {} with {levels} mip levels needs {total} bytes, not uploaded", f.width, f.height, f.format));
+        }
+        let off = self.ring_alloc(total, 16)?;
+        RING_BYTES[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+        let dst_all = self.ring_slice(off, total);
+        let (dst, dst_mips) = dst_all.split_at_mut(out_len);
+        if !level_out.is_empty() {
+            let mut mip_words = vec![0u8; mip_len];
+            swap_copy(&mut mip_words, mip_src, f.endian);
+            for (at, l) in &level_out {
+                let len = l.wb as usize * l.hb as usize * bpb as usize;
+                let region: &[u8] = if l.in_base { &words } else { &mip_words };
+                tiling::untile_2d_in(&region[l.offset.min(region.len())..], &mut dst_mips[at - out_len..at - out_len + len], l.wb, l.hb, bpb, l.origin, l.aligned_w);
+            }
+        }
         if cube {
             let face_out = wb as usize * hb as usize * bpb as usize;
             for face in 0..6 {
@@ -1145,12 +1195,23 @@ impl Gpu {
         }
         self.end_rendering();
         self.transition(obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let region = vk::BufferImageCopy::default()
+        let mut regions = vec![vk::BufferImageCopy::default()
             .buffer_offset(off as u64)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: if cube { 6 } else { 1 } })
-            .image_extent(vk::Extent3D { width: f.width, height: f.height, depth: if cube { 1 } else { d } });
-        // SAFETY: recording, image in TRANSFER_DST, region inside the ring.
-        unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+            .image_extent(vk::Extent3D { width: f.width, height: f.height, depth: if cube { 1 } else { d } })];
+        for (n, (at, l)) in level_out.iter().enumerate() {
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset((off + at) as u64)
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: n as u32 + 1, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: l.width, height: l.height, depth: 1 }),
+            );
+        }
+        // The image was created with the level count the draw asked for: never write a level it lacks.
+        let have = self.images[&obj].levels as usize;
+        regions.truncate(have.max(1));
+        // SAFETY: recording, image in TRANSFER_DST, regions inside the ring.
+        unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
         self.r.cpu_hash.insert(obj, hash);
         Ok(())
     }
@@ -1218,7 +1279,7 @@ impl Gpu {
             .view_type(if img.is_volume() { vk::ImageViewType::TYPE_3D } else if img.is_cube() { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D })
             .format(format)
             .components(m)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if img.is_cube() { 6 } else { 1 } });
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: img.levels, base_array_layer: 0, layer_count: if img.is_cube() { 6 } else { 1 } });
         // SAFETY: valid image.
         let v = unsafe { self.device.create_image_view(&ci, None) }.map_err(vkerr)?;
         if snorm {
@@ -1228,9 +1289,13 @@ impl Gpu {
         Ok(v)
     }
 
-    fn sampler(&mut self, f: &TextureFetch) -> Result<vk::Sampler, String> {
+    /// The sampler of fetch constant `f` over an image of `levels` mip levels: the mip filter (point, linear; base map
+    /// = no mips) and the LOD range `mip_min..=mip_max` clipped to the levels present. Samplers are shared by key.
+    fn sampler(&mut self, f: &TextureFetch, levels: u32) -> Result<vk::Sampler, String> {
         let flt = |x: Filter| if x == Filter::Point { 0 } else { 1 };
-        let key = (flt(f.mag), flt(f.min), f.clamp[0] as u32, f.clamp[1] as u32, f.clamp[2] as u32);
+        let top = if f.mip == Filter::BaseMap { 0 } else { f.mip_max.min(levels.saturating_sub(1)) };
+        let bottom = f.mip_min.min(top);
+        let key = (flt(f.mag), flt(f.min), f.clamp[0] as u32, f.clamp[1] as u32, f.clamp[2] as u32, flt(f.mip), top, bottom);
         if let Some(s) = self.r.samplers.get(&key) {
             return Ok(*s);
         }
@@ -1238,11 +1303,12 @@ impl Gpu {
         let ci = vk::SamplerCreateInfo::default()
             .mag_filter(vf(key.0))
             .min_filter(vf(key.1))
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .mipmap_mode(if key.5 == 0 { vk::SamplerMipmapMode::NEAREST } else { vk::SamplerMipmapMode::LINEAR })
             .address_mode_u(address_mode(f.clamp[0]))
             .address_mode_v(address_mode(f.clamp[1]))
             .address_mode_w(address_mode(f.clamp[2]))
-            .max_lod(0.0);
+            .min_lod(bottom as f32)
+            .max_lod(top as f32);
         // SAFETY: valid device.
         let s = unsafe { self.device.create_sampler(&ci, None) }.map_err(vkerr)?;
         self.r.samplers.insert(key, s);
@@ -1718,10 +1784,10 @@ impl Gpu {
                 let h = hdr_override.clone().unwrap_or_else(|| decode::read_texture_header(obj));
                 eprintln!("[tex] slot {slot} obj {obj:#x} dim {} {}x{}x{} fmt {} tiled {} pitch {} base {:#x} mipbase {:#x} packed {} fcdim {} fcsize {}x{}x{} fcbase {:#x} fcfmt {} want {}", h.dimension, h.width, h.height, h.depth, h.format, h.tiled, h.pitch, h.base, h.mip_base, h.packed_mips, fc.dimension, fc.width, fc.height, fc.depth, fc.base, fc.format, s.dimension);
             }
-            if let Err(e) = match &hdr_override {
-                Some(f) => self.texture_image_from(obj, f),
-                None => self.texture_image(obj),
-            } {
+            // Mip levels the image holds: those of the guest data, unless it is a Resolve target (one level).
+            let hdr = hdr_override.clone().unwrap_or_else(|| decode::read_texture_header(obj));
+            let want = if self.images.get(&obj).is_some_and(|i| i.resolved) { 0 } else { self.mip_levels(&hdr).map_or(1, |c| c.len() as u32) };
+            if let Err(e) = self.texture_image_levels(obj, &hdr, want) {
                 crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
                 bound.push(dummy(self)?);
                 continue;
@@ -1730,10 +1796,7 @@ impl Gpu {
             // back to the format of a CPU-filled texture, once.
             if self.r.float_dest.contains(&obj) && !self.images[&obj].resolved {
                 self.r.float_dest.remove(&obj);
-                if let Err(e) = match &hdr_override {
-                    Some(f) => self.texture_image_from(obj, f),
-                    None => self.texture_image(obj),
-                } {
+                if let Err(e) = self.texture_image_levels(obj, &hdr, want) {
                     crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
                     bound.push(dummy(self)?);
                     continue;
@@ -1753,7 +1816,6 @@ impl Gpu {
                 eprintln!("[gpu]    bind slot {slot} obj {obj:#x} resolved {resolved} base {:#x} | device fc base {:#x} {}x{} fmt {} -> resolved by base {:?}", decode::read_texture_header(obj).base, fc.base, fc.width, fc.height, fc.format, self.r.resolved_base.get(&decode::read_texture_header(obj).base));
             }
             if !resolved {
-                let hdr = hdr_override.clone().unwrap_or_else(|| decode::read_texture_header(obj));
                 if let Err(e) = self.upload_cpu_texture(obj, &hdr) {
                     crate::native::warn_once(&e);
                 }
@@ -1763,7 +1825,8 @@ impl Gpu {
             let use_swz = !self.images[&obj].resolved;
             let (snorm, word) = self.sampling_word(obj, &fc, use_swz);
             let view = self.sample_view(obj, use_swz.then_some(fc.swizzle), snorm)?;
-            let sampler = self.sampler(&fc)?;
+            let levels = if self.images[&obj].resolved { 1 } else { self.images[&obj].levels };
+            let sampler = self.sampler(&fc, levels)?;
             bound.push(Bound { slot, view, sampler, word });
         }
         for b in &bound {

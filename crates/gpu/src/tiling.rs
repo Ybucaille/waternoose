@@ -77,12 +77,16 @@ pub fn packed_base_offset(width: u32, height: u32, bw: u32, bh: u32) -> (u32, u3
 /// Copies a tiled 2D texture to a packed row-major buffer (`wb` x `hb` blocks of `bpb` bytes), the base
 /// level starting at block `origin` of the tiled area.
 pub fn untile_2d(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin: (u32, u32)) {
-    let aligned = (wb + origin.0).next_multiple_of(32);
+    untile_2d_in(src, dst, wb, hb, bpb, origin, (wb + origin.0).next_multiple_of(32));
+}
+
+/// Like [`untile_2d`] for an area `aligned_w` blocks wide (a multiple of 32), shared with other levels.
+pub fn untile_2d_in(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin: (u32, u32), aligned_w: u32) {
     let l = bpb.trailing_zeros();
     let b = bpb as usize;
     for y in 0..hb {
         for x in 0..wb {
-            let s = tiled_offset_2d(x + origin.0, y + origin.1, aligned, l);
+            let s = tiled_offset_2d(x + origin.0, y + origin.1, aligned_w, l);
             let d = (y as usize * wb as usize + x as usize) * b;
             // Narrow formats can address a little past the 32-aligned area: those blocks stay zero.
             if let Some(from) = src.get(s..s + b) {
@@ -90,6 +94,90 @@ pub fn untile_2d(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin:
             }
         }
     }
+}
+
+/// Where one mip level of a tiled 2D texture sits in guest memory (see [`mip_chain`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MipLevel {
+    /// Size in texels, and in blocks.
+    pub width: u32,
+    pub height: u32,
+    pub wb: u32,
+    pub hb: u32,
+    /// In the memory of the base level (`true`: only when the whole chain is packed into the base's tile) or in the mip chain's.
+    pub in_base: bool,
+    /// Byte offset of the tiled area holding the level, from the start of its region.
+    pub offset: usize,
+    /// Block offset of the level inside that area, and the area's width in blocks (a multiple of 32).
+    pub origin: (u32, u32),
+    pub aligned_w: u32,
+}
+
+impl MipLevel {
+    /// Bytes of its region the level's blocks can address, from the start of the region.
+    pub fn end(&self, bpb: u32) -> usize {
+        self.offset + tiled_size(self.aligned_w, self.origin.1 + self.hb, bpb)
+    }
+}
+
+/// Position, in blocks, of the `k`-th level of the packed tail (the levels whose smaller side is 16 texels or less, which
+/// share one tile) inside the tail's area, for 4x4-texel blocks. The first three sit 4, 2 and 1 blocks (16, 8, 4 texels)
+/// along the smaller side of the texture (x for a taller or square one, y for a wider one); the following ones sit
+/// along the larger side, as many blocks in as the level has texels on its larger side (so they halve each time). Measured
+/// on 115 real Far Cry 3 DXT textures (the `tail` tests below keep the geometry; the data check is in the journal).
+fn tail_position(k: u32, (lw, lh): (u32, u32), wide: bool) -> (u32, u32) {
+    if k < 3 {
+        let p = 4 >> k;
+        if wide { (0, p) } else { (p, 0) }
+    } else {
+        let p = lw.max(lh);
+        if wide { (p, 0) } else { (0, p) }
+    }
+}
+
+/// Memory layout of the first `wanted` mip levels of a tiled 2D texture of `width` x `height` texels, power-of-two sizes,
+/// formats with 4x4-texel blocks (DXT) only: `None` for the rest (only level 0 is known there). Level 0 is first. The
+/// chain is limited to the levels that exist (down to 1x1). Level n >= 1 of the chain is stored after level n-1, each in
+/// its own 32x32-block tiled area, until the levels whose smaller side is 16 texels or less: those share a single tile
+/// (the base's own when the base level is already that small, else the one following the last separate level).
+pub fn mip_chain(width: u32, height: u32, bw: u32, bh: u32, bpb: u32, wanted: u32) -> Option<Vec<MipLevel>> {
+    if bw != 4 || bh != 4 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return None;
+    }
+    let full = width.max(height).ilog2() + 1;
+    let n = wanted.clamp(1, full);
+    let dims = |l: u32| ((width >> l).max(1), (height >> l).max(1));
+    let blocks = |(w, h): (u32, u32)| (w.div_ceil(bw), h.div_ceil(bh));
+    let tail_from = (0..n).find(|&l| {
+        let (w, h) = dims(l);
+        w.min(h) <= 16
+    });
+    let t = tail_from.unwrap_or(n);
+    let wide = width > height;
+    let mut out = Vec::with_capacity(n as usize);
+    let mut offset = 0;
+    for l in 0..t {
+        let (w, h) = dims(l);
+        let (wb, hb) = blocks((w, h));
+        let aligned_w = wb.next_multiple_of(32);
+        out.push(MipLevel { width: w, height: h, wb, hb, in_base: l == 0, offset: if l == 0 { 0 } else { offset }, origin: (0, 0), aligned_w });
+        if l > 0 {
+            offset += tiled_size(wb, hb, bpb);
+        }
+    }
+    if t < n {
+        // Level 0 itself in the tail: its origin is `packed_base_offset`, the area is as wide as the base plus that.
+        let first = blocks(dims(t));
+        let base_origin = packed_base_offset(width, height, bw, bh);
+        let aligned_w = if t == 0 { (first.0 + base_origin.0).next_multiple_of(32) } else { first.0.next_multiple_of(32) };
+        for l in t..n {
+            let (w, h) = dims(l);
+            let (wb, hb) = blocks((w, h));
+            let origin = tail_position(l - t, (w, h), wide);
+            out.push(MipLevel { width: w, height: h, wb, hb, in_base: t == 0, offset: if t == 0 { 0 } else { offset }, origin, aligned_w });
+        }
+    }
+    Some(out)
 }
 
 /// Copies a linear 3D texture (rows `pitch_b` blocks apart, slices `slice_rows` rows apart) to a packed buffer.
@@ -107,6 +195,58 @@ pub fn linear_3d(src: &[u8], dst: &mut [u8], (wb, hb, d): (u32, u32, u32), pitch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_chain_of_a_square_dxt_texture() {
+        // 512x512 DXT1: levels 1-4 (256..32 texels) have their own 32x32-block areas, levels 5-9 share one tile.
+        let c = mip_chain(512, 512, 4, 4, 8, 10).unwrap();
+        assert_eq!(c.len(), 10);
+        assert_eq!((c[1].width, c[1].offset), (256, 0));
+        assert_eq!(c[2].offset, 64 * 64 * 8); // level 1 is 64x64 blocks (2x2 tiles)
+        assert!(c[1..5].iter().all(|l| l.origin == (0, 0) && !l.in_base));
+        let tail: Vec<_> = c[5..].iter().map(|l| (l.width, l.origin, l.offset)).collect();
+        assert!(tail.iter().all(|t| t.2 == tail[0].2));
+        assert_eq!(tail.iter().map(|t| t.1).collect::<Vec<_>>(), [(4, 0), (2, 0), (1, 0), (0, 2), (0, 1)]);
+        // The tail starts right after the last separate level (32x32 texels: one tile).
+        assert_eq!(tail[0].2, c[4].offset + 32 * 32 * 8);
+    }
+
+    #[test]
+    fn mip_chain_of_wide_tall_and_tiny_textures() {
+        // 512x256: tail from level 4 (32x16), along y first, then along x.
+        let c = mip_chain(512, 256, 4, 4, 16, 10).unwrap();
+        let pos: Vec<_> = c[4..].iter().map(|l| l.origin).collect();
+        assert_eq!(pos, [(0, 4), (0, 2), (0, 1), (4, 0), (2, 0), (1, 0)]);
+        // 16x256: the whole chain is in the base's tile, the base at block (4, 0), the small levels down the first column.
+        let c = mip_chain(16, 256, 4, 4, 8, 9).unwrap();
+        assert!(c.iter().all(|l| l.in_base && l.offset == 0 && l.aligned_w == 32));
+        assert_eq!(c[0].origin, packed_base_offset(16, 256, 4, 4));
+        assert_eq!(c[3].origin, (0, 32));
+        assert_eq!(c[8].origin, (0, 1));
+        // The chain stops at 1x1 whatever the fetch constant says.
+        assert_eq!(mip_chain(4, 4, 4, 4, 8, 15).unwrap().len(), 3);
+        // Unknown layouts: no chain.
+        assert!(mip_chain(100, 64, 4, 4, 8, 4).is_none());
+        assert!(mip_chain(64, 64, 1, 1, 4, 4).is_none());
+    }
+
+    #[test]
+    fn mip_levels_stay_inside_their_area() {
+        for (w, h) in [(512, 512), (1024, 256), (64, 128), (16, 16), (256, 16), (32, 512)] {
+            let c = mip_chain(w, h, 4, 4, 8, 12).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for l in &c {
+                assert_eq!(l.aligned_w % 32, 0);
+                // No two levels of the same tile claim the same block.
+                for y in 0..l.hb {
+                    for x in 0..l.wb {
+                        let key = (l.in_base, l.offset, l.origin.0 + x, l.origin.1 + y);
+                        assert!(seen.insert(key), "{w}x{h}: level {}x{} overlaps at {key:?}", l.width, l.height);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tiled_2d_is_a_permutation_of_the_aligned_area() {
