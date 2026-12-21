@@ -29,6 +29,11 @@ pub const PS_CONSTANTS_BINDING: u32 = 1;
 /// constants (count bits 0-7, start 8-15, signed step 16-23). The indices of the microcode address the whole
 /// array: a vertex shader uses booleans 0-127 and loops 0-15, a pixel shader 128-255 and 16-31.
 pub const BOOL_LOOP_BINDING: u32 = 2;
+/// First word of the per-texture-slot sampling words in the block above (`bl[10..14]`, words 40-55, one per
+/// fetch constant): bits `2k..2k+2` the signedness of component `k` of the sampled value as the shader sees it
+/// (after the view's swizzle; 0 unsigned = unchanged, 2 biased = `2x - 1`, 3 PWL gamma to linear; 1, signed, is done
+/// by the view's SNORM format), bits 8-13 the signed exponent adjust (the result is scaled by `2^n`).
+pub const TEXTURE_WORDS_BASE: u32 = 40;
 
 /// The result of translating one shader.
 #[derive(Clone, Debug)]
@@ -128,6 +133,9 @@ fn float_lit(v: f32) -> String {
 /// Helper functions of the generated source; each is emitted only when used.
 /// A helper may only use the ones before it.
 const HELPERS: &[(&str, &str)] = &[
+    // Texture fetch constant sampling word (see `TEXTURE_WORDS_BASE`): the Xenos PWL gamma curve (four linear
+    // segments with breakpoints 64, 96 and 192 of 255, slopes 1/4, 1/2, 1, 2; not sRGB), bias and exponent.
+    ("texfix", "float texpwl(float g) {\n    if (g < 0.25) return g * 0.25;\n    if (g < 0.375) return g * 0.5 - 0.0625;\n    if (g < 0.75) return g - 0.25;\n    return g * 2.0 - 1.0;\n}\nfloat texfix1(float v, uint m) {\n    if (m == 2u) return v * 2.0 - 1.0;\n    if (m == 3u) return texpwl(v);\n    return v;\n}\nvec4 texfix(vec4 v, uint w) {\n    if (w == 0u) return v;\n    v = vec4(texfix1(v.x, w & 3u), texfix1(v.y, (w >> 2) & 3u), texfix1(v.z, (w >> 4) & 3u), texfix1(v.w, (w >> 6) & 3u));\n    int e = (int((w >> 8) & 63u) << 26) >> 26;\n    return e != 0 ? v * exp2(float(e)) : v;\n}"),
     // Shader Model 3 multiply: 0 * x is 0 even when x is infinite or NaN.
     ("lmul1", "float lmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }"),
     ("lmul4", "vec4 lmul4(vec4 a, vec4 b) { return vec4(lmul1(a.x, b.x), lmul1(a.y, b.y), lmul1(a.z, b.z), lmul1(a.w, b.w)); }"),
@@ -515,7 +523,12 @@ impl<'a> Gen<'a> {
             format!("texture({sampler}, {coord})")
         };
         self.open_block(t.predicated, t.pred_condition);
-        self.line(format!("  vec4 tx = {sample};"));
+        // Only the 16 slots with a descriptor binding have a sampling word.
+        if t.fetch_constant < 16 {
+            self.line(format!("  vec4 tx = texfix({sample}, bl[{}].{});", (TEXTURE_WORDS_BASE + t.fetch_constant) >> 2, comp_ch(((TEXTURE_WORDS_BASE + t.fetch_constant) & 3) as usize)));
+        } else {
+            self.line(format!("  vec4 tx = {sample};"));
+        }
         self.fetch_store(t.dest, t.dest_rel, &t.dest_swizzle, "tx", "  ")?;
         self.line("}");
         Ok(())
@@ -834,8 +847,8 @@ impl<'a> Gen<'a> {
             let b = if ps { PS_CONSTANTS_BINDING } else { VS_CONSTANTS_BINDING };
             let _ = writeln!(s, "layout(set = 0, binding = {b}, std140) uniform FloatConstants {{ vec4 fc[256]; }};");
         }
-        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() {
-            let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[10]; }};");
+        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() || !self.samplers.is_empty() {
+            let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[14]; }};");
         }
         for &n in &self.literal_consts {
             let i = (n - (256 - self.literal_count())) as usize * 4;
@@ -1096,7 +1109,7 @@ mod tests {
         assert!(t.glsl.contains("ls0 = (int(bl[2].z >> 16) << 24) >> 24"), "{}", t.glsl);
         assert!(t.glsl.contains("int aL = aL0;"), "{}", t.glsl);
         assert!(t.glsl.contains("fc[clamp(3 + aL, 0, 255)]"), "{}", t.glsl);
-        assert!(t.glsl.contains("uniform BoolLoopConstants { uvec4 bl[10]; }"));
+        assert!(t.glsl.contains("uniform BoolLoopConstants { uvec4 bl[14]; }"));
         assert!(t.meta.contains("loop_constants 2\n") && t.meta.contains("bool_constants none"), "{}", t.meta);
     }
 

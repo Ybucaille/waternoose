@@ -29,8 +29,16 @@ const RESOLVE_TMP: u32 = 0xFFFF_0005;
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
 const UBO_SIZE: usize = 4096;
-/// Boolean constants (8 words) and loop constants (32 words) of both stages.
+/// Boolean constants (8 words) and loop constants (32 words) of both stages, copied from the device as is.
 const BOOL_LOOP_SIZE: usize = 160;
+/// The whole `BoolLoopConstants` block: those, then one sampling word per texture slot (`xenos::glsl::TEXTURE_WORDS_BASE`).
+const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 4;
+
+/// Exponent bias of a `Resolve` (`D3DRESOLVE_EXPONENTBIAS`: bits 26-31 of its flags, signed). Far Cry 3 stores its
+/// HDR scene with -5 and samples it with +2.
+fn resolve_exponent(flags: u32) -> i32 {
+    flags as i32 >> 26
+}
 
 fn vkerr(e: vk::Result) -> String {
     format!("{e:?}")
@@ -895,7 +903,11 @@ impl Gpu {
                 }
             }
         }
-        self.copy_to_texture(from, dest, src, at)
+        self.copy_to_texture(from, dest, src, at)?;
+        if let Some(i) = self.images.get_mut(&dest) {
+            i.resolve_exp = resolve_exponent(flags);
+        }
+        Ok(())
     }
 
     /// Depth read-back: the depth aspect copied through the ring into a texture of 32-bit floats.
@@ -1031,7 +1043,9 @@ impl Gpu {
 
     /// Marks texture `dest` as holding rendered pixels and records which memory it stands for.
     fn note_resolved(&mut self, dest: u32) {
-        self.images.get_mut(&dest).unwrap().resolved = true;
+        let img = self.images.get_mut(&dest).unwrap();
+        img.resolved = true;
+        img.resolve_exp = 0;
         let base = decode::read_texture_header(dest).base;
         if crate::native::log_frame() {
             eprintln!("[gpu]    resolved dest {dest:#x} base {base:#x}");
@@ -1133,22 +1147,75 @@ impl Gpu {
         Ok(())
     }
 
-    fn sample_view(&mut self, key: u32, swz: Option<[u8; 4]>) -> Result<vk::ImageView, String> {
-        let code = swz.unwrap_or([0, 1, 2, 3]);
+    /// How the shader must treat what it samples from image `key` through fetch constant `fc`: whether the view
+    /// is the SNORM twin of the image's format, and the slot's sampling word (`xenos::glsl::TEXTURE_WORDS_BASE`).
+    ///
+    /// The fetch constant's signs belong to the texture's components, but the view's swizzle already reorders them,
+    /// so the word holds the sign of each component the shader receives (constants 0/1 of the swizzle: unsigned).
+    /// `swizzled` is false for an image written by a Resolve, which holds the shader's output as it was (a gamma
+    /// target is not encoded on write here, so decoding it on read would darken it twice): no sign is applied to it.
+    /// Floating-point and depth formats are not converted either. Signed (1) components use the SNORM view when
+    /// every component the shader receives is signed and the format has a twin, else they are read unsigned.
+    /// The exponent adjust applies to every format, on top of the bias of the Resolve that wrote the image.
+    fn sampling_word(&mut self, key: u32, fc: &TextureFetch, swizzled: bool) -> (bool, u32) {
+        let img = &self.images[&key];
+        let bias = if img.resolved { img.resolve_exp } else { 0 };
+        let exp = ((fc.exp_adjust + bias).clamp(-32, 31) as u32 & 63) << 8;
+        let fmt = img.format;
+        let fixed_point = !matches!(fmt, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
+        if !swizzled || !fixed_point {
+            return (false, exp);
+        }
+        let mut post = [0u8; 4];
+        let mut real = 0;
+        for (i, p) in post.iter_mut().enumerate() {
+            let c = match fc.swizzle[i] {
+                c @ 0..=3 => c as usize,
+                4 | 5 => continue,
+                _ => i,
+            };
+            *p = fc.sign[c];
+            real += 1;
+        }
+        let signed = post.iter().filter(|&&s| s == 1).count();
+        let mut snorm = false;
+        if signed > 0 {
+            if signed == real && crate::res::snorm_twin(fmt).is_some() {
+                snorm = true;
+            } else {
+                crate::native::warn_once(&format!("a signed texture of format {fmt:?} is read unsigned (mixed signs or no SNORM twin)"));
+            }
+            for p in post.iter_mut().filter(|p| **p == 1) {
+                *p = 0;
+            }
+        }
+        (snorm, post.iter().enumerate().fold(exp, |w, (i, &p)| w | (p as u32) << (2 * i)))
+    }
+
+    fn sample_view(&mut self, key: u32, swz: Option<[u8; 4]>, snorm: bool) -> Result<vk::ImageView, String> {
+        let mut code = swz.unwrap_or([0, 1, 2, 3]);
         let img = self.images.get_mut(&key).ok_or("no image")?;
+        let format = if snorm { crate::res::snorm_twin(img.format).unwrap_or(img.format) } else { img.format };
+        if snorm {
+            code[0] |= 0x80;
+        }
         if let Some(v) = img.views.get(&code) {
             return Ok(*v);
         }
+        code[0] &= 0x7F;
         use vk::ComponentSwizzle as C;
         let m = vk::ComponentMapping { r: swizzle(code[0], C::R), g: swizzle(code[1], C::G), b: swizzle(code[2], C::B), a: swizzle(code[3], C::A) };
         let ci = vk::ImageViewCreateInfo::default()
             .image(img.image)
             .view_type(if img.is_volume() { vk::ImageViewType::TYPE_3D } else if img.is_cube() { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D })
-            .format(img.format)
+            .format(format)
             .components(m)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if img.is_cube() { 6 } else { 1 } });
         // SAFETY: valid image.
         let v = unsafe { self.device.create_image_view(&ci, None) }.map_err(vkerr)?;
+        if snorm {
+            code[0] |= 0x80;
+        }
         img.views.insert(code, v);
         Ok(v)
     }
@@ -1539,7 +1606,8 @@ impl Gpu {
         swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + t::DEV_PS_CONSTANTS, UBO_SIZE), 2);
 
         // Boolean and loop constants: the device's register shadows of 0x4900.. (8 words) and 0x4908.. (32 words).
-        let bl_off = self.ring_alloc(BOOL_LOOP_SIZE, 256)?;
+        let bl_off = self.ring_alloc(BL_BLOCK_SIZE, 256)?;
+        self.ring_slice(bl_off + BOOL_LOOP_SIZE, BL_BLOCK_SIZE - BOOL_LOOP_SIZE).fill(0);
         swap_copy(self.ring_slice(bl_off, BOOL_LOOP_SIZE), guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE), 2);
 
         if crate::native::log_frame() && std::env::var_os("WN_BL_LOG").is_some() {
@@ -1567,6 +1635,8 @@ impl Gpu {
             slot: u32,
             view: vk::ImageView,
             sampler: vk::Sampler,
+            /// The slot's sampling word (`xenos::glsl::TEXTURE_WORDS_BASE`).
+            word: u32,
         }
         let mut bound = Vec::new();
         for s in &samplers {
@@ -1604,9 +1674,9 @@ impl Gpu {
             let want_cube = s.dimension == "Cube";
             let dummy = |me: &mut Gpu| -> Result<Bound, String> {
                 let key = if want_cube { DUMMY_CUBE } else if want_volume { DUMMY_3D } else { DUMMY };
-                let view = me.sample_view(key, None)?;
+                let view = me.sample_view(key, None, false)?;
                 me.transition(key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                Ok(Bound { slot, view, sampler: me.r.default_sampler })
+                Ok(Bound { slot, view, sampler: me.r.default_sampler, word: 0 })
             };
             if obj == 0 {
                 bound.push(dummy(self)?);
@@ -1670,9 +1740,13 @@ impl Gpu {
             self.end_rendering_if_layout_differs(obj, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             self.transition(obj, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             let use_swz = !self.images[&obj].resolved;
-            let view = self.sample_view(obj, use_swz.then_some(fc.swizzle))?;
+            let (snorm, word) = self.sampling_word(obj, &fc, use_swz);
+            let view = self.sample_view(obj, use_swz.then_some(fc.swizzle), snorm)?;
             let sampler = self.sampler(&fc)?;
-            bound.push(Bound { slot, view, sampler });
+            bound.push(Bound { slot, view, sampler, word });
+        }
+        for b in &bound {
+            self.ring_slice(bl_off + BOOL_LOOP_SIZE + 4 * b.slot as usize, 4).copy_from_slice(&b.word.to_le_bytes());
         }
 
         lap.lap(4);
@@ -1707,7 +1781,7 @@ impl Gpu {
         let bi = [
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
-            vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: BOOL_LOOP_SIZE as u64 },
+            vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: BL_BLOCK_SIZE as u64 },
         ];
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = bound
             .iter()
@@ -1807,6 +1881,13 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_exponent_bias() {
+        assert_eq!(resolve_exponent(0xEC00_0000), -5);
+        assert_eq!(resolve_exponent(0x2C00_0000), 11);
+        assert_eq!(resolve_exponent(0x0000_0302), 0);
+    }
 
     #[test]
     fn endian_swaps() {

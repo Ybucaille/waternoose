@@ -33,6 +33,9 @@ pub struct GpuImage {
     pub layout: vk::ImageLayout,
     /// Written by a `Resolve`: holds true RGBA, not the memory order of a CPU-filled texture.
     pub resolved: bool,
+    /// Exponent bias of the `Resolve` that wrote it (`D3DRESOLVE_EXPONENTBIAS`). The pixels are held unscaled: the
+    /// bias is added to the fetch constant's exponent adjust when the image is sampled.
+    pub resolve_exp: i32,
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
@@ -190,6 +193,20 @@ pub fn format_bytes(f: vk::Format) -> usize {
     }
 }
 
+/// The SNORM format sharing the layout of the UNORM texture format `f` (a view of two's complement data).
+pub fn snorm_twin(f: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match f {
+        F::R8_UNORM => F::R8_SNORM,
+        F::R8G8_UNORM => F::R8G8_SNORM,
+        F::R8G8B8A8_UNORM => F::R8G8B8A8_SNORM,
+        F::R16_UNORM => F::R16_SNORM,
+        F::R16G16_UNORM => F::R16G16_SNORM,
+        F::R16G16B16A16_UNORM => F::R16G16B16A16_SNORM,
+        _ => return None,
+    })
+}
+
 fn is_compressed(f: vk::Format) -> bool {
     matches!(f, vk::Format::BC1_RGBA_UNORM_BLOCK | vk::Format::BC2_UNORM_BLOCK | vk::Format::BC3_UNORM_BLOCK)
 }
@@ -303,7 +320,10 @@ impl Gpu {
                 .device
                 .create_image(
                     &vk::ImageCreateInfo::default()
-                        .flags(if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+                        .flags(
+                            (if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+                                | (if matches!(kind, Kind::Texture { .. }) && snorm_twin(format).is_some() { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() }),
+                        )
                         .image_type(if volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                         .format(format)
                         .extent(vk::Extent3D { width: w, height: h, depth: if cube { 1 } else { d } })
@@ -330,7 +350,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, memory, width: w, height: h, depth: d, format, kind, samples, bytes: req.size, used: 0 }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, resolve_exp: 0, memory, width: w, height: h, depth: d, format, kind, samples, bytes: req.size, used: 0 }
         };
         let mut img = img;
         img.used = tick;

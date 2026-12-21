@@ -81,6 +81,10 @@ pub struct TextureFetch {
     pub aniso: u32,
     pub mip_min: u32,
     pub mip_max: u32,
+    /// Signedness of the x, y, z, w components (dword 0 bits 2-9: 0 unsigned, 1 signed, 2 biased, 3 gamma).
+    pub sign: [u8; 4],
+    /// Exponent adjust of the sampled value (dword 3 bits 13-18, signed: the result is scaled by 2^n).
+    pub exp_adjust: i32,
     /// Data dimension (dword 5 bits 9-10): 0 = 1D, 1 = 2D, 2 = 3D, 3 = cube.
     pub dimension: u32,
     pub packed_mips: bool,
@@ -116,6 +120,8 @@ impl TextureFetch {
             aniso: (w[3] >> 25) & 7,
             mip_min: (w[4] >> 2) & 0xF,
             mip_max: (w[4] >> 6) & 0xF,
+            sign: [((w[0] >> 2) & 3) as u8, ((w[0] >> 4) & 3) as u8, ((w[0] >> 6) & 3) as u8, ((w[0] >> 8) & 3) as u8],
+            exp_adjust: (((w[3] >> 13) & 0x3F) as i32) << 26 >> 26,
             dimension,
             packed_mips: (w[5] >> 11) & 1 != 0,
             mip_base: (w[5] >> 12) << 12,
@@ -422,6 +428,16 @@ pub fn read_vertex_elements(p: u32) -> Vec<VertexElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_fetch_signs_and_exponent() {
+        let w0 = 0x8000_0000 | (3 << 2) | (3 << 4) | (3 << 6) | (1 << 8) | 2;
+        let f = TextureFetch::decode([w0, 6, (7 << 13) | 7, (0x3F << 13) | (1 << 19), 0, 1 << 9]);
+        assert_eq!(f.sign, [3, 3, 3, 1]);
+        assert_eq!(f.exp_adjust, -1);
+        let g = TextureFetch::decode([2, 6, 0, 3 << 13, 0, 1 << 9]);
+        assert_eq!((g.sign, g.exp_adjust), ([0; 4], 3));
+    }
 
     #[test]
     fn texture_fetch_constant() {
