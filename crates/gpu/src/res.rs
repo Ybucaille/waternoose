@@ -114,6 +114,18 @@ pub fn texture_format(code: u32) -> Option<vk::Format> {
     })
 }
 
+/// The floating-point format of the 16-bit fixed-point texture formats 24 (16), 25 (16_16) and 26 (16_16_16_16), held when a
+/// Resolve writes a floating-point target into them: the console's fixed-point values span -32..32, which UNORM would clip
+/// at 1. A texture the CPU filled keeps the UNORM format of [`texture_format`].
+pub fn float_texture_format(code: u32) -> Option<vk::Format> {
+    match code {
+        24 => Some(vk::Format::R16_SFLOAT),
+        25 => Some(vk::Format::R16G16_SFLOAT),
+        26 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        _ => None,
+    }
+}
+
 /// Vulkan format of a colour render target from its `RB_COLOR_INFO` format (bits 16-19, `ColorRenderTargetFormat`):
 /// 0 8_8_8_8, 1 8_8_8_8_GAMMA, 2 2_10_10_10, 3 2_10_10_10_FLOAT, 4 16_16, 5 16_16_16_16, 6 16_16_FLOAT,
 /// 7 16_16_16_16_FLOAT, 10 2_10_10_10_AS_10_10_10_10, 12 2_10_10_10_FLOAT_AS_16_16_16_16, 14 32_FLOAT,
@@ -220,7 +232,10 @@ impl Gpu {
 
     /// Like [`Gpu::texture_image`], from fetch constant words `f` (image key `obj`).
     pub fn texture_image_from(&mut self, obj: u32, f: &TextureFetch) -> Result<&GpuImage, String> {
-        let fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
+        let mut fmt = texture_format(f.format).ok_or_else(|| format!("texture {obj:#x}: unhandled format {}", f.format))?;
+        if f.dimension < 2 && self.r.float_dest.contains(&obj) {
+            fmt = float_texture_format(f.format).unwrap_or(fmt);
+        }
         match f.dimension {
             2 => self.ensure_image_3d(obj, (f.width, f.height, f.depth), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: true, cube: false }),
             3 => self.ensure_image_3d(obj, (f.width, f.height, 6), fmt, Kind::Texture { tiled: f.tiled, format: f.format, volume: false, cube: true }),
@@ -426,6 +441,18 @@ mod tests {
         assert_eq!(texture_format(54), Some(vk::Format::R16G16B16A16_SFLOAT));
         assert_eq!(texture_format(23), Some(vk::Format::R32_SFLOAT));
         assert_eq!(texture_format(53), Some(vk::Format::R8G8B8A8_UNORM));
+    }
+
+    #[test]
+    fn float_resolve_targets() {
+        use vk::Format as F;
+        assert_eq!(texture_format(26), Some(F::R16G16B16A16_UNORM));
+        assert_eq!(float_texture_format(26), Some(F::R16G16B16A16_SFLOAT));
+        assert_eq!(float_texture_format(25), Some(F::R16G16_SFLOAT));
+        assert_eq!(float_texture_format(24), Some(F::R16_SFLOAT));
+        assert_eq!(float_texture_format(6), None);
+        // The float twin has the layout of the format the colour target of the same width uses.
+        assert_eq!(float_texture_format(26), Some(colour_format(7)));
     }
 
     #[test]

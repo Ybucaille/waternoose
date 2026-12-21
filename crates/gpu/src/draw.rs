@@ -140,6 +140,9 @@ pub struct Renderer {
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
     pub(crate) resolved_base: HashMap<u32, u32>,
+    /// Texture objects of a 16-bit fixed-point format (24-26) that received a Resolve from a floating-point target: held as
+    /// floats while they stay resolved (see `res::float_texture_format`).
+    pub(crate) float_dest: std::collections::HashSet<u32>,
     /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
@@ -273,6 +276,7 @@ impl Renderer {
                 cpu_hash: HashMap::new(),
                 cpu_checked: HashMap::new(),
                 resolved_base: HashMap::new(),
+                float_dest: Default::default(),
                 edram_writer: HashMap::new(),
                 drawn: Default::default(),
                 active: None,
@@ -902,6 +906,10 @@ impl Gpu {
                     from = w;
                 }
             }
+        }
+        let src_float = matches!(self.images[&from].format, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
+        if src_float && crate::res::float_texture_format(decode::read_texture_header(dest).format).is_some() {
+            self.r.float_dest.insert(dest);
         }
         self.copy_to_texture(from, dest, src, at)?;
         if let Some(i) = self.images.get_mut(&dest) {
@@ -1717,6 +1725,19 @@ impl Gpu {
                 crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
                 bound.push(dummy(self)?);
                 continue;
+            }
+            // A float resolve target that is not resolved (recreated after an eviction) is read from guest memory again:
+            // back to the format of a CPU-filled texture, once.
+            if self.r.float_dest.contains(&obj) && !self.images[&obj].resolved {
+                self.r.float_dest.remove(&obj);
+                if let Err(e) = match &hdr_override {
+                    Some(f) => self.texture_image_from(obj, f),
+                    None => self.texture_image(obj),
+                } {
+                    crate::native::warn_once(&format!("texture {obj:#x}: {e}"));
+                    bound.push(dummy(self)?);
+                    continue;
+                }
             }
             let (is_volume, is_cube, resolved) = {
                 let i = &self.images[&obj];
