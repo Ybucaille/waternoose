@@ -628,8 +628,11 @@ pub fn clear(c: &mut PPCContext) {
 }
 
 /// `BeginTiling(dev, flags, tileCount, tileRects, pClearColor (D3DVECTOR4), z, stencil)`. Flag bit 0 is
-/// `D3DTILING_SKIP_FIRST_TILE_CLEAR` (guest `0x9802B038`: it skips the clear of the first tile); the animation
-/// passes 1 after its first frame, relying on its background quad to overwrite colour and depth.
+/// `D3DTILING_SKIP_FIRST_TILE_CLEAR` (guest `0x9802B038`: it skips the clear of the first tile). The pair of tiles is
+/// one 1280x720 target here and is always cleared: the animation passes 1 after its first frame, relying on its
+/// background quad to overwrite colour and depth, so a clear is harmless there; Far Cry 3's G-buffer passes 1 every
+/// frame and draws on the depth it holds (reversed z, gequal), so without the clear the depth of an earlier frame
+/// rejects every draw of a scene with no sky (its depth resolves to 1.0 everywhere and the G-buffer stays black).
 pub fn begin_tiling(c: &mut PPCContext) {
     let _d = DRAW.lock().unwrap();
     log_consumer("BeginTiling", c);
@@ -646,7 +649,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
         let ch = |k: u32| ((f32::from_bits(mem::r32(p + 4 * k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xFF;
         ch(3) << 24 | ch(0) << 16 | ch(1) << 8 | ch(2)
     };
-    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, flags & 1 == 0, colour, z, stencil));
+    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, true, colour, z, stencil));
     noop(c);
 }
 
