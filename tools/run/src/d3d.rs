@@ -78,6 +78,12 @@ fn kind_of(name: &str) -> Kind {
         "DrawVertices" => Native(native::draw_vertices),
         "DrawIndexedVertices" => Native(native::draw_indexed_vertices),
         "Resolve" => Native(native::resolve),
+        // Far Cry 3 only (`CMD_BUFFER_ENTRIES`): command-buffer contexts record, `Run` replays.
+        "BeginCommandBuffer" => Wrap(native::begin_command_buffer),
+        "EndCommandBuffer" => Wrap(native::end_command_buffer),
+        "RunCommandBuffers" => Wrap(native::run_command_buffers),
+        "SubmitCommandBuffer" => Wrap(native::submit_command_buffer),
+        "SubmitJob" => Either(native::wait_job_run),
         "BlockUntilFence" | "BlockUntilIdle" => Either(native::wait),
         _ => Guest,
     }
@@ -100,6 +106,14 @@ const OPTIONAL: [&str; 7] = [
     "CreateVertexShader",
     "DrawVerticesUP",
 ];
+
+/// The command-buffer entry points of Far Cry 3's Direct3D (XDK 21173, the module `default`; the boot animation,
+/// dash and xam have no command buffers, so `sigs` does not know them): `BeginCommandBuffer(dev, cb, flags,
+/// inherit, persist, tiles, tileCount)`, `EndCommandBuffer(dev)`, `RunCommandBuffers(parent, cbs, predication,
+/// count, flags)` (appends buffers to a parent buffer) and `SubmitCommandBuffer(dev, parent, flags, ...)` (the main
+/// device executes a parent; its one call site is `0x83325470`) and, from the game's own code, `SubmitJob(frame, index)`:
+/// locks the job, submits its parent buffer, unlocks (the job's run takes the same lock). Each starts with `mflr r12`, which `setup` checks.
+const CMD_BUFFER_ENTRIES: [(&str, u32); 5] = [("BeginCommandBuffer", 0x8366_BB40), ("EndCommandBuffer", 0x8366_CD68), ("RunCommandBuffers", 0x8366_CB78), ("SubmitCommandBuffer", 0x8366_C4C8), ("SubmitJob", 0x8333_3338)];
 
 /// Which calls the trace counts and logs: the animation's code (`In`) or whatever is not D3D's own (`Outside`).
 #[derive(Clone)]
@@ -162,7 +176,7 @@ pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted
     }
     for (name, addr) in extra {
         if !slots.iter().any(|s| s.addr == *addr) {
-            slots.push(Slot { name: name.clone(), addr: *addr, kind: Guest, real: AtomicUsize::new(0), calls: AtomicU64::new(0), internal: AtomicU64::new(0) });
+            slots.push(Slot { name: name.clone(), addr: *addr, kind: kind_of(name), real: AtomicUsize::new(0), calls: AtomicU64::new(0), internal: AtomicU64::new(0) });
         }
     }
     let index = MODULES.iter().position(|m| m.get().is_none()).ok_or("too many modules with D3D shims")?;
@@ -439,7 +453,15 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
         } else {
             Vec::new()
         };
-        let extra = { let mut e = extra; e.extend(extra_probe); e };
+        let mut extra = { let mut e = extra; e.extend(extra_probe); e };
+        if img.module == "default" {
+            for (name, addr) in CMD_BUFFER_ENTRIES {
+                if img.word(addr) != Some(0x7D88_02A6) {
+                    return Err(format!("d3d default: {name} is not at {addr:#x} (no `mflr r12` there)"));
+                }
+                extra.insert(0, (name.to_string(), addr));
+            }
+        }
         (Counted::Outside(lo..hi + 0x1000), extra)
     };
     install(&img.module, dir, &table, counted, &extra, slot, xam_slot)

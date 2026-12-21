@@ -1571,7 +1571,7 @@ impl Gpu {
         let mut bound = Vec::new();
         for s in &samplers {
             let slot = s.fetch_constant;
-            let mut obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            let mut obj = st.texture(slot);
             // A texture header may alias memory an earlier Resolve wrote through another header: sample that image.
             if obj != 0 {
                 let h = decode::read_texture_header(obj);

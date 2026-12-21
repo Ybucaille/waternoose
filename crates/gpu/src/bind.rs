@@ -31,6 +31,8 @@ pub struct State {
     pub textures: [u32; 16],
     pub render_targets: [u32; 4],
     pub depth: u32,
+    /// Texture bindings of the command buffer being replayed: they replace `textures` (the main device's) while set.
+    pub tex_override: Option<[u32; 16]>,
 }
 
 impl State {
@@ -77,6 +79,10 @@ impl State {
             *s = Stream { vb, offset, stride };
         }
     }
+    /// The texture object bound to a sampler slot (the replayed command buffer's, if one is being replayed).
+    pub fn texture(&self, slot: u32) -> u32 {
+        self.tex_override.as_ref().unwrap_or(&self.textures).get(slot as usize).copied().unwrap_or(0)
+    }
     pub fn set_texture(&mut self, slot: u32, tex: u32) {
         if let Some(s) = self.textures.get_mut(slot as usize) {
             *s = tex;
@@ -109,6 +115,13 @@ mod tests {
         s.set_texture(3, 0x1032_F2C0);
         s.set_render_target(0, 0x103E_6FD0);
         assert_eq!((s.textures[3], s.render_targets[0]), (0x1032_F2C0, 0x103E_6FD0));
+        assert_eq!(s.texture(3), 0x1032_F2C0);
+        let mut o = [0u32; 16];
+        o[3] = 0x77;
+        s.tex_override = Some(o);
+        assert_eq!((s.texture(3), s.texture(4), s.texture(99)), (0x77, 0, 0));
+        s.tex_override = None;
+        assert_eq!(s.texture(3), 0x1032_F2C0);
         s.create_decl(0x1032_C780, vec![VertexElement::decode(0, 0x002A_23B9, 0)]);
         assert_eq!(s.elements(0x1032_C780).unwrap().len(), 1);
         assert!(s.elements(0).is_none());

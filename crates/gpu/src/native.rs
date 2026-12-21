@@ -2,6 +2,7 @@
 //! the live context of the guest call.
 
 use crate::bind::State;
+use crate::cmdbuf::Recorder;
 use crate::d3d17559 as t;
 use crate::decode::{self, Shadows};
 use crate::draw::{self, Source};
@@ -9,11 +10,34 @@ use crate::vk::Gpu;
 use runtime::{mem, PPCContext};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 /// Bindings recorded by the wrapped setters. Lock order: `STATE` before `GPU`.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Command buffers: what context devices record between Begin and End, and the texture bindings of those devices
+/// (`crate::cmdbuf`). Lock order: `DRAW`, `RECORDER` (never held across a draw), `STATE`, `GPU`.
+static RECORDER: std::sync::LazyLock<Mutex<Recorder<Op>>> = std::sync::LazyLock::new(|| Mutex::new(Recorder::default()));
+/// Notified when a `RunCommandBuffers` gives a parent its children (a waiting `SubmitCommandBuffer`).
+static RUN_ARRIVED: Condvar = Condvar::new();
+static CB_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Serialises the sequences that set the shared bindings and then draw (a draw of the main device and the replay
+/// of a command buffer from another thread must not interleave).
+static DRAW: Mutex<()> = Mutex::new(());
+/// Counters of the command-buffer path (`WN_CB_LOG=1` also logs each Begin, End and Run).
+static CB_BEGUN: AtomicU64 = AtomicU64::new(0);
+static CB_RUNS: AtomicU64 = AtomicU64::new(0);
+static CB_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static CB_RECORDED: AtomicU64 = AtomicU64::new(0);
+static CB_REPLAYED: AtomicU64 = AtomicU64::new(0);
+/// `WN_CB_STAT=1`: counters printed every 50 frames (see `cb_stat`).
+static CB_ENDED: AtomicU64 = AtomicU64::new(0);
+static CB_ENDED_OPS: AtomicU64 = AtomicU64::new(0);
+static CB_RUN_MISSING: AtomicU64 = AtomicU64::new(0);
+static CB_WAIT_LATE: AtomicU64 = AtomicU64::new(0);
+static CB_DIRECT: AtomicU64 = AtomicU64::new(0);
+static CB_EMPTY_BY_LR: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static CB_STAT_LAST: Mutex<[u64; 12]> = Mutex::new([0; 12]);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FENCE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -53,7 +77,20 @@ pub fn device() -> u32 {
 }
 
 /// Wrap hook of `Direct3D_CreateDevice`: the guest built the device struct, create the native device.
-pub fn create_device(_c: &mut PPCContext, _args: &[u64; 8]) {
+///
+/// Device type 2 is a command-buffer context (Far Cry 3 creates eight beside the main device): it is only
+/// registered, it has no ring of its own to watch.
+pub fn create_device(_c: &mut PPCContext, args: &[u64; 8]) {
+    if u(args[1]) == 2 {
+        let dev = mem::r32(u(args[5]));
+        if dev != 0 {
+            RECORDER.lock().unwrap().register_context(dev);
+            if cb_log() {
+                eprintln!("[cb] context device {dev:#x} created on {}", thread_name());
+            }
+        }
+        return;
+    }
     let mut g = GPU.lock().unwrap();
     if g.is_none() {
         match Gpu::new(crate::config()) {
@@ -202,6 +239,7 @@ pub fn swap(c: &mut PPCContext) {
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
     fps_log(frame);
+    cb_stat(frame);
     if std::env::var_os("WN_SWAP_TRACE").is_some() {
         // Debug: which thread presents, and D3D's fence/segment bookkeeping at that moment.
         let d = device();
@@ -263,16 +301,31 @@ pub fn create_declaration(c: &mut PPCContext, a: &[u64; 8]) {
     with_state(|s| s.create_decl(obj, elems));
 }
 
+/// True for the wrapped setters of a context device: its bindings live in its own device structure (snapshotted
+/// by every recorded operation), and the shared bindings are the main device's.
+fn on_context(a: &[u64; 8]) -> bool {
+    RECORDER.lock().unwrap().is_context(u(a[0]))
+}
+
 /// `SetStreamSource(dev, stream, vb, offset, stride, dirtyMask)`.
 pub fn set_stream_source(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     with_state(|s| s.set_stream(u(a[1]), u(a[2]), u(a[3]), u(a[4])));
 }
 
 pub fn set_indices(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     with_state(|s| s.indices = u(a[1]));
 }
 
 pub fn set_vertex_declaration(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     with_state(|s| s.decl = u(a[1]));
 }
 
@@ -297,12 +350,18 @@ fn bind_shader(obj: u32) {
 }
 
 pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     let obj = u(a[1]);
     bind_shader(obj);
     with_state(|s| s.vs = obj);
 }
 
 pub fn set_pixel_shader(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     let obj = u(a[1]);
     bind_shader(obj);
     with_state(|s| s.ps = obj);
@@ -310,11 +369,21 @@ pub fn set_pixel_shader(_c: &mut PPCContext, a: &[u64; 8]) {
 
 /// `SetTexture(dev, sampler, texture, pendingMask)`.
 pub fn set_texture(_c: &mut PPCContext, a: &[u64; 8]) {
+    {
+        let mut r = RECORDER.lock().unwrap();
+        if r.is_context(u(a[0])) {
+            r.set_texture(u(a[0]), u(a[1]), u(a[2]));
+            return;
+        }
+    }
     with_state(|s| s.set_texture(u(a[1]), u(a[2])));
 }
 
 /// `SetDepthStencilSurface(dev, surface)`.
 pub fn set_depth_stencil(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     with_state(|s| s.depth = u(a[1]));
     if log_frame() {
         eprintln!("[gpu] f{} SetDepthStencilSurface {:#x}", frame(), u(a[1]));
@@ -323,6 +392,9 @@ pub fn set_depth_stencil(_c: &mut PPCContext, a: &[u64; 8]) {
 
 /// Internal `SetRenderTarget(dev, index, surface)` (0x98024948).
 pub fn set_render_target(_c: &mut PPCContext, a: &[u64; 8]) {
+    if on_context(a) {
+        return;
+    }
     with_state(|s| s.set_render_target(u(a[1]), u(a[2])));
     if log_frame() {
         eprintln!("[gpu] f{} SetRenderTarget[{}] {:#x}", frame(), u(a[1]), u(a[2]));
@@ -431,10 +503,14 @@ fn describe_shadows(sh: &Shadows) -> String {
 /// One line per consumer call on the logged frames: current surfaces, bound shaders, textures and the
 /// register shadows. Creates the Vulkan images of what it mentions (the lookup batch 3 relies on).
 fn log_consumer(name: &str, c: &PPCContext) {
+    log_consumer_on(name, device(), [c.r[4] as u32, c.r[5] as u32, c.r[6] as u32, c.r[7] as u32]);
+}
+
+/// As [`log_consumer`], for the device structure `dev` (a replayed snapshot) and the call's registers r4..r7.
+fn log_consumer_on(name: &str, dev: u32, r: [u32; 4]) {
     if !log_frame() {
         return;
     }
-    let dev = device();
     sync_surfaces(dev);
     let mut st = STATE.lock().unwrap();
     let st = st.get_or_insert_with(State::default);
@@ -450,7 +526,7 @@ fn log_consumer(name: &str, c: &PPCContext) {
         let slots: Vec<u32> = sh.meta.samplers.iter().map(|s| s.fetch_constant).collect();
         let ps_index = sh.index;
         for slot in slots {
-            let obj = st.textures.get(slot as usize).copied().unwrap_or(0);
+            let obj = st.texture(slot);
             if obj == 0 {
                 continue;
             }
@@ -467,10 +543,10 @@ fn log_consumer(name: &str, c: &PPCContext) {
     eprintln!(
         "[gpu] f{} {name} r4..r7={:#x} {:#x} {:#x} {:#x} | rt0 {rt0} (dev {rt0_dev:#x}) ds {ds} (dev {ds_dev:#x}) | vs {vs} ps {ps} |{tex}",
         frame(),
-        c.r[4] as u32,
-        c.r[5] as u32,
-        c.r[6] as u32,
-        c.r[7] as u32
+        r[0],
+        r[1],
+        r[2],
+        r[3]
     );
     eprintln!("[gpu]    {}", describe_shadows(&Shadows::read(dev)));
     // The float constants the bound shaders declare (first 4 of each), read from the device structure.
@@ -538,9 +614,14 @@ fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
 
 /// `Clear(dev, count, rects, flags, color, z, stencil)`.
 pub fn clear(c: &mut PPCContext) {
-    log_consumer("Clear", c);
     let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
     let stencil = u(c.r[8]);
+    if record_with(u(c.r[3]), |snap, _| Op::Clear { rects: rects.clone(), flags, colour, z, stencil, snap }) {
+        c.r[3] = 0;
+        return;
+    }
+    let _d = DRAW.lock().unwrap();
+    log_consumer("Clear", c);
     sync_surfaces(device());
     with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z, stencil));
     noop(c);
@@ -550,6 +631,7 @@ pub fn clear(c: &mut PPCContext) {
 /// `D3DTILING_SKIP_FIRST_TILE_CLEAR` (guest `0x9802B038`: it skips the clear of the first tile); the animation
 /// passes 1 after its first frame, relying on its background quad to overwrite colour and depth.
 pub fn begin_tiling(c: &mut PPCContext) {
+    let _d = DRAW.lock().unwrap();
     log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
     let (p, stencil) = (u(c.r[7]), u(c.r[8]));
@@ -570,6 +652,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
 
 /// `EndTiling(dev, flags, resolveRects, destTexture, ...)`.
 pub fn end_tiling(c: &mut PPCContext) {
+    let _d = DRAW.lock().unwrap();
     log_consumer("EndTiling", c);
     let dest = u(c.r[6]);
     with_gpu("EndTiling", |g, _| g.end_tiling(dest));
@@ -578,7 +661,6 @@ pub fn end_tiling(c: &mut PPCContext) {
 
 /// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`.
 pub fn resolve(c: &mut PPCContext) {
-    log_consumer("Resolve", c);
     let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
     let rect = read_rects(1, u(c.r[5])).first().copied();
     // pDestPoint (two big-endian words, x then y): where the source rectangle lands in the texture; null = origin.
@@ -586,7 +668,18 @@ pub fn resolve(c: &mut PPCContext) {
         0 => (0, 0),
         p => (mem::r32(p), mem::r32(p + 4)),
     };
+    if record_with(u(c.r[3]), |snap, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, snap }) {
+        c.r[3] = 0;
+        return;
+    }
+    let _d = DRAW.lock().unwrap();
+    log_consumer("Resolve", c);
     sync_surfaces(device());
+    exec_resolve(flags, dest, rect, at, clear_colour, z);
+    noop(c);
+}
+
+fn exec_resolve(flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32) {
     with_gpu("Resolve", |g, st| {
         g.resolve(st, flags, dest, rect, at)?;
         // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL. During predicted tiling the tile loop is replayed by D3D
@@ -597,7 +690,6 @@ pub fn resolve(c: &mut PPCContext) {
         }
         Ok(())
     });
-    noop(c);
 }
 
 static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
@@ -636,14 +728,33 @@ fn sync_bindings(dev: u32) {
     });
 }
 
-fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
+fn draw_call(name: &'static str, c: &mut PPCContext, prim: u32, src: Source) {
     let t0 = std::time::Instant::now();
+    let dev_arg = u(c.r[3]);
+    if record_with(dev_arg, |snap, tex| {
+        // A pointer to the caller's vertices is only good until the call returns: keep a copy.
+        let up = match src {
+            Source::UserData { count, data, stride } => mem::try_read_bytes(data, count.saturating_mul(stride).min(REPLAY_VERTICES) as usize),
+            _ => None,
+        };
+        Op::Draw { name, prim, src, up, snap, tex }
+    }) {
+        record_time("record", t0);
+        c.r[3] = 0;
+        return;
+    }
+    CB_DIRECT.fetch_add(1, Ordering::Relaxed);
+    let _d = DRAW.lock().unwrap();
     let mut lap = draw::Lap::new();
     sync_bindings(device());
     log_consumer(name, c);
     lap.lap(10);
     record_time("sync", t0);
-    let dev = device();
+    exec_draw(name, device(), prim, src);
+    noop(c);
+}
+
+fn exec_draw(name: &str, dev: u32, prim: u32, src: Source) {
     with_gpu(name, |g, st| {
         if logging() {
             let k = format!("{name} {} {}", shader_name(Some(g), st.vs_container()), shader_name(Some(g), st.ps_container()));
@@ -651,7 +762,245 @@ fn draw_call(name: &str, c: &mut PPCContext, prim: u32, src: Source) {
         }
         g.draw(st, dev, prim, src)
     });
-    noop(c);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Command buffers (`crate::cmdbuf`).
+
+/// One recorded operation. `snap` is a copy of the context's device structure at that moment: a replay puts it in
+/// guest memory (`ReplayScratch`) and passes that address to the consumers where they expect the device.
+enum Op {
+    /// `up`: the vertices of a draw from a user pointer (`src` then holds no address).
+    Draw { name: &'static str, prim: u32, src: Source, up: Option<Vec<u8>>, snap: Snap, tex: [u32; 16] },
+    Clear { rects: Vec<draw::Rect>, flags: u32, colour: u32, z: f32, stencil: u32, snap: Snap },
+    Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, snap: Snap },
+}
+
+/// A copy of a device structure, shared by the consecutive operations that saw it unchanged.
+type Snap = std::sync::Arc<Vec<u8>>;
+
+/// How much of the device structure the consumers read (the last field is the vertex shader slot, `dev + 0x3310`).
+const SNAPSHOT_SIZE: u32 = 0x3400;
+
+fn cb_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WN_CB_LOG").is_some())
+}
+
+fn thread_name() -> String {
+    format!("{} (tid {})", std::thread::current().name().unwrap_or("?"), unsafe { libc::gettid() })
+}
+
+/// Appends the operation `make` builds to the recording of `dev`, if it has one (false: it does not, and the call
+/// runs now). `make` gets the device snapshot, shared with the previous operation while the device structure is
+/// unchanged, and the texture objects bound on the device (a context's own, the shared ones for any other).
+fn record_with(dev: u32, make: impl FnOnce(Snap, [u32; 16]) -> Op) -> bool {
+    if !RECORDER.lock().unwrap().is_recording(dev) {
+        return false;
+    }
+    let Some(now) = mem::try_read_bytes(dev, SNAPSHOT_SIZE as usize) else { return false };
+    let mut r = RECORDER.lock().unwrap();
+    let tex = if r.is_context(dev) { r.textures(dev) } else { STATE.lock().unwrap().as_ref().map_or([0; 16], |s| s.textures) };
+    let Some(rec) = r.recording_mut(dev) else { return false };
+    let snap = match &rec.last_snapshot {
+        Some(last) if **last == now => last.clone(),
+        _ => {
+            let s = Snap::new(now);
+            rec.last_snapshot = Some(s.clone());
+            s
+        }
+    };
+    let op = make(snap, tex);
+    r.push(dev, op);
+    CB_RECORDED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Guest memory a replay stands in for the recorded device (and user-pointer vertices): one set, used under `DRAW`.
+struct ReplayScratch {
+    dev: u32,
+    vertices: u32,
+}
+const REPLAY_VERTICES: u32 = 0x40_0000;
+
+fn replay_scratch() -> &'static ReplayScratch {
+    static S: OnceLock<ReplayScratch> = OnceLock::new();
+    S.get_or_init(|| ReplayScratch { dev: mem::sys_alloc(SNAPSHOT_SIZE, 0x1000), vertices: mem::sys_alloc(REPLAY_VERTICES, 0x1000) })
+}
+
+/// `BeginCommandBuffer(dev, cb, flags, inherit, persist, tiles, tileCount)`: the guest body ran (it initialises the
+/// buffer and the device); from here the context's drawing is recorded. The game passes no inherited or persistent
+/// state tags, so the buffer holds everything its draws need.
+pub fn begin_command_buffer(_c: &mut PPCContext, a: &[u64; 8]) {
+    let (dev, cb) = (u(a[0]), u(a[1]));
+    RECORDER.lock().unwrap().begin(dev, cb);
+    CB_BEGUN.fetch_add(1, Ordering::Relaxed);
+    if cb_log() {
+        eprintln!("[cb] f{} Begin dev {dev:#x} cb {cb:#x} flags {:#x} inherit {:#x} persist {:#x} on {}", frame(), u(a[2]), u(a[3]), u(a[4]), thread_name());
+    }
+}
+
+/// `EndCommandBuffer(dev)`: the recording is the buffer's list from now on.
+pub fn end_command_buffer(_c: &mut PPCContext, a: &[u64; 8]) {
+    let dev = u(a[0]);
+    let n = RECORDER.lock().unwrap().end(dev);
+    CB_ENDED.fetch_add(1, Ordering::Relaxed);
+    CB_ENDED_OPS.fetch_add(n.unwrap_or(0) as u64, Ordering::Relaxed);
+    if cb_log() {
+        eprintln!("[cb] f{} End dev {dev:#x} ops {n:?} on {}", frame(), thread_name());
+    }
+}
+
+/// `RunCommandBuffers(parent, children, predication, count, flags)`: the guest body writes indirect-buffer calls into
+/// the parent buffer's ring space; here the parent keeps the child list, to execute when it is submitted. Predicated
+/// runs (one per tile on the console) draw once: the scene goes into the whole tile buffer.
+pub fn run_command_buffers(_c: &mut PPCContext, a: &[u64; 8]) {
+    let (parent, cbs, count) = (u(a[0]), u(a[1]), u(a[3]).min(64));
+    let children: Vec<u32> = (0..count).map(|i| mem::r32(cbs + 4 * i)).collect();
+    let found = RECORDER.lock().unwrap().run(parent, &children);
+    RUN_ARRIVED.notify_all();
+    CB_RUNS.fetch_add(1, Ordering::Relaxed);
+    if found != children.len() {
+        CB_RUN_MISSING.fetch_add((children.len() - found) as u64, Ordering::Relaxed);
+        warn_once("RunCommandBuffers: a buffer was never recorded");
+    }
+    if cb_log() {
+        eprintln!("[cb] f{} Run parent {parent:#x} children {children:x?} predication {:#x} flags {:#x} on {}", frame(), u(a[2]), u(a[4]), thread_name());
+    }
+}
+
+/// The game's job submit (`SubmitJob(frame, index)`, run before its body): the main thread submits a job's parent buffer
+/// before the job has run its children into it, and the console's GPU waits for them in the ring. Nothing waits in the
+/// ring here, and the submit itself cannot wait (the game calls it holding the job's lock, which the job's run takes),
+/// so the wait is here, before the lock. Returns false: the game's body runs.
+pub fn wait_job_run(c: &mut PPCContext) -> bool {
+    let (frame_obj, index) = (u(c.r[3]), u(c.r[4]));
+    let jobs = mem::r32(frame_obj + 240);
+    let job = if jobs == 0 { 0 } else { mem::r32(jobs + 4 * index) };
+    if job == 0 {
+        return false;
+    }
+    let parent = mem::r32(job + 8);
+    let t0 = std::time::Instant::now();
+    let arrived = crate::cmdbuf::wait_fresh(&RECORDER, &RUN_ARRIVED, parent, std::time::Duration::from_millis(500));
+    record_time("job wait", t0);
+    if !arrived {
+        CB_WAIT_LATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if !arrived && cb_log() {
+        eprintln!("[cb] f{} job {job:#x} (parent {parent:#x}) was not run within 500 ms on {}", frame(), thread_name());
+    }
+    false
+}
+
+/// `SubmitCommandBuffer(dev, parent, flags, ...)` (the XDK's `RunCommandBuffer` on the main device): the parent's
+/// children execute now, on the calling thread, in the order of the main thread's own calls.
+pub fn submit_command_buffer(c: &mut PPCContext, a: &[u64; 8]) {
+    let parent = u(a[1]);
+    let list = RECORDER.lock().unwrap().submit(parent);
+    let Some(list) = list else {
+        CB_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        {
+            let lr = c.lr as u32;
+            let known = RECORDER.lock().unwrap().knows(parent);
+            let lr = if known { lr } else { lr | 1 }; // odd: a parent no Run ever named
+            let mut v = CB_EMPTY_BY_LR.lock().unwrap();
+            match v.iter_mut().find(|e| e.0 == lr) {
+                Some(e) => e.1 += 1,
+                None => v.push((lr, 1)),
+            }
+        }
+        if cb_log() {
+            eprintln!("[cb] f{} Submit parent {parent:#x}: no run since the last submit, nothing to execute on {}", frame(), thread_name());
+        }
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let mut n = 0;
+    {
+        let _d = DRAW.lock().unwrap();
+        for buf in &list {
+            for op in &buf.ops {
+                replay(op);
+            }
+            n += buf.ops.len();
+        }
+    }
+    CB_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    record_time("replay", t0);
+    if cb_log() {
+        eprintln!("[cb] f{} Submit parent {parent:#x} buffers {} ops {n} flags {:#x} {:#x} {:#x} on {}", frame(), list.len(), u(a[2]), u(a[3]), u(a[4]), thread_name());
+    }
+}
+
+/// `WN_CB_STAT=1`: one line every 50 frames with the command-buffer counters of those frames.
+fn cb_stat(frame: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("WN_CB_STAT").is_some()) || !frame.is_multiple_of(50) {
+        return;
+    }
+    let now = [
+        CB_BEGUN.load(Ordering::Relaxed),
+        CB_ENDED.load(Ordering::Relaxed),
+        CB_ENDED_OPS.load(Ordering::Relaxed),
+        CB_RECORDED.load(Ordering::Relaxed),
+        CB_RUNS.load(Ordering::Relaxed),
+        CB_RUN_MISSING.load(Ordering::Relaxed),
+        CB_SUBMITS.load(Ordering::Relaxed),
+        CB_TIMEOUTS.load(Ordering::Relaxed),
+        CB_REPLAYED.load(Ordering::Relaxed),
+        CB_WAIT_LATE.load(Ordering::Relaxed),
+        CB_DIRECT.load(Ordering::Relaxed),
+        0,
+    ];
+    let mut last = CB_STAT_LAST.lock().unwrap();
+    let d: Vec<u64> = (0..12).map(|i| now[i] - last[i]).collect();
+    *last = now;
+    let (lost, over) = {
+        let r = RECORDER.lock().unwrap();
+        (r.lost_unrun, r.run_overwritten)
+    };
+    let lr: Vec<String> = CB_EMPTY_BY_LR.lock().unwrap().iter().map(|(l, n)| format!("{l:#x}:{n}")).collect();
+    eprintln!(
+        "[cbstat] f{frame} /50f: begun {} ended {} (ops {}) recorded {} | runs {} (children missing {}) submits {} empty {} replayed {} | wait-expired {} direct-draws {} | cumulative lost-unrun buffers {} ops {}, runs overwritten before a submit {} (ops {}) | empty (odd lr: parent never run) by lr [{}]",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], lost.0, lost.1, over.0, over.1, lr.join(" ")
+    );
+}
+
+fn replay(op: &Op) {
+    CB_REPLAYED.fetch_add(1, Ordering::Relaxed);
+    let scratch = replay_scratch();
+    let put = |snap: &Snap| {
+        mem::write_bytes(scratch.dev, snap);
+        scratch.dev
+    };
+    match op {
+        Op::Draw { name, prim, src, up, snap, tex } => {
+            let dev = put(snap);
+            let src = match (src, up) {
+                (Source::UserData { count, stride, .. }, Some(bytes)) => {
+                    mem::write_bytes(scratch.vertices, bytes);
+                    Source::UserData { count: *count, data: scratch.vertices, stride: *stride }
+                }
+                (s, _) => *s,
+            };
+            sync_bindings(dev);
+            with_state(|s| s.tex_override = Some(*tex));
+            if log_frame() {
+                log_consumer_on(&format!("cb:{name} {prim} {src:?}"), dev, [0; 4]);
+            }
+            exec_draw(name, dev, *prim, src);
+            with_state(|s| s.tex_override = None);
+        }
+        Op::Clear { rects, flags, colour, z, stencil, snap } => {
+            sync_surfaces(put(snap));
+            with_gpu("Clear", |g, st| g.clear(st, rects, *flags, *colour, *z, *stencil));
+        }
+        Op::Resolve { flags, dest, rect, at, clear_colour, z, snap } => {
+            sync_surfaces(put(snap));
+            exec_resolve(*flags, *dest, *rect, *at, *clear_colour, *z);
+        }
+    }
 }
 
 /// `DrawVerticesUP(dev, prim, vertexCount, pData, stride)`.
@@ -662,26 +1011,33 @@ pub fn draw_vertices_up(c: &mut PPCContext) {
 
 /// `BeginVertices(dev, prim, vertexCount, stride)` returns a write pointer. The guest body reserves room in the
 /// command ring and writes the vertices inline in its PM4; nothing here reads the ring, so the vertices go to a
-/// scratch buffer and `EndVertices` draws them (XUI draws all its text this way).
+/// scratch buffer (one per device: contexts record from several threads) and `EndVertices` draws them (XUI draws
+/// all its text this way).
 pub fn begin_vertices(c: &mut PPCContext) {
-    static SCRATCH: OnceLock<u32> = OnceLock::new();
     const SCRATCH_SIZE: u32 = 0x10_0000;
-    let (prim, count, stride) = (u(c.r[4]), u(c.r[5]), u(c.r[6]));
-    let buf = *SCRATCH.get_or_init(|| mem::sys_alloc(SCRATCH_SIZE, 0x1000));
+    let (dev, prim, count, stride) = (u(c.r[3]), u(c.r[4]), u(c.r[5]), u(c.r[6]));
+    let mut p = PENDING_BEGIN.lock().unwrap();
+    let buf = *p.scratch.entry(dev).or_insert_with(|| mem::sys_alloc(SCRATCH_SIZE, 0x1000));
     if count.saturating_mul(stride) > SCRATCH_SIZE {
         eprintln!("[gpu] BeginVertices: {count} vertices of {stride} bytes do not fit the scratch buffer");
     }
-    *PENDING_BEGIN.lock().unwrap() = Some((prim, count, stride, buf));
+    p.pending.insert(dev, (prim, count, stride, buf));
     c.r[3] = u64::from(buf);
 }
 
 /// `EndVertices(dev)`: draws what `BeginVertices` handed out.
 pub fn end_vertices(c: &mut PPCContext) {
-    let Some((prim, count, stride, buf)) = PENDING_BEGIN.lock().unwrap().take() else { return };
+    let Some((prim, count, stride, buf)) = PENDING_BEGIN.lock().unwrap().pending.remove(&u(c.r[3])) else { return };
     draw_call("EndVertices", c, prim, Source::UserData { count, data: buf, stride });
 }
 
-static PENDING_BEGIN: Mutex<Option<(u32, u32, u32, u32)>> = Mutex::new(None);
+#[derive(Default)]
+struct Pending {
+    /// Per device: the draw `BeginVertices` announced (primitive, vertex count, stride, scratch buffer).
+    pending: std::collections::HashMap<u32, (u32, u32, u32, u32)>,
+    scratch: std::collections::HashMap<u32, u32>,
+}
+static PENDING_BEGIN: std::sync::LazyLock<Mutex<Pending>> = std::sync::LazyLock::new(|| Mutex::new(Pending::default()));
 
 /// `DrawVertices(dev, prim, startVertex, vertexCount)`.
 pub fn draw_vertices(c: &mut PPCContext) {
@@ -701,6 +1057,17 @@ pub fn report() -> String {
         for (k, n) in m {
             eprintln!("[gpu] draws {k}: {n}");
         }
+    }
+    if cb_log() || CB_BEGUN.load(Ordering::Relaxed) > 0 {
+        eprintln!(
+            "[cb] {} buffers begun, {} runs, {} submits ({} without a run), {} operations recorded, {} replayed",
+            CB_BEGUN.load(Ordering::Relaxed),
+            CB_RUNS.load(Ordering::Relaxed),
+            CB_SUBMITS.load(Ordering::Relaxed),
+            CB_TIMEOUTS.load(Ordering::Relaxed),
+            CB_RECORDED.load(Ordering::Relaxed),
+            CB_REPLAYED.load(Ordering::Relaxed)
+        );
     }
     format!(
         "[gpu] {} frames presented, {} fence mailbox updates",
