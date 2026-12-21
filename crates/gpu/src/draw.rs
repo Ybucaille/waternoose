@@ -36,7 +36,11 @@ const UBO_SIZE: usize = 4096;
 /// Boolean constants (8 words) and loop constants (32 words) of both stages, copied from the device as is.
 const BOOL_LOOP_SIZE: usize = 160;
 /// The whole `BoolLoopConstants` block: those, then one sampling word per texture slot (`xenos::glsl::TEXTURE_WORDS_BASE`).
-const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 4;
+/// Constants block: the loop and boolean words, the 16 per-slot sampling words, then one `uvec4` per indexed vertex fetch
+/// and the vertex bias (`xenos::glsl::INDEXED_WORDS_BASE`).
+const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 4 + 16 * (xenos::glsl::MAX_INDEXED_FETCHES as usize + 1);
+/// Most bytes of a vertex stream copied for the fetches that index it with a computed register.
+const INDEXED_STREAM_CAP: usize = 1 << 20;
 
 /// Exponent bias of a `Resolve` (`D3DRESOLVE_EXPONENTBIAS`: bits 26-31 of its flags, signed). Far Cry 3 stores its
 /// HDR scene with -5 and samples it with +2.
@@ -167,6 +171,9 @@ pub struct Renderer {
     _ring_mem: vk::DeviceMemory,
     ring_ptr: *mut u8,
     ring_off: usize,
+    /// Copies of whole vertex streams in the ring for indexed fetches: (guest address, length) to (hash of the guest bytes,
+    /// ring offset). Emptied when the ring restarts.
+    indexed_streams: HashMap<(u32, usize), (u64, usize)>,
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
@@ -261,6 +268,7 @@ impl Renderer {
                         vk::BufferUsageFlags::VERTEX_BUFFER
                             | vk::BufferUsageFlags::INDEX_BUFFER
                             | vk::BufferUsageFlags::UNIFORM_BUFFER
+                            | vk::BufferUsageFlags::STORAGE_BUFFER
                             | vk::BufferUsageFlags::TRANSFER_SRC
                             | vk::BufferUsageFlags::TRANSFER_DST,
                     ),
@@ -282,6 +290,8 @@ impl Renderer {
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
                 // boolean and loop constants of both stages (`xenos::glsl::BOOL_LOOP_BINDING`)
                 vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS),
+                // the upload ring as `uint[]`, read by the vertex fetches indexed with a computed register
+                vk::DescriptorSetLayoutBinding::default().binding(xenos::glsl::VERTEX_DATA_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
             ];
             for i in 0..16 {
                 b.push(vk::DescriptorSetLayoutBinding::default().binding(16 + i).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS));
@@ -292,6 +302,7 @@ impl Renderer {
             let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(vkerr)?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 3 * MAX_SETS },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 16 * MAX_SETS },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 16 * MAX_SETS },
             ];
@@ -314,6 +325,7 @@ impl Renderer {
                 _ring_mem: mem,
                 ring_ptr,
                 ring_off: 0,
+                indexed_streams: HashMap::new(),
                 set_layout,
                 pipe_layout,
                 pool,
@@ -465,6 +477,7 @@ impl Gpu {
             self.device.reset_descriptor_pool(self.r.pool, vk::DescriptorPoolResetFlags::empty()).map_err(vkerr)?;
         }
         self.r.ring_off = 0;
+        self.r.indexed_streams.clear();
         self.r.chunk_draws = 0;
         self.r.recording = true;
         if let Some(p) = self.r.prof.as_mut() {
@@ -1569,6 +1582,29 @@ impl Gpu {
         Ok(p)
     }
 
+    /// Where vertex stream `stream` of a draw lives: guest address of its first byte (the stream's offset included),
+    /// stride in bytes, and the bytes the buffer holds from there (0: unknown).
+    fn stream_source(&self, st: &State, dev: u32, src: Source, stream: u32, instr_stride: Option<u32>) -> Result<(u32, u32, u32), String> {
+        if let Source::UserData { data, stride, count } = src {
+            return Ok((data, stride, count.saturating_mul(stride)));
+        }
+        let s = st.streams[stream as usize % 16];
+        // D3D patches fetch instructions only when the stream was set by `SetStreamSource`; a
+        // vertex fetch constant the guest wrote itself carries no stride but the instruction's.
+        let stride = if s.stride != 0 { s.stride } else { 4 * instr_stride.unwrap_or(0) };
+        if s.vb != 0 {
+            let vb = decode::read_vertex_buffer(s.vb);
+            Ok((vb.address + s.offset, stride, vb.size.saturating_sub(s.offset)))
+        } else {
+            let fc = dev + t::DEV_STREAM_REMAINING - 4 - 8 * stream;
+            let (w0, w1) = (mem::r32(fc), mem::r32(fc + 4));
+            if w0 & 3 != 3 || w0 & 0x1FFF_FFFC == 0 {
+                return Err(format!("stream {stream} has no vertex buffer ({w0:#x} {w1:#x})"));
+            }
+            Ok((mem::physical_to_view(w0 & 0x1FFF_FFFC, 0), stride, ((w1 >> 2) & 0xFF_FFFF) * 4))
+        }
+    }
+
     /// One draw call of `prim` (Xenos primitive code) with the current state.
     pub fn draw(&mut self, st: &State, dev: u32, prim: u32, src: Source) -> Result<(), String> {
         let mut lap = Lap::new();
@@ -1655,8 +1691,10 @@ impl Gpu {
         };
         // Draws index sparsely into big shared buffers: upload only the vertices the indices reach (renumbered)
         // rather than the whole min..max range, which cost hundreds of MB of ring per frame.
+        // (not when a fetch indexes the stream with a computed register: the guest index must stay recoverable)
+        let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
         let mut gather: Option<Vec<u32>> = None;
-        if let (Some(idx), Source::Indexed { base_vertex, .. }) = (indices.as_mut(), src) {
+        if let (Some(idx), Source::Indexed { base_vertex, .. }) = (indices.as_mut().filter(|_| !has_indexed), src) {
             let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0) as usize;
             let range = vcount as usize;
             if range > 64 {
@@ -1696,6 +1734,8 @@ impl Gpu {
         // Streams used by the attributes: upload their vertex ranges.
         let mut stream_off: HashMap<u32, (usize, u32)> = HashMap::new(); // stream -> (ring offset, stride)
         let mut attrs = Vec::new();
+        // Words of the indexed fetches (`xenos::glsl::INDEXED_WORDS_BASE`), by slot.
+        let mut indexed_words: Vec<[u32; 4]> = Vec::new();
         for (i, va) in vattrs.iter().enumerate() {
             let found = va.usage.and_then(|u| elements.iter().find(|e| u32::from(e.usage) == u && e.usage_index == 0));
             // A usage the declaration lacks is patched by D3D (`0x9803F8B0`, unmatched path) into an unsigned
@@ -1714,28 +1754,44 @@ impl Gpu {
                     .or_else(|| elements.first())
                     .ok_or_else(|| format!("no declaration element for location {}", va.location))?,
             };
-            let fmt = crate::res::vertex_format_ty(el.ty).ok_or_else(|| format!("vertex format {}", el.format()))?;
             let stream = u32::from(el.stream);
-            if let std::collections::hash_map::Entry::Vacant(v) = stream_off.entry(stream) {
-                let (base, stride) = match src {
-                    Source::UserData { data, stride, .. } => (data, stride),
+            if let Some(slot) = va.indexed {
+                // The shader indexes this stream with a computed register (instanced geometry): it reads the stream
+                // from the storage buffer, so the whole stream from its start is copied, not the draw's vertices.
+                let (base, stride, avail) = self.stream_source(st, dev, src, stream, va.stride)?;
+                if stride == 0 {
+                    return Err(format!("stream {stream} stride 0"));
+                }
+                let mut len = if avail == 0 { INDEXED_STREAM_CAP } else { avail as usize };
+                if len > INDEXED_STREAM_CAP {
+                    crate::native::warn_once(&format!("indexed vertex stream {stream} is {len} bytes: only the first {INDEXED_STREAM_CAP} are readable"));
+                    len = INDEXED_STREAM_CAP;
+                }
+                len -= len % stride as usize;
+                let g = guest_bytes(base, len);
+                let h = hash_bytes(g);
+                let off = match self.r.indexed_streams.get(&(base, len)) {
+                    Some(&(hh, o)) if hh == h => o,
                     _ => {
-                        let s = st.streams[stream as usize % 16];
-                        // D3D patches fetch instructions only when the stream was set by `SetStreamSource`; a
-                        // vertex fetch constant the guest wrote itself carries no stride but the instruction's.
-                        let stride = if s.stride != 0 { s.stride } else { 4 * va.stride.unwrap_or(0) };
-                        if s.vb != 0 {
-                            (decode::read_vertex_buffer(s.vb).address + s.offset, stride)
-                        } else {
-                            let fc = dev + t::DEV_STREAM_REMAINING - 4 - 8 * stream;
-                            let (w0, w1) = (mem::r32(fc), mem::r32(fc + 4));
-                            if w0 & 3 != 3 || w0 & 0x1FFF_FFFC == 0 {
-                                return Err(format!("stream {stream} has no vertex buffer ({w0:#x} {w1:#x})"));
-                            }
-                            (mem::physical_to_view(w0 & 0x1FFF_FFFC, 0), stride)
-                        }
+                        let o = self.ring_alloc(len, 16)?;
+                        RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                        swap_copy(self.ring_slice(o, len), g, 2);
+                        self.r.indexed_streams.insert((base, len), (h, o));
+                        o
                     }
                 };
+                if !matches!(el.ty & 0x3F, 6 | 7 | 25 | 26 | 31 | 32 | 36 | 37 | 38 | 57) {
+                    crate::native::warn_once(&format!("indexed vertex fetch of format {} reads zero", el.ty & 0x3F));
+                }
+                if indexed_words.len() <= slot as usize {
+                    indexed_words.resize(slot as usize + 1, [0; 4]);
+                }
+                indexed_words[slot as usize] = [(off + usize::from(el.offset)) as u32, stride, len as u32 / stride, el.ty];
+                continue;
+            }
+            let fmt = crate::res::vertex_format_ty(el.ty).ok_or_else(|| format!("vertex format {}", el.format()))?;
+            if let std::collections::hash_map::Entry::Vacant(v) = stream_off.entry(stream) {
+                let (base, stride, _) = self.stream_source(st, dev, src, stream, va.stride)?;
                 if stride == 0 {
                     return Err(format!("stream {stream} stride 0"));
                 }
@@ -2007,6 +2063,18 @@ impl Gpu {
         for b in &bound {
             self.ring_slice(bl_off + BOOL_LOOP_SIZE + 4 * b.slot as usize, 4).copy_from_slice(&b.word.to_le_bytes());
         }
+        // Indexed vertex fetches: one `uvec4` per slot, then the guest index of the draw's vertex 0 (`r0.x`).
+        if has_indexed {
+            let n = vattrs.iter().filter_map(|a| a.indexed).max().map_or(0, |m| m as usize + 1);
+            let base = bl_off + BOOL_LOOP_SIZE + 64;
+            for (k, w) in indexed_words.iter().enumerate() {
+                for (j, x) in w.iter().enumerate() {
+                    self.ring_slice(base + 16 * k + 4 * j, 4).copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            let bias = if rect || matches!(src, Source::UserData { .. }) { 0 } else { first_vertex };
+            self.ring_slice(base + 16 * n, 4).copy_from_slice(&bias.to_le_bytes());
+        }
 
         lap.lap(4);
         // Target and state.
@@ -2041,6 +2109,7 @@ impl Gpu {
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: BL_BLOCK_SIZE as u64 },
+            vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: RING_SIZE as u64 },
         ];
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = bound
             .iter()
@@ -2051,6 +2120,7 @@ impl Gpu {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[0..1]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[1..2]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[2..3]),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(xenos::glsl::VERTEX_DATA_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi[3..4]),
         ];
         for (k, b) in bound.iter().enumerate() {
             w.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(16 + b.slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii[k]));

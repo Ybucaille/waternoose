@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Version of the runtime shader translation; the on-disk cache (`<shader dir>/rt-v<N>/`) is keyed by microcode
 /// hash only, so bump this whenever `xenos` translates differently to drop stale SPIR-V.
-pub const RT_CACHE_VERSION: u32 = 7;
+pub const RT_CACHE_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -31,6 +31,8 @@ pub struct VertexAttr {
     pub stride: Option<u32>,
     /// Dword offset written in the fetch instruction (absent: 0).
     pub offset: u32,
+    /// Slot of a fetch the shader reads from the vertex data buffer (indexed with a computed register): no vertex input.
+    pub indexed: Option<u32>,
 }
 
 /// One `sampler` line: the image is at binding `texture_binding`, the sampler at `sampler_binding`.
@@ -93,6 +95,7 @@ impl Meta {
                     usage: kv(&t, "usage").and_then(num),
                     stride: kv(&t, "stride").and_then(num),
                     offset: kv(&t, "offset").and_then(num).unwrap_or(0),
+                    indexed: kv(&t, "indexed").and_then(num),
                 }),
                 "sampler" => m.samplers.push(SamplerUse {
                     texture_binding: need("texture_binding")?,

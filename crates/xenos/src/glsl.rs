@@ -34,6 +34,15 @@ pub const BOOL_LOOP_BINDING: u32 = 2;
 /// (after the view's swizzle; 0 unsigned = unchanged, 2 biased = `2x - 1`, 3 PWL gamma to linear; 1, signed, is done
 /// by the view's SNORM format), bits 8-13 the signed exponent adjust (the result is scaled by `2^n`).
 pub const TEXTURE_WORDS_BASE: u32 = 40;
+/// Binding of the read-only storage buffer (`uint[]`, the draw's upload ring) that indexed vertex fetches read.
+pub const VERTEX_DATA_BINDING: u32 = 3;
+/// First `uvec4` of `bl[]` holding the per-fetch words of the indexed vertex fetches (`bl[14 + k]`, `k` = the `indexed=`
+/// slot of the `vertex_attr` line): x byte address of element 0 of the stream in the buffer, y stride in bytes, z number of
+/// whole vertices available, w the declaration element's `ty` (bits 0-5 format, 0x100 signed, 0x200 integer). The `uvec4`
+/// after the last slot holds the vertex bias in x: the guest index of vertex 0 of the draw, added to `r0.x`.
+pub const INDEXED_WORDS_BASE: u32 = 14;
+/// Most indexed fetches in one vertex shader.
+pub const MAX_INDEXED_FETCHES: u32 = 16;
 
 /// The result of translating one shader.
 #[derive(Clone, Debug)]
@@ -85,6 +94,9 @@ struct VertexAttr {
     stride: u32,
     /// Dword offset of the fetch instruction inside the vertex.
     offset: i32,
+    /// Slot of an indexed fetch (its index is a computed register, not the vertex number): read explicitly from the
+    /// vertex data buffer instead of a vertex attribute.
+    indexed: Option<u32>,
 }
 
 struct Gen<'a> {
@@ -105,6 +117,13 @@ struct Gen<'a> {
     /// Fetch constant of the last full vertex fetch (what a mini fetch reuses).
     last_full_fetch: Option<u32>,
     last_full_stride: u32,
+    /// Index group (`vix<g>` variable) of the last full fetch when it is indexed.
+    last_full_group: Option<u32>,
+    index_groups: u32,
+    indexed_slots: u32,
+    /// Instruction addresses (of the program) that may write `r0.x`, and whether the program loops.
+    r0x_writers: Vec<usize>,
+    has_loop: bool,
     uses_lod_state: bool,
     point_size_written: bool,
     /// Boolean and loop constants read (indices, per stage).
@@ -113,6 +132,47 @@ struct Gen<'a> {
     /// A register is addressed relative to `aL`: registers live in an array.
     rel_regs: bool,
 }
+
+/// GLSL of the indexed vertex fetches: little-endian reads of the byte-swapped stream copy in `vfb` and the decoding of
+/// the declaration element's format the way a Vulkan vertex attribute would (missing components 0, 0, 0, 1).
+const INDEXED_FETCH_GLSL: &str = r#"uint wnb(uint a) { return (vfb[a >> 2u] >> ((a & 3u) * 8u)) & 255u; }
+uint wnh(uint a) { return wnb(a) | (wnb(a + 1u) << 8u); }
+uint wnw(uint a) { return wnh(a) | (wnh(a + 2u) << 16u); }
+float wnc(uint v, uint bits, bool sg, bool it) {
+    if (sg) {
+        int s = int(v << (32u - bits)) >> (32u - bits);
+        return it ? float(s) : max(float(s) / float((1u << (bits - 1u)) - 1u), -1.0);
+    }
+    return it ? float(v) : float(v) / float((1u << bits) - 1u);
+}
+vec4 wnfetch(uint ix, uvec4 p) {
+    if (ix >= p.z) return vec4(0.0);
+    uint a = p.x + ix * p.y;
+    uint fmt = p.w & 63u;
+    bool sg = (p.w & 256u) != 0u;
+    bool it = (p.w & 512u) != 0u;
+    vec4 r = vec4(0.0, 0.0, 0.0, 1.0);
+    if (fmt == 6u) {
+        for (uint k = 0u; k < 4u; k++) r[k] = wnc(wnb(a + k), 8u, sg, it);
+    } else if (fmt == 7u) {
+        uint w = wnw(a);
+        r = vec4(wnc(w & 1023u, 10u, sg, it), wnc((w >> 10u) & 1023u, 10u, sg, it), wnc((w >> 20u) & 1023u, 10u, sg, it), wnc(w >> 30u, 2u, sg, it));
+    } else if (fmt == 25u || fmt == 26u) {
+        uint n = fmt == 25u ? 2u : 4u;
+        for (uint k = 0u; k < n; k++) r[k] = wnc(wnh(a + 2u * k), 16u, sg, it);
+    } else if (fmt == 31u) {
+        r = vec4(unpackHalf2x16(wnw(a)), 0.0, 1.0);
+    } else if (fmt == 32u) {
+        r = vec4(unpackHalf2x16(wnw(a)), unpackHalf2x16(wnw(a + 4u)));
+    } else if (fmt == 36u || fmt == 37u || fmt == 38u || fmt == 57u) {
+        uint n = fmt == 36u ? 1u : (fmt == 37u ? 2u : (fmt == 57u ? 3u : 4u));
+        for (uint k = 0u; k < n; k++) r[k] = uintBitsToFloat(wnw(a + 4u * k));
+    } else {
+        return vec4(0.0);
+    }
+    return r;
+}
+"#;
 
 fn comp_ch(k: usize) -> char {
     ['x', 'y', 'z', 'w'][k]
@@ -188,6 +248,11 @@ impl<'a> Gen<'a> {
             depth_written: false,
             last_full_fetch: None,
             last_full_stride: 0,
+            last_full_group: None,
+            index_groups: 0,
+            indexed_slots: 0,
+            r0x_writers: Vec::new(),
+            has_loop: false,
             uses_lod_state: false,
             point_size_written: false,
             bool_consts: BTreeSet::new(),
@@ -286,7 +351,31 @@ impl<'a> Gen<'a> {
         self.body.push('\n');
     }
 
+    /// Finds the instructions that may write `r0.x` (a vertex shader starts with the vertex number there).
+    fn scan_r0x_writers(&mut self, p: &Program) {
+        self.has_loop = p.cf.iter().any(|c| matches!(c.op, CfOp::LoopStart { .. }));
+        let kind = self.kind;
+        let writes = |r: &AluResult| r.target == Target::Register && r.mask & 1 != 0 && (r.index == 0 || r.mode != IndexMode::Absolute);
+        for (i, ins) in p.instrs.iter().enumerate() {
+            let w = match ins {
+                Some(Instr::Alu(a)) => {
+                    (!a.vector_is_default_nop(kind) && a.vector_result(kind).map_or(true, |r| writes(&r)))
+                        || (!a.scalar_is_default_nop(kind) && a.scalar_result(kind).map_or(true, |r| writes(&r)))
+                }
+                Some(Instr::VertexFetch(v)) => (v.dest == 0 || v.dest_rel) && matches!(v.dest_swizzle[0], FetchDest::Comp(_)),
+                Some(Instr::TextureFetch(t)) => (t.dest == 0 || t.dest_rel) && matches!(t.dest_swizzle[0], FetchDest::Comp(_)),
+                None => false,
+            };
+            if w {
+                self.r0x_writers.push(i);
+            }
+        }
+    }
+
     fn program(&mut self, p: &Program) -> Result<()> {
+        if self.kind == ShaderKind::Vertex {
+            self.scan_r0x_writers(p);
+        }
         // Forward jumps are lowered to a pending target: `jmp` holds the control-flow index being skipped to
         // (0: running), every clause runs only while it is 0, and a label clears it on arrival.
         let mut targets = BTreeSet::new();
@@ -416,6 +505,12 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// A full vertex fetch is indexed when its index is not the vertex number: another register, or `r0.x` after
+    /// something may have rewritten it (anything earlier in the program, or anything at all in a loop).
+    fn fetch_is_indexed(&self, index: usize, v: &VertexFetch) -> bool {
+        v.src_rel || v.src != 0 || v.src_comp != Sw::X || self.r0x_writers.iter().any(|&w| w < index || self.has_loop)
+    }
+
     fn vertex_fetch(&mut self, index: usize, v: &VertexFetch) -> Result<()> {
         if v.predicated {
             return unsupported("predicated vfetch");
@@ -429,6 +524,20 @@ impl<'a> Gen<'a> {
         } else {
             self.last_full_fetch = Some(v.fetch_constant);
             self.last_full_stride = v.stride;
+            self.last_full_group = None;
+            if self.fetch_is_indexed(index, v) {
+                if v.src_rel {
+                    return unsupported("relative vfetch index");
+                }
+                // The index is captured now: the destination may overwrite the register before a mini fetch.
+                let g = self.index_groups;
+                self.index_groups += 1;
+                self.last_full_group = Some(g);
+                let src = self.reg(v.src);
+                let x = format!("{src}.{}", v.src_comp.ch());
+                let f = if v.index_rounded { format!("floor({x} + 0.5)") } else { format!("floor({x})") };
+                self.line(format!("{{ float fi = {f}; vix{g} = fi > 0.0 ? uint(min(fi, 4294967040.0)) : 0u; }}"));
+            }
             v.fetch_constant
         };
         let location = self.attrs.len() as u32;
@@ -440,7 +549,16 @@ impl<'a> Gen<'a> {
                 FetchDest::Comp(c) => c.ch(),
             })
             .collect();
-        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle, stride: self.last_full_stride, offset: v.offset });
+        let indexed = self.last_full_group.map(|_| self.indexed_slots);
+        self.attrs.push(VertexAttr { location, instr: index, fetch_constant, dest: v.dest, swizzle, stride: self.last_full_stride, offset: v.offset, indexed });
+        if let (Some(k), Some(g)) = (indexed, self.last_full_group) {
+            if k >= MAX_INDEXED_FETCHES {
+                return unsupported("too many indexed vertex fetches");
+            }
+            self.indexed_slots += 1;
+            self.line(format!("vec4 vf{k} = wnfetch(vix{g}, bl[{}]);", INDEXED_WORDS_BASE + k));
+            return self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vf{k}"), "");
+        }
         self.fetch_store(v.dest, v.dest_rel, &v.dest_swizzle, &format!("vin_{location}"), "")
     }
 
@@ -847,8 +965,13 @@ impl<'a> Gen<'a> {
             let b = if ps { PS_CONSTANTS_BINDING } else { VS_CONSTANTS_BINDING };
             let _ = writeln!(s, "layout(set = 0, binding = {b}, std140) uniform FloatConstants {{ vec4 fc[256]; }};");
         }
-        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() || !self.samplers.is_empty() {
-            let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[14]; }};");
+        let bl_len = if self.indexed_slots > 0 { INDEXED_WORDS_BASE + self.indexed_slots + 1 } else { 14 };
+        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() || !self.samplers.is_empty() || self.indexed_slots > 0 {
+            let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[{bl_len}]; }};");
+        }
+        if self.indexed_slots > 0 {
+            let _ = writeln!(s, "layout(std430, set = 0, binding = {VERTEX_DATA_BINDING}) readonly buffer VertexData {{ uint vfb[]; }};");
+            s.push_str(INDEXED_FETCH_GLSL);
         }
         for &n in &self.literal_consts {
             let i = (n - (256 - self.literal_count())) as usize * 4;
@@ -865,7 +988,7 @@ impl<'a> Gen<'a> {
             let _ = writeln!(s, "layout(set = 0, binding = {}) uniform {ty} tex{t};", TEXTURE_BINDING_BASE + t);
             let _ = writeln!(s, "layout(set = 0, binding = {}) uniform sampler smp{t};", SAMPLER_BINDING_BASE + t);
         }
-        for a in &self.attrs {
+        for a in self.attrs.iter().filter(|a| a.indexed.is_none()) {
             let _ = writeln!(s, "layout(location = {}) in vec4 vin_{};", a.location, a.location);
         }
         for &i in &interp_in {
@@ -921,7 +1044,14 @@ impl<'a> Gen<'a> {
             }
         }
         if !ps {
-            s.push_str("    r0.x = float(gl_VertexIndex);\n");
+            if self.indexed_slots > 0 {
+                let _ = writeln!(s, "    r0.x = float(gl_VertexIndex) + float(bl[{}].x);", INDEXED_WORDS_BASE + self.indexed_slots);
+                for g in 0..self.index_groups {
+                    let _ = writeln!(s, "    uint vix{g} = 0u;");
+                }
+            } else {
+                s.push_str("    r0.x = float(gl_VertexIndex);\n");
+            }
         }
         if self.uses_lod_state {
             s.push_str("    float tex_lod = 0.0;\n    vec3 tex_gh = vec3(0.0);\n    vec3 tex_gv = vec3(0.0);\n");
@@ -977,6 +1107,9 @@ impl<'a> Gen<'a> {
             }
             if a.offset > 0 {
                 let _ = write!(m, " offset={}", a.offset);
+            }
+            if let Some(k) = a.indexed {
+                let _ = write!(m, " indexed={k}");
             }
             let _ = writeln!(m, " format=from_draw");
         }
@@ -1386,5 +1519,78 @@ mod tests {
         let t = translate_parts(ShaderKind::Pixel, &prog, &ctab(), &[], &[]).unwrap();
         assert!(t.glsl.contains("tex_gh = vec3(r0.x, r0.y, r0.z);"), "{}", t.glsl);
         assert!(t.glsl.contains("textureGrad(sampler2D(tex2, smp2), vec2(r0.x, r0.y), tex_gh.xy, tex_gv.xy)"), "{}", t.glsl);
+    }
+
+    /// Words of a `vfetch` of `dest` (all components) from `src.comp`, fetch constant 95, format `fmt`.
+    fn vfetch_words(dest: u32, src: u32, comp: u32, mini: bool, fmt: u32, stride: u32) -> [u32; 3] {
+        [src << 5 | dest << 12 | 31 << 20 | comp << 30, (1 << 3 | 2 << 6 | 3 << 9) | fmt << 16 | (mini as u32) << 30, stride]
+    }
+
+    /// One exec clause of instructions, each an ALU instruction or a fetch (`true`).
+    fn mixed_program(kind: ShaderKind, ins: &[(bool, [u32; 3])]) -> Program {
+        let seq: u32 = ins.iter().enumerate().map(|(i, (f, _))| (*f as u32) << (2 * i)).sum();
+        let mut words = vec![1 | (ins.len() as u32) << 12 | seq << 16, 0x2000, 0];
+        for (_, w) in ins {
+            words.extend_from_slice(w);
+        }
+        Program::decode(&words, kind).unwrap()
+    }
+
+    fn translate_vs(ins: &[(bool, [u32; 3])]) -> Translation {
+        // The position export a vertex shader needs to validate.
+        let mut ins = ins.to_vec();
+        ins.push((false, alu_words(ADD, NOP_SCALAR, true, 62, 0xF, 0, 0, [&src(true, 1), &src(true, 1), &src(true, 1)])));
+        let t = translate_parts(ShaderKind::Vertex, &mixed_program(ShaderKind::Vertex, &ins), &ctab(), &[], &[]).unwrap();
+        crate::spirv::glsl_to_spirv(&t.glsl, ShaderKind::Vertex).unwrap_or_else(|e| panic!("{e:?}\n{}", t.glsl));
+        t
+    }
+
+    #[test]
+    fn a_fetch_at_the_vertex_number_stays_an_attribute() {
+        let t = translate_vs(&[(true, vfetch_words(1, 0, 0, false, 38, 4))]);
+        assert!(t.glsl.contains("layout(location = 0) in vec4 vin_0;") && t.glsl.contains("r1.x = vin_0.x;"), "{}", t.glsl);
+        assert!(!t.glsl.contains("wnfetch(") && !t.glsl.contains("VertexData"), "{}", t.glsl);
+        assert!(!t.meta.contains("indexed="), "{}", t.meta);
+    }
+
+    #[test]
+    fn a_fetch_indexed_by_a_computed_register_reads_the_vertex_data_buffer() {
+        // Far Cry 3 instancing: the second fetch takes its index (r4.w) from the first vertex's data; its mini fetch follows it.
+        let t = translate_vs(&[
+            (true, vfetch_words(4, 0, 0, false, 26, 3)),
+            (true, vfetch_words(2, 4, 3, false, 57, 2)),
+            (true, vfetch_words(3, 0, 0, true, 38, 2)),
+        ]);
+        assert!(t.glsl.contains("layout(location = 0) in vec4 vin_0;") && !t.glsl.contains("vin_1"), "{}", t.glsl);
+        assert!(t.glsl.contains("vix0 = fi > 0.0") && t.glsl.contains("floor(r4.w)"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[14]);") && t.glsl.contains("vec4 vf1 = wnfetch(vix0, bl[15]);"), "{}", t.glsl);
+        assert!(t.glsl.contains("readonly buffer VertexData") && t.glsl.contains("uvec4 bl[17]"), "{}", t.glsl);
+        assert!(t.glsl.contains("r0.x = float(gl_VertexIndex) + float(bl[16].x);"), "{}", t.glsl);
+        assert!(t.meta.contains("location=1 instr=2") && t.meta.contains("indexed=0") && t.meta.contains("indexed=1"), "{}", t.meta);
+        assert_eq!(t.meta.matches("indexed=").count(), 2, "{}", t.meta);
+    }
+
+    #[test]
+    fn the_index_rounding_bit_picks_floor_of_x_plus_half() {
+        let mut w = vfetch_words(2, 4, 3, false, 38, 2);
+        w[1] |= 1 << 15;
+        let t = translate_vs(&[(true, w)]);
+        assert!(t.glsl.contains("floor(r4.w + 0.5)"), "{}", t.glsl);
+    }
+
+    #[test]
+    fn a_rewritten_vertex_number_makes_the_fetch_indexed() {
+        // r0.x = r0.x + r0.x, then a fetch at r0.x: the index is no longer the vertex number.
+        let add = alu_words(ADD, NOP_SCALAR, false, 0, 0b0001, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let t = translate_vs(&[(false, add), (true, vfetch_words(1, 0, 0, false, 37, 4))]);
+        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[14]);") && t.glsl.contains("floor(r0.x)"), "{}", t.glsl);
+        assert!(!t.glsl.contains("in vec4 vin_"), "{}", t.glsl);
+        // A write to another register or component leaves it alone.
+        let add = alu_words(ADD, NOP_SCALAR, false, 0, 0b0010, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
+        let t = translate_vs(&[(false, add), (true, vfetch_words(1, 0, 0, false, 37, 4))]);
+        assert!(t.glsl.contains("in vec4 vin_0;") && !t.glsl.contains("wnfetch("), "{}", t.glsl);
+        // A fetch writing r0.x counts for the fetches after it only.
+        let t = translate_vs(&[(true, vfetch_words(0, 0, 0, false, 37, 4)), (true, vfetch_words(1, 0, 0, false, 37, 4))]);
+        assert!(t.glsl.contains("in vec4 vin_0;") && !t.glsl.contains("vin_1") && t.meta.matches("indexed=").count() == 1, "{}", t.glsl);
     }
 }
