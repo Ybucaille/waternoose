@@ -612,10 +612,11 @@ fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
         .collect()
 }
 
-/// `Clear(dev, count, rects, flags, color, z, stencil)`.
+/// `Clear(dev, count, rects, flags, color, z, stencil)`. A float argument also takes up its general register: z is
+/// in f1, r8 holds leftovers and the stencil value is in r9 (callers of guest `0x9802ACE8` never set r8).
 pub fn clear(c: &mut PPCContext) {
     let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
-    let stencil = u(c.r[8]);
+    let stencil = u(c.r[9]);
     if record_with(u(c.r[3]), |snap, _| Op::Clear { rects: rects.clone(), flags, colour, z, stencil, snap }) {
         c.r[3] = 0;
         return;
@@ -637,7 +638,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
     let _d = DRAW.lock().unwrap();
     log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
-    let (p, stencil) = (u(c.r[7]), u(c.r[8]));
+    let (p, stencil) = (u(c.r[7]), u(c.r[9])); // r8 is shadowed by z (f1)
     if log_frame() {
         eprintln!("[gpu]    tiling tiles {tiles:?} flags {flags:#x} z {z} stencil {stencil:#x} clearcolour ptr {p:#x}");
     }
@@ -662,34 +663,36 @@ pub fn end_tiling(c: &mut PPCContext) {
     noop(c);
 }
 
-/// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`.
+/// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`: the stencil
+/// value is the tenth argument, on the stack at `r1+0x5C` (z, in f1, shadows the slot before it).
 pub fn resolve(c: &mut PPCContext) {
     let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
+    let stencil = mem::r32(u(c.r[1]) + 0x5C);
     let rect = read_rects(1, u(c.r[5])).first().copied();
     // pDestPoint (two big-endian words, x then y): where the source rectangle lands in the texture; null = origin.
     let at = match u(c.r[7]) {
         0 => (0, 0),
         p => (mem::r32(p), mem::r32(p + 4)),
     };
-    if record_with(u(c.r[3]), |snap, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, snap }) {
+    if record_with(u(c.r[3]), |snap, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, snap }) {
         c.r[3] = 0;
         return;
     }
     let _d = DRAW.lock().unwrap();
     log_consumer("Resolve", c);
     sync_surfaces(device());
-    exec_resolve(flags, dest, rect, at, clear_colour, z);
+    exec_resolve(flags, dest, rect, at, clear_colour, z, stencil);
     noop(c);
 }
 
-fn exec_resolve(flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32) {
+fn exec_resolve(flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32) {
     with_gpu("Resolve", |g, st| {
         g.resolve(st, flags, dest, rect, at)?;
         // D3DRESOLVE_CLEARRENDERTARGET / CLEARDEPTHSTENCIL. During predicted tiling the tile loop is replayed by D3D
         // on the console; here the scene is drawn once into the whole tile buffer, so a per-tile clear would wipe
         // the tiles still to be resolved.
         if flags & 0x300 != 0 && !g.tiling() {
-            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z, 0)?;
+            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z, stencil)?;
         }
         Ok(())
     });
@@ -776,7 +779,7 @@ enum Op {
     /// `up`: the vertices of a draw from a user pointer (`src` then holds no address).
     Draw { name: &'static str, prim: u32, src: Source, up: Option<Vec<u8>>, snap: Snap, tex: [u32; 16] },
     Clear { rects: Vec<draw::Rect>, flags: u32, colour: u32, z: f32, stencil: u32, snap: Snap },
-    Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, snap: Snap },
+    Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32, snap: Snap },
 }
 
 /// A copy of a device structure, shared by the consecutive operations that saw it unchanged.
@@ -999,9 +1002,9 @@ fn replay(op: &Op) {
             sync_surfaces(put(snap));
             with_gpu("Clear", |g, st| g.clear(st, rects, *flags, *colour, *z, *stencil));
         }
-        Op::Resolve { flags, dest, rect, at, clear_colour, z, snap } => {
+        Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, snap } => {
             sync_surfaces(put(snap));
-            exec_resolve(*flags, *dest, *rect, *at, *clear_colour, *z);
+            exec_resolve(*flags, *dest, *rect, *at, *clear_colour, *z, *stencil);
         }
     }
 }
