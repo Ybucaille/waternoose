@@ -118,6 +118,8 @@ and loop constants used; vertex attributes (location, fetch constant, dword offs
 instruction gives it); samplers (texture and sampler bindings, fetch constant, dimension, CTAB name); exports. Bindings: VS
 float constants set 0 binding 0, PS float constants set 0 binding 1, bool/loop constants binding 2,
 sampled images set 0 binding `16 + fetch constant`, samplers set 0 binding `32 + fetch constant`.
+A vertex shader ends by applying `bl[14]` (float bits: x y scale minus one, offset; zero: none) to the position:
+with `PA_CL_VTE_CNTL`'s viewport transform off, positions are pixels and this maps them back to clip space.
 
 ## 6. Validation
 

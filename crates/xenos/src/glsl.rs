@@ -36,11 +36,14 @@ pub const BOOL_LOOP_BINDING: u32 = 2;
 pub const TEXTURE_WORDS_BASE: u32 = 40;
 /// Binding of the read-only storage buffer (`uint[]`, the draw's upload ring) that indexed vertex fetches read.
 pub const VERTEX_DATA_BINDING: u32 = 3;
-/// First `uvec4` of `bl[]` holding the per-fetch words of the indexed vertex fetches (`bl[14 + k]`, `k` = the `indexed=`
+/// `uvec4` of `bl[]` holding the screen-space transform of a vertex shader, as float bits: xy the scale minus one, zw
+/// the offset (all zero: none). Used when `PA_CL_VTE_CNTL` turns the viewport transform off and positions are pixels.
+pub const SCREEN_WORDS: u32 = 14;
+/// First `uvec4` of `bl[]` holding the per-fetch words of the indexed vertex fetches (`bl[15 + k]`, `k` = the `indexed=`
 /// slot of the `vertex_attr` line): x byte address of element 0 of the stream in the buffer, y stride in bytes, z number of
 /// whole vertices available, w the declaration element's `ty` (bits 0-5 format, 0x100 signed, 0x200 integer). The `uvec4`
 /// after the last slot holds the vertex bias in x: the guest index of vertex 0 of the draw, added to `r0.x`.
-pub const INDEXED_WORDS_BASE: u32 = 14;
+pub const INDEXED_WORDS_BASE: u32 = 15;
 /// Most indexed fetches in one vertex shader.
 pub const MAX_INDEXED_FETCHES: u32 = 16;
 
@@ -965,8 +968,9 @@ impl<'a> Gen<'a> {
             let b = if ps { PS_CONSTANTS_BINDING } else { VS_CONSTANTS_BINDING };
             let _ = writeln!(s, "layout(set = 0, binding = {b}, std140) uniform FloatConstants {{ vec4 fc[256]; }};");
         }
-        let bl_len = if self.indexed_slots > 0 { INDEXED_WORDS_BASE + self.indexed_slots + 1 } else { 14 };
-        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() || !self.samplers.is_empty() || self.indexed_slots > 0 {
+        let screen = !ps && self.position_written;
+        let bl_len = if self.indexed_slots > 0 { INDEXED_WORDS_BASE + self.indexed_slots + 1 } else if screen { SCREEN_WORDS + 1 } else { 14 };
+        if !self.bool_consts.is_empty() || !self.loop_consts.is_empty() || !self.samplers.is_empty() || self.indexed_slots > 0 || screen {
             let _ = writeln!(s, "layout(set = 0, binding = {BOOL_LOOP_BINDING}, std140) uniform BoolLoopConstants {{ uvec4 bl[{bl_len}]; }};");
         }
         if self.indexed_slots > 0 {
@@ -1070,6 +1074,10 @@ impl<'a> Gen<'a> {
             let _ = writeln!(s, "    oC{i} = vec4(0.0);");
         }
         s.push_str(&self.body);
+        if screen {
+            let _ = writeln!(s, "    vec4 screen = uintBitsToFloat(bl[{SCREEN_WORDS}]);");
+            s.push_str("    gl_Position.xy = gl_Position.xy * (1.0 + screen.xy) + screen.zw * gl_Position.w;\n");
+        }
         s.push_str("}\n");
 
         // Metadata.
@@ -1563,9 +1571,9 @@ mod tests {
         ]);
         assert!(t.glsl.contains("layout(location = 0) in vec4 vin_0;") && !t.glsl.contains("vin_1"), "{}", t.glsl);
         assert!(t.glsl.contains("vix0 = fi > 0.0") && t.glsl.contains("floor(r4.w)"), "{}", t.glsl);
-        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[14]);") && t.glsl.contains("vec4 vf1 = wnfetch(vix0, bl[15]);"), "{}", t.glsl);
-        assert!(t.glsl.contains("readonly buffer VertexData") && t.glsl.contains("uvec4 bl[17]"), "{}", t.glsl);
-        assert!(t.glsl.contains("r0.x = float(gl_VertexIndex) + float(bl[16].x);"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[15]);") && t.glsl.contains("vec4 vf1 = wnfetch(vix0, bl[16]);"), "{}", t.glsl);
+        assert!(t.glsl.contains("readonly buffer VertexData") && t.glsl.contains("uvec4 bl[18]"), "{}", t.glsl);
+        assert!(t.glsl.contains("r0.x = float(gl_VertexIndex) + float(bl[17].x);"), "{}", t.glsl);
         assert!(t.meta.contains("location=1 instr=2") && t.meta.contains("indexed=0") && t.meta.contains("indexed=1"), "{}", t.meta);
         assert_eq!(t.meta.matches("indexed=").count(), 2, "{}", t.meta);
     }
@@ -1583,7 +1591,7 @@ mod tests {
         // r0.x = r0.x + r0.x, then a fetch at r0.x: the index is no longer the vertex number.
         let add = alu_words(ADD, NOP_SCALAR, false, 0, 0b0001, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);
         let t = translate_vs(&[(false, add), (true, vfetch_words(1, 0, 0, false, 37, 4))]);
-        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[14]);") && t.glsl.contains("floor(r0.x)"), "{}", t.glsl);
+        assert!(t.glsl.contains("vec4 vf0 = wnfetch(vix0, bl[15]);") && t.glsl.contains("floor(r0.x)"), "{}", t.glsl);
         assert!(!t.glsl.contains("in vec4 vin_"), "{}", t.glsl);
         // A write to another register or component leaves it alone.
         let add = alu_words(ADD, NOP_SCALAR, false, 0, 0b0010, 0, 0, [&src(true, 0), &src(true, 0), &src(true, 0)]);

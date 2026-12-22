@@ -36,9 +36,9 @@ const UBO_SIZE: usize = 4096;
 /// Boolean constants (8 words) and loop constants (32 words) of both stages, copied from the device as is.
 const BOOL_LOOP_SIZE: usize = 160;
 /// The whole `BoolLoopConstants` block: those, then one sampling word per texture slot (`xenos::glsl::TEXTURE_WORDS_BASE`).
-/// Constants block: the loop and boolean words, the 16 per-slot sampling words, then one `uvec4` per indexed vertex fetch
+/// Constants block: the loop and boolean words, the 16 per-slot sampling words, the screen-space transform, then one `uvec4` per indexed vertex fetch
 /// and the vertex bias (`xenos::glsl::INDEXED_WORDS_BASE`).
-const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 4 + 16 * (xenos::glsl::MAX_INDEXED_FETCHES as usize + 1);
+const BL_BLOCK_SIZE: usize = BOOL_LOOP_SIZE + 16 * 5 + 16 * (xenos::glsl::MAX_INDEXED_FETCHES as usize + 1);
 /// Most bytes of a vertex stream copied for the fetches that index it with a computed register.
 const INDEXED_STREAM_CAP: usize = 1 << 20;
 
@@ -2178,7 +2178,7 @@ impl Gpu {
         // Indexed vertex fetches: one `uvec4` per slot, then the guest index of the draw's vertex 0 (`r0.x`).
         if has_indexed {
             let n = vattrs.iter().filter_map(|a| a.indexed).max().map_or(0, |m| m as usize + 1);
-            let base = bl_off + BOOL_LOOP_SIZE + 64;
+            let base = bl_off + BOOL_LOOP_SIZE + 80;
             for (k, w) in indexed_words.iter().enumerate() {
                 for (j, x) in w.iter().enumerate() {
                     self.ring_slice(base + 16 * k + 4 * j, 4).copy_from_slice(&x.to_le_bytes());
@@ -2261,6 +2261,18 @@ impl Gpu {
             } else {
                 (0.0, 0.0, area.0 as f32, area.1 as f32, 0.0, 1.0, (0, 0, area.0, area.1))
             }
+        };
+        // Viewport transform off (`PA_CL_VTE_CNTL`): the shader's positions are pixels with z already in depth range, so
+        // it maps them back to clip space for a viewport over the whole area (or the tiles).
+        let (vx, vy, vw, vh, z0, z1) = if sh.screen_space() {
+            let (vx, vy, vw, vh) = if self.r.tiling.is_some() { (vx, vy, vw, vh) } else { (0.0, 0.0, area.0 as f32, area.1 as f32) };
+            let screen = [2.0 / vw - 1.0, -2.0 / vh - 1.0, -1.0 - 2.0 * vx / vw, 1.0 + 2.0 * vy / vh];
+            for (k, v) in screen.iter().enumerate() {
+                self.ring_slice(bl_off + BOOL_LOOP_SIZE + 64 + 4 * k, 4).copy_from_slice(&v.to_le_bytes());
+            }
+            (vx, vy, vw, vh, 0.0, 1.0)
+        } else {
+            (vx, vy, vw, vh, z0, z1)
         };
         let sc = {
             let (l, tp, r, b) = (sc.0.min(area.0), sc.1.min(area.1), sc.2.min(area.0), sc.3.min(area.1));

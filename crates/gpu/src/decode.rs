@@ -380,6 +380,10 @@ impl Shadows {
     pub fn vte_scale_offset(&self) -> u32 {
         self.vte_cntl & 0x3F
     }
+    /// The viewport transform of X and Y is off while the register holds its vertex format bits: positions are pixels.
+    pub fn screen_space(&self) -> bool {
+        self.vte_scale_offset() & 0xF == 0 && self.vte_cntl & 0x700 != 0
+    }
 }
 
 /// One element of a vertex declaration (12 bytes in guest memory, see `docs/bootanim.md` 4.1).
