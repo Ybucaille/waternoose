@@ -8,6 +8,10 @@
 //! Diagnostic: `WN_XMA_WAV=<dir>` appends what `drain` writes to the rings of each context to
 //! `<dir>/ctx<id>_<hz>_<channels>.raw` (signed 16-bit little-endian, interleaved; `ffmpeg -f s16le -ar <hz> -ac <n>`).
 //!
+//! Titles reach the contexts either by writing them and the registers themselves (xam's XAudio) or through the
+//! `XMA*` kernel exports below (XDK titles). The exports act on the same context words, and on the decoder's
+//! state directly under its lock, so they are complete when they return.
+//!
 //! The context layout follows what the open source Xenia emulator documents (reimplemented here).
 //! Granularity is a packet: the input read offset advances by whole packets, and a loop restarts at the
 //! packet holding the loop start (the sub-packet frame position is not honoured).
@@ -55,6 +59,9 @@ impl Context {
     field!(out_blocks, set_out_blocks, 0, 22, 5);
     field!(out_write, set_out_write, 0, 27, 5);
     field!(in1_packets, set_in1_packets, 1, 0, 12);
+    field!(loop_subframe_end, set_loop_subframe_end, 1, 14, 3);
+    field!(loop_subframe_skip, set_loop_subframe_skip, 1, 17, 3);
+    field!(subframe_decode_count, set_subframe_decode_count, 1, 20, 4);
     field!(sample_rate, set_sample_rate, 1, 27, 2);
     field!(is_stereo, set_is_stereo, 1, 29, 1);
     field!(out_valid, set_out_valid, 1, 31, 1);
@@ -102,6 +109,19 @@ struct Slot {
     expected: u32,
 }
 
+impl Slot {
+    fn new() -> Slot {
+        Slot { decoder: None, pending: Vec::new(), enabled: false, expected: 0 }
+    }
+
+    /// Forgets the decoding state (the hardware's clear register); the context stays enabled or disabled.
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.decoder = None;
+        self.expected = 0;
+    }
+}
+
 struct State {
     base: u32,
     used: Vec<bool>,
@@ -117,10 +137,14 @@ fn trace() -> bool {
 
 /// Allocates the context array, publishes its base in the register file and starts the decoder thread.
 pub fn init() {
+    let mut g = STATE.lock().unwrap();
+    if g.is_some() {
+        return;
+    }
     let base = crate::memory::allocate_physical((CONTEXT_COUNT * 64) as u32, 0x4, 0x1000);
     assert!(base != 0, "no memory for the XMA context array");
-    let slots = (0..CONTEXT_COUNT).map(|_| Slot { decoder: None, pending: Vec::new(), enabled: false, expected: 0 }).collect();
-    *STATE.lock().unwrap() = Some(State { base, used: vec![false; CONTEXT_COUNT], slots });
+    let slots = (0..CONTEXT_COUNT).map(|_| Slot::new()).collect();
+    *g = Some(State { base, used: vec![false; CONTEXT_COUNT], slots });
     // Registers are little-endian: the guest reads them with byte-reversed loads.
     mem::w32(REG_ARRAY, mem::physical_address(base).swap_bytes());
     let _ = std::thread::Builder::new().name("xma".into()).spawn(worker);
@@ -132,7 +156,7 @@ pub fn create_context() -> Option<u32> {
     let st = g.as_mut()?;
     let i = st.used.iter().position(|u| !u)?;
     st.used[i] = true;
-    st.slots[i] = Slot { decoder: None, pending: Vec::new(), enabled: false, expected: 0 };
+    st.slots[i] = Slot::new();
     let a = st.base + 64 * i as u32;
     for k in 0..16 {
         mem::w32(a + 4 * k, 0);
@@ -150,9 +174,129 @@ pub fn release_context(addr: u32) {
         if addr >= st.base && ((addr - st.base) / 64) < CONTEXT_COUNT as u32 {
             let i = ((addr - st.base) / 64) as usize;
             st.used[i] = false;
-            st.slots[i] = Slot { decoder: None, pending: Vec::new(), enabled: false, expected: 0 };
+            st.slots[i] = Slot::new();
         }
     }
+}
+
+/// Runs `f` on the decoder slot of the context at `addr`, under the decoder's lock: the decoder thread is not
+/// touching any context meanwhile. `None` when `addr` is not a context of the array.
+fn with_slot<R>(addr: u32, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
+    let mut g = STATE.lock().unwrap();
+    let st = g.as_mut()?;
+    let i = addr.checked_sub(st.base)? / 64;
+    st.slots.get_mut(i as usize).map(f)
+}
+
+/// Changes fields of dword `i` of the context at `addr` atomically. `f` must only touch fields of that dword.
+fn modify(addr: u32, i: usize, f: impl Fn(&mut Context)) {
+    update(addr, i as u32, |w| {
+        let mut c = Context::default();
+        c.0[i] = *w;
+        f(&mut c);
+        *w = c.0[i];
+    });
+}
+
+/// Physical address the hardware is given for the guest pointer `p` (null stays null).
+fn hardware_address(p: u32) -> u32 {
+    if p == 0 { 0 } else { mem::physical_address(p) }
+}
+
+/// `XMAInitializeContext(context, XMA_CONTEXT_INIT *)`: rebuilds the context from the 56-byte structure. Both
+/// input buffers and the output buffer stay invalid until the title says otherwise.
+fn initialize(addr: u32, init: u32) {
+    let word = |i: u32| mem::r32(init + 4 * i);
+    let mut c = Context::default();
+    c.0[5] = hardware_address(word(0));
+    c.set_in0_packets(word(1));
+    c.0[6] = hardware_address(word(2));
+    c.set_in1_packets(word(3));
+    c.set_in_read_offset(word(4));
+    c.0[7] = hardware_address(word(5));
+    c.set_out_blocks(word(6));
+    // Word 7 is the hardware's work buffer, which libavcodec does not need.
+    c.set_subframe_decode_count(word(8));
+    // Word 9 is the channel count minus one.
+    c.set_is_stereo(u32::from(word(9) >= 1));
+    c.set_sample_rate(word(10));
+    set_loop_fields(&mut c, init + 44);
+    let store = || (0..16).for_each(|k| mem::w32(addr + 4 * k, c.0[k as usize]));
+    if with_slot(addr, |s| {
+        s.clear();
+        store();
+    })
+    .is_none()
+    {
+        store();
+    }
+}
+
+/// Copies an `XMA_LOOP_DATA` (start, end, then the count, subframe end and subframe skip bytes) into `c`.
+fn set_loop_fields(c: &mut Context, data: u32) {
+    c.set_loop_start(mem::r32(data));
+    c.set_loop_end(mem::r32(data + 4));
+    c.set_loop_count(u32::from(mem::r8(data + 8)));
+    c.set_loop_subframe_end(u32::from(mem::r8(data + 9)));
+    c.set_loop_subframe_skip(u32::from(mem::r8(data + 10)));
+}
+
+/// `XMASetLoopData`.
+fn set_loop_data(addr: u32, data: u32) {
+    let mut l = Context::default();
+    set_loop_fields(&mut l, data);
+    modify(addr, 0, |c| c.set_loop_count(l.loop_count()));
+    modify(addr, 1, |c| {
+        c.set_loop_subframe_end(l.loop_subframe_end());
+        c.set_loop_subframe_skip(l.loop_subframe_skip());
+    });
+    modify(addr, 3, |c| c.set_loop_start(l.loop_start()));
+    modify(addr, 4, |c| c.set_loop_end(l.loop_end()));
+}
+
+/// `XMASetInputBuffer0` / `XMASetInputBuffer1`: pointer and size in packets; the valid bit is set apart.
+fn set_input_buffer(addr: u32, n: u32, ptr: u32, packets: u32) {
+    update(addr, 5 + n, |w| *w = hardware_address(ptr));
+    if n == 0 {
+        modify(addr, 0, |c| c.set_in0_packets(packets));
+    } else {
+        modify(addr, 1, |c| c.set_in1_packets(packets));
+    }
+}
+
+/// `XMAEnableContext` / `XMADisableContext`. Disabling is immediate, so the wait flag changes nothing.
+fn set_enabled(addr: u32, enabled: bool) {
+    with_slot(addr, |s| s.enabled = enabled);
+}
+
+crate::exports! { EXPORTS;
+    0x0225, xboxkrnl_0225, "XMAInitializeContext", |c| { initialize(c.arg(3), c.arg(4)); c.ret(0) };
+    0x0227, xboxkrnl_0227, "XMAEnableContext", |c| { set_enabled(c.arg(3), true); c.ret(0) };
+    0x0228, xboxkrnl_0228, "XMADisableContext", |c| { set_enabled(c.arg(3), false); c.ret(0) };
+    0x0229, xboxkrnl_0229, "XMAGetOutputBufferWriteOffset", |c| c.ret(Context::load(c.arg(3)).out_write());
+    0x022a, xboxkrnl_022a, "XMASetOutputBufferReadOffset", |c| {
+        let v = c.arg(4);
+        modify(c.arg(3), 9, |x| x.set_out_read(v));
+        c.ret(0)
+    };
+    0x022b, xboxkrnl_022b, "XMAGetOutputBufferReadOffset", |c| c.ret(Context::load(c.arg(3)).out_read());
+    0x022c, xboxkrnl_022c, "XMASetOutputBufferValid", |c| { modify(c.arg(3), 1, |x| x.set_out_valid(1)); c.ret(0) };
+    0x022d, xboxkrnl_022d, "XMAIsOutputBufferValid", |c| c.ret(Context::load(c.arg(3)).out_valid());
+    0x022e, xboxkrnl_022e, "XMASetInputBuffer0Valid", |c| { modify(c.arg(3), 0, |x| x.set_in0_valid(1)); c.ret(0) };
+    0x022f, xboxkrnl_022f, "XMAIsInputBuffer0Valid", |c| c.ret(Context::load(c.arg(3)).in0_valid());
+    0x0230, xboxkrnl_0230, "XMASetInputBuffer1Valid", |c| { modify(c.arg(3), 0, |x| x.set_in1_valid(1)); c.ret(0) };
+    0x0231, xboxkrnl_0231, "XMAIsInputBuffer1Valid", |c| c.ret(Context::load(c.arg(3)).in1_valid());
+    0x0232, xboxkrnl_0232, "XMASetInputBuffer0", |c| { set_input_buffer(c.arg(3), 0, c.arg(4), c.arg(5)); c.ret(0) };
+    0x0233, xboxkrnl_0233, "XMASetInputBuffer1", |c| { set_input_buffer(c.arg(3), 1, c.arg(4), c.arg(5)); c.ret(0) };
+    // "In use" means the decoder is working on the context right now, which it only does under its lock. Waiting
+    // for the input buffers to be consumed instead would never end on a disabled context.
+    0x0235, xboxkrnl_0235, "XMABlockWhileInUse", |c| { with_slot(c.arg(3), |_| ()); c.ret(0) };
+    0x0236, xboxkrnl_0236, "XMASetLoopData", |c| { set_loop_data(c.arg(3), c.arg(4)); c.ret(0) };
+    0x0237, xboxkrnl_0237, "XMASetInputBufferReadOffset", |c| {
+        let v = c.arg(4);
+        modify(c.arg(3), 2, |x| x.set_in_read_offset(v));
+        c.ret(0)
+    };
 }
 
 fn take_bits(reg: u32, words: u32) -> Vec<u32> {
@@ -177,9 +321,7 @@ fn worker() {
         let Some(st) = g.as_mut() else { continue };
         for id in clear {
             if let Some(s) = st.slots.get_mut(id as usize) {
-                s.pending.clear();
-                s.decoder = None;
-                s.expected = 0;
+                s.clear();
             }
         }
         for id in lock {
@@ -361,13 +503,154 @@ mod tests {
         assert_eq!(mem::r8(a), (c.0[0] >> 24) as u8);
     }
 
+    fn call(f: extern "C" fn(*mut runtime::PPCContext), args: &[u32]) -> u32 {
+        let mut c = runtime::PPCContext::new();
+        for (i, &a) in args.iter().enumerate() {
+            c.r[3 + i] = u64::from(a);
+        }
+        f(&mut *c);
+        c.r[3] as u32
+    }
+
+    fn zeroed(bytes: u32) -> u32 {
+        let a = mem::sys_alloc(bytes, 64);
+        mem::fill(a, 0, bytes as usize);
+        a
+    }
+
+    /// Checks that `f(context, args)` changes exactly the fields `expected` sets, on an all-zero and on an
+    /// all-one context.
+    fn changes(f: extern "C" fn(*mut runtime::PPCContext), args: &[u32], expected: impl Fn(&mut Context)) {
+        for fill in [0u32, u32::MAX] {
+            let a = zeroed(64);
+            (0..16).for_each(|k| mem::w32(a + 4 * k, fill));
+            let mut want = Context::load(a);
+            expected(&mut want);
+            let mut all = vec![a];
+            all.extend_from_slice(args);
+            assert_eq!(call(f, &all), 0);
+            assert_eq!(Context::load(a), want, "fill {fill:#x}");
+        }
+    }
+
+    fn loop_data() -> u32 {
+        let l = zeroed(16);
+        mem::w32(l, 0x1234);
+        mem::w32(l + 4, 0x5678);
+        mem::w8(l + 8, 9);
+        mem::w8(l + 9, 5);
+        mem::w8(l + 10, 3);
+        l
+    }
+
+    fn expect_loop(c: &mut Context) {
+        c.set_loop_start(0x1234);
+        c.set_loop_end(0x5678);
+        c.set_loop_count(9);
+        c.set_loop_subframe_end(5);
+        c.set_loop_subframe_skip(3);
+    }
+
+    #[test]
+    fn exports_change_only_their_context_fields() {
+        mem::init().unwrap();
+        changes(xboxkrnl_022a, &[7], |c| c.set_out_read(7));
+        changes(xboxkrnl_022c, &[], |c| c.set_out_valid(1));
+        changes(xboxkrnl_022e, &[], |c| c.set_in0_valid(1));
+        changes(xboxkrnl_0230, &[], |c| c.set_in1_valid(1));
+        changes(xboxkrnl_0232, &[0x4000, 3], |c| {
+            c.0[5] = 0x4000;
+            c.set_in0_packets(3);
+        });
+        changes(xboxkrnl_0233, &[0x8000, 4], |c| {
+            c.0[6] = 0x8000;
+            c.set_in1_packets(4);
+        });
+        changes(xboxkrnl_0236, &[loop_data()], expect_loop);
+        changes(xboxkrnl_0237, &[0x4020], |c| c.set_in_read_offset(0x4020));
+        for f in [xboxkrnl_0227 as extern "C" fn(*mut runtime::PPCContext), xboxkrnl_0228, xboxkrnl_0235] {
+            changes(f, &[], |_| ());
+        }
+    }
+
+    #[test]
+    fn export_getters_read_the_context() {
+        mem::init().unwrap();
+        let a = zeroed(64);
+        let mut c = Context::default();
+        c.set_out_write(11);
+        c.set_out_read(12);
+        c.set_out_valid(1);
+        c.set_in1_valid(1);
+        (0..16).for_each(|k| mem::w32(a + 4 * k, c.0[k as usize]));
+        let got: Vec<u32> = [xboxkrnl_0229 as extern "C" fn(*mut runtime::PPCContext), xboxkrnl_022b, xboxkrnl_022d, xboxkrnl_022f, xboxkrnl_0231]
+            .iter()
+            .map(|&f| call(f, &[a]))
+            .collect();
+        assert_eq!(got, [11, 12, 1, 0, 1]);
+    }
+
+    #[test]
+    fn initialize_builds_the_context_from_the_init_structure() {
+        mem::init().unwrap();
+        let init = zeroed(56);
+        for (i, v) in [0x4000, 2, 0, 0, 32, 0x8000, 16, 0xC000, 6, 1, 3].into_iter().enumerate() {
+            mem::w32(init + 4 * i as u32, v);
+        }
+        mem::write_bytes(init + 44, &[0, 0, 0x12, 0x34, 0, 0, 0x56, 0x78, 9, 5, 3]);
+        let a = zeroed(64);
+        (0..16).for_each(|k| mem::w32(a + 4 * k, u32::MAX));
+        assert_eq!(call(xboxkrnl_0225, &[a, init]), 0);
+        let mut want = Context::default();
+        want.0[5] = 0x4000;
+        want.0[7] = 0x8000;
+        want.set_in0_packets(2);
+        want.set_in_read_offset(32);
+        want.set_out_blocks(16);
+        want.set_subframe_decode_count(6);
+        want.set_is_stereo(1);
+        want.set_sample_rate(3);
+        expect_loop(&mut want);
+        assert_eq!(Context::load(a), want);
+    }
+
+    #[test]
+    fn exports_drive_the_decoder_of_a_context() {
+        mem::init().unwrap();
+        init();
+        let a = create_context().unwrap();
+        let input = crate::memory::allocate_physical(0x1000, 0x4, 0x1000);
+        let out = crate::memory::allocate_physical(0x1000, 0x4, 0x1000);
+        let data = zeroed(56);
+        for (i, v) in [input, 1, 0, 0, 32, out, 16, 0, 0, 1, 3].into_iter().enumerate() {
+            mem::w32(data + 4 * i as u32, v);
+        }
+        call(xboxkrnl_0225, &[a, data]);
+        assert_eq!(Context::load(a).0[5], mem::physical_address(input));
+        call(xboxkrnl_022c, &[a]);
+        call(xboxkrnl_022e, &[a]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(call(xboxkrnl_022f, &[a]), 1, "not enabled yet");
+        call(xboxkrnl_0227, &[a]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(call(xboxkrnl_022f, &[a]), 0, "spent buffer must be invalidated");
+        call(xboxkrnl_0228, &[a, 1]);
+        call(xboxkrnl_0235, &[a]);
+        call(xboxkrnl_022e, &[a]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(call(xboxkrnl_022f, &[a]), 1, "disabled");
+        release_context(a);
+    }
+
     #[test]
     fn kicked_context_consumes_its_input_and_swaps_buffers() {
         mem::init().unwrap();
         init();
         // The array base register is published little-endian.
         let base = create_context().unwrap();
-        assert_eq!(mem::r32(REG_ARRAY).swap_bytes(), mem::physical_address(base));
+        // Other tests share the array, so this context is not necessarily the first one.
+        let id = (mem::physical_address(base) - mem::r32(REG_ARRAY).swap_bytes()) / 64;
+        assert!(id < 32);
         // Two garbage packets in buffer 0; the decoder may produce nothing, but the offsets must advance.
         let input = crate::memory::allocate_physical(0x1000, 0x4, 0x1000);
         let out = crate::memory::allocate_physical(0x1000, 0x4, 0x1000);
@@ -383,8 +666,8 @@ mod tests {
         for (i, w) in c.0.iter().enumerate() {
             mem::w32(base + 4 * i as u32, *w);
         }
-        // Kick bit 0 of the first kick register (little-endian register: byte-reversed store).
-        mem::w32(REG_KICK, 1u32.swap_bytes());
+        // Kick the context's bit of the first kick register (little-endian register: byte-reversed store).
+        mem::w32(REG_KICK, (1u32 << id).swap_bytes());
         std::thread::sleep(Duration::from_millis(100));
         let after = Context::load(base);
         assert_eq!(after.in0_valid(), 0, "spent buffer must be invalidated");

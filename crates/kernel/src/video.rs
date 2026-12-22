@@ -128,6 +128,9 @@ crate::exports! { EXPORTS;
         mem::w32(c.arg(4), 2.222_222_3f32.to_bits());
     };
     0x01ba, xboxkrnl_01ba, "VdGetCurrentDisplayInformation", |c| display_info(c.arg(3));
+    // Titles compare this with 0x10: below, they call VdInitializeEDRAM; from there on, their own D3D sets the
+    // EDRAM up (VdRetrainEDRAM). 0x11 is the value Xenia reports.
+    0x01bc, xboxkrnl_01bc, "VdGetGraphicsAsicID", |c| c.ret(0x11);
     0x01bd, xboxkrnl_01bd, "VdGetSystemCommandBuffer", |c| {
         mem::fill(c.arg(3), 0, 0x94);
         mem::w32(c.arg(3), 0xBEEF_0000);
@@ -176,6 +179,7 @@ crate::stubs! { STUBS;
     0x01d9, xboxkrnl_01d9, "VdSetSystemCommandBufferGpuIdentifierAddress", 0;
     0x01dc, xboxkrnl_01dc, "VdShutdownEngines", 0;
     0x01dd, xboxkrnl_01dd, "VdTurnDisplayOff", 0;
+    0x0268, xboxkrnl_0268, "VdInitializeEDRAM", 0;
     0x0269, xboxkrnl_0269, "VdRetrainEDRAM", 0;
     0x026a, xboxkrnl_026a, "VdRetrainEDRAMWorker", 0;
 }

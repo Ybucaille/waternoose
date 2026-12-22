@@ -124,6 +124,7 @@ pub fn all() -> Vec<&'static Export> {
         crate::xam_stubs::XAM_STUBS,
         crate::game_stubs::GAME_STUBS,
         crate::xam_support::EXPORTS,
+        crate::xma::EXPORTS,
         crate::xecrypt::EXPORTS,
     ]
     .into_iter()
@@ -187,6 +188,37 @@ mod tests {
         let missing: Vec<String> = BOOTANIM_IMPORTS.iter().filter(|o| !have.contains(o)).map(|o| format!("{o:#x}")).collect();
         assert!(missing.is_empty(), "missing exports: {missing:?}");
         assert_eq!(BOOTANIM_IMPORTS.len(), 104);
+    }
+
+    /// Every `xboxkrnl` function and variable Geometry Wars imports.
+    #[test]
+    #[ignore = "needs dumps/geometry-wars/extracted/default.xex"]
+    fn every_geometry_wars_import_is_provided() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dumps/geometry-wars/extracted/default.xex");
+        let bytes = std::fs::read(path).unwrap();
+        let x = xex::xex2::Xex::parse(&bytes).unwrap();
+        let image = x.extract_image().unwrap();
+        let base = x.image_base_address.unwrap();
+        let lib = x.import_libraries.iter().find(|l| l.name == "xboxkrnl.exe").unwrap();
+        // Each record is a variable slot (type 0) or a function thunk (type 1); a function has both.
+        let records: Vec<(bool, u32)> = lib
+            .records
+            .iter()
+            .map(|&a| {
+                let w = u32::from_be_bytes(image[(a - base) as usize..][..4].try_into().unwrap());
+                (w >> 24 == 1, w & 0xffff)
+            })
+            .collect();
+        let functions: std::collections::BTreeSet<u32> = records.iter().filter(|r| r.0).map(|r| r.1).collect();
+        crate::init().unwrap();
+        let have: std::collections::HashSet<u32> = all().iter().map(|e| e.ordinal).collect();
+        let missing: Vec<String> = records
+            .iter()
+            .filter(|&&(_, o)| if functions.contains(&o) { !have.contains(&o) } else { crate::vars::address(o).is_none() })
+            .map(|r| format!("{:#x}", r.1))
+            .collect();
+        assert!(!functions.is_empty());
+        assert!(missing.is_empty(), "missing imports: {missing:?}");
     }
 
     #[test]
