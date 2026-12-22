@@ -63,6 +63,8 @@ pub(crate) struct Key {
     /// Base vertex of an indexed draw, first vertex of another.
     pub start: u32,
     pub prim: u32,
+    /// The draw has computed fetches: its indices are not renumbered to the vertices they reach.
+    pub raw_indices: bool,
     pub nstreams: u32,
     /// (stream, guest address, stride), in the order the shader's attributes reach them; unused entries are zero.
     pub streams: [(u32, u32, u32); STREAMS],
@@ -78,6 +80,8 @@ impl Key {
 #[derive(Clone, Copy)]
 pub(crate) struct Cached {
     pub vcount: u32,
+    /// Guest number of the first vertex held.
+    pub first_vertex: u32,
     pub vertex_offset: i32,
     /// (offset, count) of the 16-bit indices.
     pub indices: Option<(u32, u32)>,

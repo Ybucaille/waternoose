@@ -11,6 +11,7 @@ pub mod decode;
 mod edram;
 pub(crate) mod draw;
 mod geom;
+mod mirror;
 mod texcache;
 pub mod layout;
 mod passes;

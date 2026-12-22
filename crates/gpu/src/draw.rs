@@ -13,6 +13,7 @@ use crate::swap::{self, swap_copy};
 use crate::tiling;
 use crate::texcache::{self, CpuTex, TexCache};
 use crate::geom::{self, FxMap, GeomCache};
+use crate::mirror::Mirrors;
 use crate::vk::Gpu;
 use ash::vk;
 use runtime::{mem, watch};
@@ -234,9 +235,8 @@ pub struct Renderer {
     _ring_mem: vk::DeviceMemory,
     ring_ptr: *mut u8,
     ring_off: usize,
-    /// Copies of whole vertex streams in the ring for indexed fetches: (guest address, length) to (hash of the guest bytes,
-    /// ring offset). Emptied when the ring restarts.
-    indexed_streams: HashMap<(u32, usize), (u64, usize)>,
+    /// Copies of vertex streams in the ring for the indexed fetches the geometry cache cannot hold.
+    mirrors: Mirrors,
     pub(crate) geom: GeomCache,
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
@@ -397,7 +397,7 @@ impl Renderer {
                     let (buffer, memory, ptr) = new_buffer(geom::SIZE)?;
                     GeomCache::new(buffer, memory, ptr)
                 },
-                indexed_streams: HashMap::new(),
+                mirrors: Default::default(),
                 set_layout,
                 pipe_layout,
                 pool,
@@ -541,7 +541,7 @@ impl Gpu {
             self.device.reset_descriptor_pool(self.r.pool, vk::DescriptorPoolResetFlags::empty()).map_err(vkerr)?;
         }
         self.r.ring_off = 0;
-        self.r.indexed_streams.clear();
+        self.r.mirrors.clear();
         self.r.chunk_draws = 0;
         self.r.recording = true;
         if let Some(p) = self.r.prof.as_mut() {
@@ -728,8 +728,11 @@ impl Gpu {
         if count == 0 {
             return None;
         }
-        let mut key = geom::Key { ib, count, start, prim, nstreams: 0, streams: [(0, 0, 0); geom::STREAMS] };
-        for (i, va) in attrs.iter().enumerate() {
+        // A stream read by computed fetches alone is not part of the draw's own data (`cached_indexed_streams`), and
+        // the indices of a draw that has any keep their numbering.
+        let raw_indices = attrs.iter().any(|a| a.indexed.is_some());
+        let mut key = geom::Key { ib, count, start, prim, raw_indices, nstreams: 0, streams: [(0, 0, 0); geom::STREAMS] };
+        for (i, va) in attrs.iter().enumerate().filter(|(_, va)| va.indexed.is_none()) {
             let stream = u32::from(element_of(va, i, elements)?.stream);
             if key.streams().iter().any(|s| s.0 == stream) {
                 continue;
@@ -781,7 +784,7 @@ impl Gpu {
         let count = streams.len();
         for (base, len) in streams {
             // A key no draw has: no primitive type is `u32::MAX`.
-            let mut key = geom::Key { ib: 0, count: len as u32, start: 0, prim: u32::MAX, nstreams: 1, streams: [(0, 0, 0); geom::STREAMS] };
+            let mut key = geom::Key { ib: 0, count: len as u32, start: 0, prim: u32::MAX, raw_indices: false, nstreams: 1, streams: [(0, 0, 0); geom::STREAMS] };
             key.streams[0] = (0, base, 1);
             let admit = match self.r.geom.lookup(&key) {
                 geom::Lookup::Hit(c) => {
@@ -800,7 +803,7 @@ impl Gpu {
                 out.push(((base, len), off));
                 let mut offsets = [0; geom::STREAMS];
                 offsets[0] = off as u32;
-                geom::Cached { vcount: 0, vertex_offset: 0, indices: None, streams: offsets }
+                geom::Cached { vcount: 0, first_vertex: 0, vertex_offset: 0, indices: None, streams: offsets }
             });
             self.r.geom.insert(key, seen, epoch, data);
         }
@@ -2008,10 +2011,14 @@ impl Gpu {
         self.ensure_recording()?;
         self.flush_ring_if_high()?;
         if self.r.geom.full() {
+            let t0 = std::time::Instant::now();
             // Nothing recorded may still point into the buffer when it is filled again.
             self.submit_chunk()?;
             self.wait_all_submitted()?;
             self.r.geom.clear();
+            if crate::native::fps_enabled() {
+                eprintln!("[gpu] geometry buffer emptied at frame {} in {:.1} ms", crate::native::frame(), t0.elapsed().as_secs_f64() * 1e3);
+            }
         }
         // `WN_DUMP_PASSES`: before anything goes into the ring, since the dump submits the commands.
         let pass = if crate::passes::active() {
@@ -2065,7 +2072,7 @@ impl Gpu {
         lap.lap(0);
         // Geometry that has not changed since an earlier draw is already in the cache (`geom`).
         let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
-        let key = if self.r.geom.enabled && !quad && !rect && !has_indexed { self.geom_key(st, dev, prim, src, &vattrs, elements) } else { None };
+        let key = if self.r.geom.enabled && !quad && !rect { self.geom_key(st, dev, prim, src, &vattrs, elements) } else { None };
         let mut hit = None;
         // On a miss: (admitted, epoch before tracking, generations of the guest memory about to be read).
         let mut record: Option<(bool, u64, Vec<(u16, u32)>)> = None;
@@ -2083,7 +2090,7 @@ impl Gpu {
         // Vertex range and indices.
         let mut first_min = 0u32;
         let (first_vertex, mut vcount, mut indices): (u32, u32, Option<Vec<u16>>) = match src {
-            _ if hit.is_some() => (0, hit.map_or(0, |c: geom::Cached| c.vcount), None),
+            _ if hit.is_some() => (hit.map_or(0, |c: geom::Cached| c.first_vertex), hit.map_or(0, |c| c.vcount), None),
             Source::Streams { start, count } => (start, count, None),
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
@@ -2162,7 +2169,9 @@ impl Gpu {
             let tracked = geom::vertex_granules(k, first_vertex, vcount, gather.as_deref(), &mut list).is_some() && watch::track(&list, seen);
             if tracked {
                 let bytes: usize = k.streams().iter().map(|s| vcount as usize * s.2 as usize + 16).sum();
-                admit = *again && self.r.geom.fits(bytes + indices.as_ref().map_or(0, |i| 2 * i.len() + 4));
+                // (the streams of the computed fetches are allocated between this check and the copies)
+                let fetched = if has_indexed { geom::STREAMS * INDEXED_STREAM_CAP } else { 0 };
+                admit = *again && self.r.geom.fits(bytes + indices.as_ref().map_or(0, |i| 2 * i.len() + 4) + fetched);
             } else {
                 record = None;
             }
@@ -2198,17 +2207,20 @@ impl Gpu {
                     cached.iter().find(|c| c.0 == (base, len)).ok_or("indexed stream not prepared")?.1
                 } else {
                     let g = guest_bytes(base, len);
-                    let h = hash_bytes(g);
-                    match self.r.indexed_streams.get(&(base, len)) {
-                        Some(&(hh, o)) if hh == h => o,
-                        _ => {
+                    // SAFETY: the mapped ring; only the ranges the mirrors were given are written.
+                    let ring = unsafe { std::slice::from_raw_parts_mut(self.r.ring_ptr, RING_SIZE) };
+                    let mut written = 0;
+                    let o = match self.r.mirrors.reuse(ring, base, g, &mut written) {
+                        Some(o) => o,
+                        None => {
                             let o = self.ring_alloc(len, 16)?;
-                            RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                            swap_copy(self.ring_slice(o, len), g, 2);
-                            self.r.indexed_streams.insert((base, len), (h, o));
+                            written = len;
+                            self.r.mirrors.insert(ring, o, base, g);
                             o
                         }
-                    }
+                    };
+                    RING_BYTES[0].fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+                    o
                 };
                 if !matches!(el.ty & 0x3F, 6 | 7 | 25 | 26 | 31 | 32 | 36 | 37 | 38 | 57) {
                     crate::native::warn_once(&format!("indexed vertex fetch of format {} reads zero", el.ty & 0x3F));
@@ -2302,6 +2314,7 @@ impl Gpu {
         if let (Some(k), Some((_, epoch, seen))) = (key, record) {
             let data = admit.then(|| geom::Cached {
                 vcount,
+                first_vertex,
                 vertex_offset,
                 indices: idx_off.map(|o| (o as u32, idx_count)),
                 streams: std::array::from_fn(|i| k.streams().get(i).and_then(|s| stream_off.get(&s.0)).map_or(0, |s| s.0 as u32)),
