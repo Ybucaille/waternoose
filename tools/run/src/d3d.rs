@@ -108,7 +108,22 @@ const OPTIONAL: [&str; 7] = [
     "DrawVerticesUP",
 ];
 
-/// The command-buffer entry points of Far Cry 3's Direct3D (XDK 21173, the module `default`; the boot animation,
+/// SHA-1 of the decompressed image of the one executable the addresses below belong to (Far Cry 3, EUR).
+const FAR_CRY_3_IMAGE: &str = "81602bcc32d3ec3ee4108faa18bfbbd6c851416b";
+
+fn is_far_cry_3(image: &[u8]) -> bool {
+    crate::modbuild::hex(&sha1::Sha1::digest(image)) == FAR_CRY_3_IMAGE
+}
+
+/// The native side's structure layout for a build.
+fn layout_of(build: sigs::Build) -> &'static gpu::layout::Layout {
+    match build {
+        sigs::Build::Xdk17559 => &gpu::d3d17559::LAYOUT,
+        sigs::Build::Xdk2135 => &gpu::d3d2135::LAYOUT,
+    }
+}
+
+/// The command-buffer entry points of Far Cry 3's Direct3D (XDK 21173; the boot animation,
 /// dash and xam have no command buffers, so `sigs` does not know them): `BeginCommandBuffer(dev, cb, flags,
 /// inherit, persist, tiles, tileCount)`, `EndCommandBuffer(dev)`, `RunCommandBuffers(parent, cbs, predication,
 /// count, flags)` (appends buffers to a parent buffer) and `SubmitCommandBuffer(dev, parent, flags, ...)` (the main
@@ -151,6 +166,8 @@ struct Module {
     device_slot: u32,
     /// Its `VdGlobalXamDevice` import slot, for system-process threads.
     xam_slot: u32,
+    /// Where its D3D build keeps its state.
+    layout: &'static gpu::layout::Layout,
 }
 
 const MAX_MODULES: usize = 4;
@@ -171,7 +188,7 @@ pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted
     for (name, _) in sigs::ENTRIES {
         match table.get(name) {
             Ok(addr) => slots.push(Slot { name: (*name).into(), addr, kind: kind_of(name), real: AtomicUsize::new(0), calls: AtomicU64::new(0), internal: AtomicU64::new(0) }),
-            Err(e) if OPTIONAL.contains(name) => eprintln!("[run] d3d {module}: {name} not shimmed ({e}); guest code keeps it"),
+            Err(e) if OPTIONAL.contains(name) || table.build.may_lack(name) => eprintln!("[run] d3d {module}: {name} not shimmed ({e}); guest code keeps it"),
             Err(e) => return Err(format!("d3d {module}: {e}")),
         }
     }
@@ -201,7 +218,7 @@ pub fn install(module: &str, dir: &std::path::Path, table: &sigs::Table, counted
         }
     }
     let n = slots.len();
-    let _ = MODULES[index].set(Module { name: module.into(), slots, handle: AtomicUsize::new(0), counted, device_slot, xam_slot });
+    let _ = MODULES[index].set(Module { name: module.into(), slots, handle: AtomicUsize::new(0), counted, device_slot, xam_slot, layout: layout_of(table.build) });
     let p = std::ffi::CString::new(so.to_str().unwrap()).unwrap();
     // SAFETY: loading the shared object we just built, before the module whose symbols it interposes.
     let lib = unsafe { libc::dlopen(p.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
@@ -224,10 +241,12 @@ pub unsafe extern "C" fn wn_d3d_dispatch(idx: u32, c: *mut PPCContext) {
     let s = &m.slots[(idx & 0xFFFF) as usize];
     // A system-process thread (the boot animation) uses the Xam device, a title thread the global one.
     native::set_device_slot(if kernel::threads::process_type() == 2 { m.xam_slot } else { m.device_slot });
+    gpu::layout::set(m.layout);
     if s.name == "Direct3D_CreateDevice" && m.name != "bootanim" {
         // dash opens its device once the boot animation, which owns the GPU first as on the console, has ended.
         kernel::ani::dash_ready(unsafe { &mut *c });
         native::set_device_slot(if kernel::threads::process_type() == 2 { m.xam_slot } else { m.device_slot });
+        gpu::layout::set(m.layout);
     }
     if !ENABLED.load(Ordering::Relaxed) {
         unsafe { body(c, m, s) };
@@ -440,7 +459,8 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
     let slot = table.device_global().map_err(|e| e.to_string())?;
     let xam_slot = table.xam_device_global.unwrap_or(slot);
     native::set_device_slot(slot);
-    if img.module != reference.module && img.module == "default" {
+    let far_cry_3 = is_far_cry_3(&img.data);
+    if far_cry_3 {
         native::set_segment_state(0x5F60);
     }
     let addrs: Vec<u32> = table.found.iter().filter_map(|(n, _)| table.get(n).ok()).collect();
@@ -455,7 +475,7 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
             Vec::new()
         };
         let mut extra = { let mut e = extra; e.extend(extra_probe); e };
-        if img.module == "default" {
+        if far_cry_3 {
             for (name, addr) in CMD_BUFFER_ENTRIES {
                 if img.word(addr) != Some(0x7D88_02A6) {
                     return Err(format!("d3d default: {name} is not at {addr:#x} (no `mflr r12` there)"));
@@ -466,4 +486,27 @@ pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Pa
         (Counted::Outside(lo..hi + 0x1000), extra)
     };
     install(&img.module, dir, &table, counted, &extra, slot, xam_slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_build_chooses_the_layout() {
+        assert_eq!(layout_of(sigs::Build::Xdk17559), &gpu::d3d17559::LAYOUT);
+        assert_eq!(layout_of(sigs::Build::Xdk2135), &gpu::d3d2135::LAYOUT);
+    }
+
+    #[test]
+    #[ignore = "needs dumps/fc3 and dumps/geometry-wars"]
+    fn far_cry_3_addresses_apply_to_its_executable_only() {
+        let image = |p: &str| recomp::Image::from_xex(&std::fs::read(crate::modbuild::repo_root().join("dumps").join(p)).unwrap()).unwrap();
+        let fc3 = image("fc3/Far.Cry.3.EUR.X360-ZTM/default.xex");
+        assert!(is_far_cry_3(&fc3.data), "{}", crate::modbuild::hex(&sha1::Sha1::digest(&fc3.data)));
+        for (name, addr) in CMD_BUFFER_ENTRIES {
+            assert_eq!(fc3.word(addr), Some(0x7D88_02A6), "{name}");
+        }
+        assert!(!is_far_cry_3(&image("geometry-wars/extracted/default.xex").data));
+    }
 }

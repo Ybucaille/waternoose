@@ -227,7 +227,7 @@ pub fn digest(img: &Image, addr: u32) -> Option<(u32, u64)> {
 }
 
 /// Looks the XDK 2135 digests up among `starts` and, if the module is of that build, replaces the results.
-fn match_xdk2135(module: &Image, starts: &[u32], found: &mut [(&'static str, Found)], levels: &mut [Level]) {
+fn match_xdk2135(module: &Image, starts: &[u32], found: &mut [(&'static str, Found)], levels: &mut [Level]) -> Build {
     let mut index: HashMap<(u32, u64), Vec<u32>> = HashMap::new();
     for &b in starts {
         if let Some(d) = digest(module, b) {
@@ -237,7 +237,7 @@ fn match_xdk2135(module: &Image, starts: &[u32], found: &mut [(&'static str, Fou
     let hit = |name: &str| xdk2135::DIGESTS.iter().find(|d| d.0 == name).and_then(|d| index.get(&(d.1, d.2)));
     let unique = found.iter().filter(|(n, _)| hit(n).is_some_and(|c| c.len() == 1)).count();
     if unique < xdk2135::DIGESTS.len() / 2 {
-        return;
+        return Build::Xdk17559;
     }
     for ((name, f), level) in found.iter_mut().zip(levels) {
         // What the reference pass left ambiguous here is noise: its bodies are another build's.
@@ -248,6 +248,7 @@ fn match_xdk2135(module: &Image, starts: &[u32], found: &mut [(&'static str, Fou
             None => (Found::Missing, 0),
         };
     }
+    Build::Xdk2135
 }
 
 /// [`Table::levels`] value of an entry found by its XDK 2135 digest.
@@ -261,10 +262,28 @@ pub enum Found {
     Ambiguous(Vec<u32>),
 }
 
+/// Which Direct3D library a module links, as the signatures tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    /// The reference (17559) and the builds that share its bodies (21173).
+    Xdk17559,
+    /// The launch-era library, matched by the digests of `xdk2135`.
+    Xdk2135,
+}
+
+impl Build {
+    /// Whether a module of this build may lack the entry altogether: XDK 2135 titles do not link (or inline) every
+    /// entry that was not identified in one of them.
+    pub fn may_lack(self, name: &str) -> bool {
+        self == Build::Xdk2135 && !xdk2135::DIGESTS.iter().any(|d| d.0 == name)
+    }
+}
+
 /// The per-module table: one result per entry of [`ENTRIES`].
 #[derive(Debug)]
 pub struct Table {
     pub module: String,
+    pub build: Build,
     pub found: Vec<(&'static str, Found)>,
     /// How each entry matched: 0 or 1 whole body (1 masks `bc` too), 2 or 3 the same cut at the first terminator,
     /// 4 the XDK 2135 digest.
@@ -448,13 +467,14 @@ pub fn match_module(reference: &Image, module: &Image) -> Result<Table, Error> {
             }
         }
     }
+    let mut build = Build::Xdk17559;
     // Another build of the library altogether: under half of the entries match the reference.
     if found.iter().filter(|(_, f)| matches!(f, Found::Unique(_))).count() < ENTRIES.len() / 2 {
-        match_xdk2135(module, &mod_starts, &mut found, &mut levels);
+        build = match_xdk2135(module, &mod_starts, &mut found, &mut levels);
     }
     let device_global = import_slot(module, VD_GLOBAL_DEVICE);
     let xam_device_global = import_slot(module, VD_GLOBAL_XAM_DEVICE);
-    let t = Table { module: module.module.clone(), found, levels, device_global, xam_device_global };
+    let t = Table { module: module.module.clone(), build, found, levels, device_global, xam_device_global };
     Ok(t)
 }
 
@@ -546,7 +566,7 @@ mod tests {
 
     #[test]
     fn errors_name_the_function() {
-        let t = Table { module: "m".into(), found: vec![("Swap", Found::Missing)], levels: vec![0], device_global: None, xam_device_global: None };
+        let t = Table { module: "m".into(), build: Build::Xdk17559, found: vec![("Swap", Found::Missing)], levels: vec![0], device_global: None, xam_device_global: None };
         assert_eq!(t.get("Swap").unwrap_err().to_string(), "Swap: no function with its signature in the module");
         assert_eq!(t.get("Nope"), Err(Error::Unknown("Nope".into())));
         let t = Table { found: vec![("Clear", Found::Ambiguous(vec![1, 2]))], ..t };
@@ -672,7 +692,15 @@ mod tests {
             ],
         );
         assert_eq!(t.unique_count(), xdk2135::DIGESTS.len());
+        assert_eq!(t.build, Build::Xdk2135);
         assert_eq!(t.device_global(), Ok(0x8200_0514));
+    }
+
+    #[test]
+    fn only_xdk2135_may_lack_the_entries_without_digest() {
+        assert!(Build::Xdk2135.may_lack("DrawIndexedVertices") && Build::Xdk2135.may_lack("ClearF"));
+        assert!(!Build::Xdk2135.may_lack("DrawVertices") && !Build::Xdk2135.may_lack("Swap"));
+        assert!(!Build::Xdk17559.may_lack("DrawIndexedVertices"));
     }
 
     #[test]
@@ -698,5 +726,6 @@ mod tests {
         for (&(n, a), (_, f)) in ENTRIES.iter().zip(&t.found) {
             assert_eq!(*f, Found::Unique(a), "{n}");
         }
+        assert_eq!(t.build, Build::Xdk17559);
     }
 }

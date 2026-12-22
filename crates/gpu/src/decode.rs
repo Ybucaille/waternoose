@@ -1,10 +1,11 @@
 //! Decoders of the Xenos words D3D keeps in the device structure: texture fetch constants, surface
 //! headers, render-state and viewport/scissor shadows, vertex declaration elements. Pure functions on
 //! words (already in host order), so they are unit-tested on hand-written values; the `read_*`
-//! helpers fetch the words from guest memory with the offsets of `d3d17559`.
+//! helpers fetch the words from guest memory with the offsets of the current `layout`.
 //! Bit layouts follow Xenia's `xenos.h` / `register_table.inc` (read only references).
 
 use crate::d3d17559 as t;
+use crate::layout::{self, SurfaceSize};
 use runtime::mem;
 
 /// Texture address mode (`ClampMode` of the fetch constant).
@@ -143,8 +144,8 @@ pub fn texel_bytes(format: u32) -> Option<u32> {
     })
 }
 
-/// Surface header (`CreateRenderTarget` objects): `+24 RB_SURFACE_INFO`, `+28 RB_COLOR_INFO` (or
-/// `RB_DEPTH_INFO`), `+32` depth-only word, `+36` packed size, `+40` D3D format.
+/// Surface header (`CreateRenderTarget` objects): `RB_SURFACE_INFO`, `RB_COLOR_INFO` (or `RB_DEPTH_INFO`), a
+/// depth-only word, the packed size and the D3D format, at the offsets of the build's layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceHeader {
     pub surface_info: u32,
@@ -156,15 +157,12 @@ pub struct SurfaceHeader {
 }
 
 impl SurfaceHeader {
-    pub fn decode(w24: u32, w28: u32, w32: u32, w36: u32, w40: u32) -> SurfaceHeader {
-        SurfaceHeader {
-            surface_info: w24,
-            color_info: w28,
-            extra: w32,
-            width: (w36 >> 18) + 1,
-            height: ((w36 >> 3) & 0x7FFF) + 1,
-            d3d_format: w40,
-        }
+    pub fn decode(packing: SurfaceSize, surface_info: u32, color_info: u32, extra: u32, size: u32, d3d_format: u32) -> SurfaceHeader {
+        let (width, height) = match packing {
+            SurfaceSize::Packed => ((size >> 18) + 1, ((size >> 3) & 0x7FFF) + 1),
+            SurfaceSize::Fetch => ((size & 0x1FFF) + 1, ((size >> 13) & 0x1FFF) + 1),
+        };
+        SurfaceHeader { surface_info, color_info, extra, width, height, d3d_format }
     }
     /// Samples per pixel (`RB_SURFACE_INFO` bits 16-17: 0 = 1x, 1 = 2x, 2 = 4x).
     pub fn samples(&self) -> u32 {
@@ -180,7 +178,7 @@ impl SurfaceHeader {
     }
 }
 
-/// Vertex buffer header words `+24`/`+28`: a Xenos vertex fetch constant (type 3). Address bits 2-31 of
+/// Vertex buffer header words: a Xenos vertex fetch constant (type 3). Address bits 2-31 of
 /// dword 0 (a view of physical memory, `0xE0xxxxxx`), size in dwords bits 2-25 of dword 1, endianness
 /// bits 0-1 of dword 1 (2 = swap 32-bit words).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,31 +195,35 @@ impl VertexBufferFetch {
 }
 
 pub fn read_vertex_buffer(obj: u32) -> VertexBufferFetch {
-    VertexBufferFetch::decode(mem::r32(obj + t::VB_ADDRESS), mem::r32(obj + t::VB_SIZE))
+    let l = layout::current();
+    VertexBufferFetch::decode(mem::r32(obj + l.vb_address), mem::r32(obj + l.vb_size))
 }
 
-/// Reads the six words of a texture header's fetch constant (`+28..+48`).
+/// Reads the six words of a texture header's fetch constant.
 pub fn read_texture_header(obj: u32) -> TextureFetch {
     let mut w = [0u32; 6];
     for (i, x) in w.iter_mut().enumerate() {
-        *x = mem::r32(obj + t::TEX_FETCH + 4 * i as u32);
+        *x = mem::r32(obj + layout::current().tex_fetch + 4 * i as u32);
     }
     TextureFetch::decode(w)
 }
 
 pub fn read_surface_header(obj: u32) -> SurfaceHeader {
+    let l = layout::current();
+    let optional = |o: Option<u32>| o.map_or(0, |o| mem::r32(obj + o));
     SurfaceHeader::decode(
-        mem::r32(obj + t::SURF_SURFACE_INFO),
-        mem::r32(obj + t::SURF_COLOR_INFO),
-        mem::r32(obj + t::SURF_EXTRA),
-        mem::r32(obj + t::SURF_SIZE),
-        mem::r32(obj + t::SURF_FORMAT),
+        l.surf_size_packing,
+        mem::r32(obj + l.surf_surface_info),
+        mem::r32(obj + l.surf_color_info),
+        optional(l.surf_extra),
+        mem::r32(obj + l.surf_size),
+        optional(l.surf_format),
     )
 }
 
 /// The fetch constant of sampler slot `slot` in the device structure.
 pub fn read_fetch_constant(dev: u32, slot: u32) -> TextureFetch {
-    let a = dev + t::DEV_FETCH_CONSTANTS + t::FETCH_CONSTANT_SIZE * slot;
+    let a = dev + layout::current().fetch_constants + t::FETCH_CONSTANT_SIZE * slot;
     let mut w = [0u32; 6];
     for (i, x) in w.iter_mut().enumerate() {
         *x = mem::r32(a + 4 * i as u32);
@@ -237,11 +239,11 @@ pub fn read_float_constants(base: u32) -> Vec<[f32; 4]> {
 }
 
 pub fn read_vs_constants(dev: u32) -> Vec<[f32; 4]> {
-    read_float_constants(dev + t::DEV_VS_CONSTANTS)
+    read_float_constants(dev + layout::current().vs_constants)
 }
 
 pub fn read_ps_constants(dev: u32) -> Vec<[f32; 4]> {
-    read_float_constants(dev + t::DEV_PS_CONSTANTS)
+    read_float_constants(dev + layout::current().ps_constants)
 }
 
 /// Comparison function (3 bits: never, less, equal, lequal, greater, notequal, gequal, always).
@@ -267,33 +269,37 @@ pub struct Shadows {
     pub vport: [f32; 6],
     pub scissor_tl: u32,
     pub scissor_br: u32,
-    /// `dev+0x32E0..0x32F8`: the viewport as `SetViewport` stored it (x, y, w, h, minz, maxz).
+    /// The viewport as `SetViewport` stored it (x, y, w, h, minz, maxz).
     pub viewport_args: [f32; 6],
-    /// `dev+0x32FC`: the scissor/viewport rectangle (x, y, w, h) as ints.
+    /// The scissor/viewport rectangle as ints.
     pub rect: [i32; 4],
 }
 
 impl Shadows {
     pub fn read(dev: u32) -> Shadows {
+        let l = layout::current();
         let r = |o: u32| mem::r32(dev + o);
         let f = |o: u32| f32::from_bits(mem::r32(dev + o));
         Shadows {
-            surface_info: r(t::DEV_RB_SURFACE_INFO),
-            color_info: r(t::DEV_RB_COLOR_INFO),
-            depth_info: r(t::DEV_RB_DEPTH_INFO),
-            depth_control: r(t::DEV_RB_DEPTHCONTROL),
-            stencil_ref_mask: r(t::DEV_RB_STENCILREFMASK),
-            stencil_ref_mask_bf: r(t::DEV_RB_STENCILREFMASK_BF),
-            blend_control0: r(t::DEV_RB_BLENDCONTROL0),
-            color_control: r(t::DEV_RB_COLORCONTROL),
-            su_sc_mode: r(t::DEV_PA_SU_SC_MODE_CNTL),
-            vte_cntl: r(t::DEV_PA_CL_VTE_CNTL),
-            color_mask: r(t::DEV_RB_COLOR_MASK),
-            vport: std::array::from_fn(|i| f(t::DEV_PA_CL_VPORT + 4 * i as u32)),
-            scissor_tl: r(t::DEV_PA_SC_WINDOW_SCISSOR_TL),
-            scissor_br: r(t::DEV_PA_SC_WINDOW_SCISSOR_BR),
-            viewport_args: std::array::from_fn(|i| f(t::DEV_VIEWPORT_ARGS + 4 * i as u32)),
-            rect: std::array::from_fn(|i| r(t::DEV_VIEWPORT_RECT + 4 * i as u32) as i32),
+            surface_info: r(l.rb_surface_info),
+            color_info: r(l.rb_color_info),
+            depth_info: r(l.rb_depth_info),
+            depth_control: r(l.rb_depthcontrol),
+            stencil_ref_mask: r(l.rb_stencilrefmask),
+            stencil_ref_mask_bf: r(l.rb_stencilrefmask_bf),
+            blend_control0: r(l.rb_blendcontrol0),
+            color_control: r(l.rb_colorcontrol),
+            su_sc_mode: r(l.pa_su_sc_mode_cntl),
+            vte_cntl: r(l.pa_cl_vte_cntl),
+            color_mask: r(l.rb_color_mask),
+            vport: std::array::from_fn(|i| f(l.vport + 4 * i as u32)),
+            scissor_tl: r(l.window_scissor_tl),
+            scissor_br: r(l.window_scissor_br),
+            viewport_args: std::array::from_fn(|i| {
+                let o = l.viewport_args + 4 * i as u32;
+                if l.viewport_args_int && i < 4 { r(o) as i32 as f32 } else { f(o) }
+            }),
+            rect: std::array::from_fn(|i| r(l.viewport_rect + 4 * i as u32) as i32),
         }
     }
 
@@ -485,13 +491,16 @@ mod tests {
     #[test]
     fn surface_header_of_the_trace() {
         // 1280x256 2x MSAA colour surface, as dumped from CreateRenderTarget.
-        let s = SurfaceHeader::decode(0x1402_0500, 0, 0, 0x13FC_07F8, 0x2828_0186);
+        let s = SurfaceHeader::decode(SurfaceSize::Packed, 0x1402_0500, 0, 0, 0x13FC_07F8, 0x2828_0186);
         assert_eq!((s.width, s.height), (1280, 256));
         assert_eq!(s.pitch(), 1280);
         assert_eq!(s.samples(), 4);
         // 1280x720 depth surface.
-        let d = SurfaceHeader::decode(0x1400_0500, 0x2D0, 1, 0x13FC_1678, 0x2D20_0196);
+        let d = SurfaceHeader::decode(SurfaceSize::Packed, 0x1400_0500, 0x2D0, 1, 0x13FC_1678, 0x2D20_0196);
         assert_eq!((d.width, d.height, d.samples()), (1280, 720, 1));
+        // The same size as `CreateRenderTarget` of XDK 2135 packs it.
+        let e = SurfaceHeader::decode(SurfaceSize::Fetch, 0x0001_0500, 0, 0, 1279 | 719 << 13, 0);
+        assert_eq!((e.width, e.height, e.samples(), e.pitch()), (1280, 720, 2, 1280));
     }
 
     #[test]

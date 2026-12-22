@@ -2,6 +2,7 @@
 //! section 5), plus `index.txt` (`<n> <container address> <VS|PS>` per line). Loaded into
 //! `VkShaderModule`s at device creation and keyed by the guest address of their container.
 
+use crate::layout::{self, ShaderObjects};
 use ash::vk;
 use std::collections::HashMap;
 use std::path::Path;
@@ -198,7 +199,32 @@ fn read_object(obj: u32) -> Option<ObjectShader> {
     }
 }
 
+/// An object of XDK 2135: the virtual part of its container is in the object, the microcode in GPU memory.
+fn read_container_object(obj: u32, ps_container: u32, ps_code: u32, vs_container: u32, vs_code: u32) -> Result<ObjectShader, String> {
+    let rd = |ea: u32, n: usize| read_words(ea, n).ok_or_else(|| format!("unmapped read of {n} words at {ea:#x}"));
+    let (kind, at, code) = if rd(obj + ps_container, 1)?[0] == xenos::container::MAGIC_PS_2135 {
+        (xenos::ShaderKind::Pixel, obj + ps_container, obj + ps_code)
+    } else if rd(obj + vs_container, 1)?[0] == xenos::container::MAGIC_VS_2135 {
+        (xenos::ShaderKind::Vertex, obj + vs_container, obj + vs_code)
+    } else {
+        return Err("not a shader object (no container magic)".into());
+    };
+    let head = rd(at, 3)?;
+    let (virtual_size, code_size) = (head[1] as usize, head[2] as usize);
+    if virtual_size % 4 != 0 || code_size % 4 != 0 || virtual_size > 0x1_0000 || code_size > 0x1_0000 {
+        return Err(format!("bad container sizes {virtual_size:#x} + {code_size:#x}"));
+    }
+    let mut words = rd(at, virtual_size / 4)?;
+    words.extend(rd(rd(code, 1)?[0], code_size / 4)?);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let c = xenos::container::parse(&bytes).map_err(|e| e.to_string())?;
+    Ok(ObjectShader { kind, info: c.info, literals: c.literals, ucode: c.ucode })
+}
+
 fn read_object_checked(obj: u32) -> Result<ObjectShader, String> {
+    if let ShaderObjects::Container { ps_container, ps_code, vs_container, vs_code } = layout::current().shader_objects {
+        return read_container_object(obj, ps_container, ps_code, vs_container, vs_code);
+    }
     let rd = |ea: u32, n: usize| read_words(ea, n).ok_or_else(|| format!("unmapped read of {n} words at {ea:#x}"));
     match rd(obj, 1)?[0] {
         7 => {

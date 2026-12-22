@@ -6,8 +6,10 @@
 pub mod bind;
 pub mod cmdbuf;
 pub mod d3d17559;
+pub mod d3d2135;
 pub mod decode;
 pub(crate) mod draw;
+pub mod layout;
 mod passes;
 pub mod native;
 mod res;

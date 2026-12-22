@@ -4,7 +4,7 @@
 //! Layouts are tracked per image and every change is a full barrier: correctness first.
 
 use crate::bind::State;
-use crate::d3d17559 as t;
+use crate::layout;
 use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
 use crate::res::Kind;
 use crate::tiling;
@@ -1695,7 +1695,7 @@ impl Gpu {
             let vb = decode::read_vertex_buffer(s.vb);
             Ok((vb.address + s.offset, stride, vb.size.saturating_sub(s.offset)))
         } else {
-            let fc = dev + t::DEV_STREAM_REMAINING - 4 - 8 * stream;
+            let fc = dev + layout::current().vertex_fetch0 - 8 * stream;
             let (w0, w1) = (mem::r32(fc), mem::r32(fc + 4));
             if w0 & 3 != 3 || w0 & 0x1FFF_FFFC == 0 {
                 return Err(format!("stream {stream} has no vertex buffer ({w0:#x} {w1:#x})"));
@@ -1767,7 +1767,7 @@ impl Gpu {
             Source::Indexed { start_index, base_vertex, count } => {
                 // The device's own slot, not the `SetIndices` hook's copy: the guest also binds index buffers by
                 // storing the slot directly, which the hook never sees.
-                let obj = match mem::r32(dev + t::DEV_INDEX_BUFFER) {
+                let obj = match layout::current().index_buffer.map_or(0, |o| mem::r32(dev + o)) {
                     0 => st.indices,
                     o => o,
                 };
@@ -2002,17 +2002,17 @@ impl Gpu {
         lap.lap(2);
         // Constants: both 4 KiB blocks, word-swapped.
         let vs_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(vs_off, UBO_SIZE), guest_bytes(dev + t::DEV_VS_CONSTANTS, UBO_SIZE), 2);
+        swap_copy(self.ring_slice(vs_off, UBO_SIZE), guest_bytes(dev + layout::current().vs_constants, UBO_SIZE), 2);
         let ps_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + t::DEV_PS_CONSTANTS, UBO_SIZE), 2);
+        swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + layout::current().ps_constants, UBO_SIZE), 2);
 
         // Boolean and loop constants: the device's register shadows of 0x4900.. (8 words) and 0x4908.. (32 words).
         let bl_off = self.ring_alloc(BL_BLOCK_SIZE, 256)?;
         self.ring_slice(bl_off + BOOL_LOOP_SIZE, BL_BLOCK_SIZE - BOOL_LOOP_SIZE).fill(0);
-        swap_copy(self.ring_slice(bl_off, BOOL_LOOP_SIZE), guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE), 2);
+        swap_copy(self.ring_slice(bl_off, BOOL_LOOP_SIZE), guest_bytes(dev + layout::current().bool_constants, BOOL_LOOP_SIZE), 2);
 
         if crate::native::log_frame() && std::env::var_os("WN_BL_LOG").is_some() {
-            let w: Vec<String> = guest_bytes(dev + t::DEV_BOOL_CONSTANTS, BOOL_LOOP_SIZE).as_chunks::<4>().0.iter().map(|c| format!("{:x}", u32::from_be_bytes(*c))).collect();
+            let w: Vec<String> = guest_bytes(dev + layout::current().bool_constants, BOOL_LOOP_SIZE).as_chunks::<4>().0.iter().map(|c| format!("{:x}", u32::from_be_bytes(*c))).collect();
             eprintln!("[gpu]    bool/loop constants: {}", w.join(" "));
         }
 

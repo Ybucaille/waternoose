@@ -4,6 +4,7 @@
 use crate::bind::State;
 use crate::cmdbuf::Recorder;
 use crate::d3d17559 as t;
+use crate::layout::{self, StreamOffset};
 use crate::decode::{self, Shadows};
 use crate::draw::{self, Source};
 use crate::vk::Gpu;
@@ -137,8 +138,9 @@ pub fn complete_fences() {
     if dev == 0 {
         return;
     }
-    if mem::r32(dev + t::DEV_IN_FLIGHT) != 0 {
-        mem::w32(dev + t::DEV_IN_FLIGHT, 0);
+    let l = layout::current();
+    if mem::r32(dev + l.in_flight) != 0 {
+        mem::w32(dev + l.in_flight, 0);
     }
     if ring_live() {
         return;
@@ -149,18 +151,18 @@ pub fn complete_fences() {
     if seg != 0 && mem::r32(dev + seg) != 0 {
         mem::w32(dev + seg, 0);
     }
-    let mailbox = mem::r32(dev + t::DEV_FENCE_MAILBOX);
+    let mailbox = mem::r32(dev + l.fence_mailbox);
     if mailbox == 0 {
         return;
     }
     // Word 1 of the mailbox is the ring read-pointer write-back (the block D3D gave to
     // `VdEnableRingBufferRPtrWriteBack`): a ring address with the lap count in bits 0-1, the format
     // `BeginCommandSpace` compares its targets against. (`CP_RB_WPTR` is only the last kicked position.)
-    let cursor = mem::r32(dev + t::DEV_RING_CURSOR);
+    let cursor = mem::r32(dev + l.ring_cursor);
     if cursor != 0 {
-        mem::w32(mailbox + 4, (cursor & !3) | (mem::r32(dev + t::DEV_RING_LAP) & 3));
+        mem::w32(mailbox + 4, (cursor & !3) | (mem::r32(dev + l.ring_lap) & 3));
     }
-    let next = mem::r32(dev + t::DEV_NEXT_FENCE);
+    let next = mem::r32(dev + l.next_fence);
     if (next.wrapping_sub(mem::r32(mailbox)) as i32) > 0 {
         mem::w32(mailbox, next);
         FENCE_UPDATES.fetch_add(1, Ordering::Relaxed);
@@ -249,8 +251,8 @@ pub fn swap(c: &mut PPCContext) {
             "[gpu] Swap #{frame} front={front:#x} on {} lr={:#x} dev={d:#x} segments={mask:#x} next fence={:#x} mailbox={:#x} wptr={wptr:#x} live={}",
             std::thread::current().name().unwrap_or("?"),
             c.lr as u32,
-            mem::r32(d + t::DEV_NEXT_FENCE),
-            mem::r32(mem::r32(d + t::DEV_FENCE_MAILBOX)),
+            mem::r32(d + layout::current().next_fence),
+            mem::r32(mem::r32(d + layout::current().fence_mailbox)),
             ring_live()
         );
     }
@@ -516,8 +518,8 @@ fn log_consumer_on(name: &str, dev: u32, r: [u32; 4]) {
     let st = st.get_or_insert_with(State::default);
     let mut g = GPU.lock().unwrap();
     // The state recorded by the wrapped setters must agree with the device structure.
-    let rt0_dev = mem::r32(dev + t::DEV_RENDER_TARGETS);
-    let ds_dev = mem::r32(dev + t::DEV_DEPTH_STENCIL);
+    let rt0_dev = mem::r32(dev + layout::current().render_targets);
+    let ds_dev = mem::r32(dev + layout::current().depth_stencil);
     let rt0 = describe_surface(g.as_mut(), st.render_targets[0], false);
     let ds = describe_surface(g.as_mut(), st.depth, true);
     let (vs, ps) = (shader_name(g.as_ref(), st.vs_container()), shader_name(g.as_ref(), st.ps_container()));
@@ -641,6 +643,15 @@ fn clear_call(c: &mut PPCContext, name: &str, rects: Vec<draw::Rect>, flags: u32
     noop(c);
 }
 
+/// The `D3DVECTOR4` (big-endian floats r, g, b, a) at `p` as a `D3DCOLOR` (ARGB); 0 for a null pointer.
+fn colour_at(p: u32) -> u32 {
+    if p == 0 {
+        return 0;
+    }
+    let ch = |k: u32| ((f32::from_bits(mem::r32(p + 4 * k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xFF;
+    ch(3) << 24 | ch(0) << 16 | ch(1) << 8 | ch(2)
+}
+
 /// `BeginTiling(dev, flags, tileCount, tileRects, pClearColor (D3DVECTOR4), z, stencil)`. Flag bit 0 is
 /// `D3DTILING_SKIP_FIRST_TILE_CLEAR` (guest `0x9802B038`: it skips the clear of the first tile). The pair of tiles is
 /// one 1280x720 target here and is always cleared: the animation passes 1 after its first frame, relying on its
@@ -656,13 +667,7 @@ pub fn begin_tiling(c: &mut PPCContext) {
         eprintln!("[gpu]    tiling tiles {tiles:?} flags {flags:#x} z {z} stencil {stencil:#x} clearcolour ptr {p:#x}");
     }
     sync_surfaces(device());
-    let colour = if p == 0 {
-        0
-    } else {
-        // D3DVECTOR4 (big-endian floats r, g, b, a) to D3DCOLOR (ARGB).
-        let ch = |k: u32| ((f32::from_bits(mem::r32(p + 4 * k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xFF;
-        ch(3) << 24 | ch(0) << 16 | ch(1) << 8 | ch(2)
-    };
+    let colour = colour_at(p);
     with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, true, colour, z, stencil));
     noop(c);
 }
@@ -677,9 +682,11 @@ pub fn end_tiling(c: &mut PPCContext) {
 }
 
 /// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`: the stencil
-/// value is the tenth argument, on the stack at `r1+0x5C` (z, in f1, shadows the slot before it).
+/// value is the tenth argument, on the stack at `r1+0x5C` (z, in f1, shadows the slot before it). XDK 2135 passes the
+/// same arguments (its call at guest 0x82032F70).
 pub fn resolve(c: &mut PPCContext) {
-    let (flags, dest, clear_colour, z) = (u(c.r[4]), u(c.r[6]), u(c.r[10]), c.f[1] as f32);
+    let (flags, dest, z) = (u(c.r[4]), u(c.r[6]), c.f[1] as f32);
+    let clear_colour = if layout::current().resolve_clear_colour_pointer { colour_at(u(c.r[10])) } else { u(c.r[10]) };
     let stencil = mem::r32(u(c.r[1]) + 0x5C);
     let rect = read_rects(1, u(c.r[5])).first().copied();
     // pDestPoint (two big-endian words, x then y): where the source rectangle lands in the texture; null = origin.
@@ -716,8 +723,9 @@ static DRAW_COUNTS: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mut
 /// hooks also fire for save/restore copies that never reach the device (a shadow pass drawing with the
 /// viewport of its 768x768 depth map was sent to the 880x704 G-buffer).
 fn sync_surfaces(dev: u32) {
-    let rts: [u32; 4] = std::array::from_fn(|i| mem::r32(dev + t::DEV_RENDER_TARGETS + 4 * i as u32));
-    let ds = mem::r32(dev + t::DEV_DEPTH_STENCIL);
+    let l = layout::current();
+    let rts: [u32; 4] = std::array::from_fn(|i| mem::r32(dev + l.render_targets + 4 * i as u32));
+    let ds = mem::r32(dev + l.depth_stencil);
     with_state(|s| {
         s.render_targets = rts;
         s.depth = ds;
@@ -728,20 +736,26 @@ fn sync_surfaces(dev: u32) {
 /// structure holds: the guest also binds by storing the slots directly, which the hooks never see.
 fn sync_bindings(dev: u32) {
     sync_surfaces(dev);
-    let (vs, ps) = (mem::r32(dev + t::DEV_VERTEX_SHADER), mem::r32(dev + t::DEV_PIXEL_SHADER));
+    let l = layout::current();
+    let (vs, ps) = (mem::r32(dev + l.vertex_shader), mem::r32(dev + l.pixel_shader));
     for obj in [vs, ps] {
         bind_shader(obj);
     }
     with_state(|s| {
         s.vs = vs;
         s.ps = ps;
-        s.decl = mem::r32(dev + t::DEV_VERTEX_DECL);
+        s.decl = mem::r32(dev + l.vertex_decl);
         for i in 0..16u32 {
-            let vb = mem::r32(dev + t::DEV_STREAM_VB + 4 * i);
-            let stride = 4 * u32::from(mem::r8(dev + t::DEV_STREAM_STRIDE + i));
-            let size = if vb == 0 { 0 } else { mem::r32(vb + t::VB_SIZE) };
-            let left = mem::r32(dev + t::DEV_STREAM_REMAINING - 8 * i);
-            let offset = if size >= left { size - left } else { 0 };
+            let vb = mem::r32(dev + l.stream_vb + l.stream_vb_step * i);
+            let stride = 4 * u32::from(mem::r8(dev + l.stream_stride + i));
+            let offset = match l.stream_offset {
+                StreamOffset::At(o) => mem::r32(dev + o + 8 * i),
+                StreamOffset::Remaining(o) => {
+                    let size = if vb == 0 { 0 } else { mem::r32(vb + l.vb_size) };
+                    let left = mem::r32(dev + o - 8 * i);
+                    size.saturating_sub(left)
+                }
+            };
             s.set_stream(i, vb, offset, stride);
         }
     });
@@ -798,7 +812,8 @@ enum Op {
 /// A copy of a device structure, shared by the consecutive operations that saw it unchanged.
 type Snap = std::sync::Arc<Vec<u8>>;
 
-/// How much of the device structure the consumers read (the last field is the vertex shader slot, `dev + 0x3310`).
+/// How much of the device structure the consumers read (the last field is the vertex shader slot, `dev + 0x3310`;
+/// only the 17559 layout has command buffers).
 const SNAPSHOT_SIZE: u32 = 0x3400;
 
 fn cb_log() -> bool {

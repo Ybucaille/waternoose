@@ -1,12 +1,19 @@
 //! The XDK shader container: a big-endian header, a D3D9 constant table, an
 //! optional state block, an info block, then the literal constants and the
 //! microcode. See `docs/shaders.md` §2 for the layout.
+//!
+//! Launch-era libraries (XDK 2135) use an older container ([`MAGIC_VS_2135`]): a header of six words (magic,
+//! `ucode_offset`, `data_size`, state block, CTAB and info block offsets), a state block with one more word before
+//! its records, in front of the CTAB, an info block without the two size words, and no literal block (the literals
+//! are records of the state block, which D3D copies into the constants when the shader is bound).
 
 use crate::ctab::Ctab;
 use crate::{err, Error, Result, ShaderKind};
 
 pub const MAGIC_VS: u32 = 0x102A_1101;
 pub const MAGIC_PS: u32 = 0x102A_1100;
+pub const MAGIC_VS_2135: u32 = 0x102A_0E01;
+pub const MAGIC_PS_2135: u32 = 0x102A_0E00;
 
 /// Size of the fixed header, in bytes.
 const HEADER: usize = 0x24;
@@ -64,6 +71,8 @@ fn words(b: &[u8], from: usize, to: usize, what: &str) -> Result<Vec<u32>> {
 /// Parses the container that starts at `b[0]`; `b` may extend past its end.
 pub fn parse(b: &[u8]) -> Result<Container> {
     let kind = match word(b, 0)? {
+        MAGIC_VS_2135 => return parse_2135(b, ShaderKind::Vertex),
+        MAGIC_PS_2135 => return parse_2135(b, ShaderKind::Pixel),
         MAGIC_VS => ShaderKind::Vertex,
         MAGIC_PS => ShaderKind::Pixel,
         m => return err(format!("container: bad magic {m:#010x}")),
@@ -85,15 +94,7 @@ pub fn parse(b: &[u8]) -> Result<Container> {
     // The D3D runtime keeps no constant table in the container copy inside a shader object (offset 0):
     // constants are then unnamed.
     let ctab_off = ctab_off as usize;
-    let ctab = if ctab_off == 0 {
-        Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() }
-    } else {
-        let ctab_len = word(b, ctab_off)? as usize;
-        let Some(ctab_bytes) = b.get(ctab_off + 4..ctab_off + 4 + ctab_len) else {
-            return err(format!("container: CTAB {ctab_len:#x} bytes at {ctab_off:#x} runs past the end"));
-        };
-        Ctab::parse(ctab_bytes).map_err(|Error(m)| Error(format!("container: {m}")))?
-    };
+    let ctab = parse_ctab(b, ctab_off)?;
 
     let info_off = info_off as usize;
     let state = if state_off != 0 {
@@ -135,13 +136,59 @@ pub fn parse(b: &[u8]) -> Result<Container> {
     Ok(Container { kind, header, ucode_offset, ctab, state, info, literals, ucode })
 }
 
+fn parse_ctab(b: &[u8], off: usize) -> Result<Ctab> {
+    if off == 0 {
+        return Ok(Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() });
+    }
+    let len = word(b, off)? as usize;
+    let Some(bytes) = b.get(off + 4..off + 4 + len) else {
+        return err(format!("container: CTAB {len:#x} bytes at {off:#x} runs past the end"));
+    };
+    Ctab::parse(bytes).map_err(|Error(m)| Error(format!("container: {m}")))
+}
+
+/// The container of XDK 2135. `header` and `info` are returned in the form of the later one.
+fn parse_2135(b: &[u8], kind: ShaderKind) -> Result<Container> {
+    let [ucode_offset, data_size, state_off, ctab_off, info_off] = [word(b, 4)?, word(b, 8)?, word(b, 12)?, word(b, 16)?, word(b, 20)?];
+    let (start, size) = (ucode_offset as usize, data_size as usize);
+    if start < 0x18 || !start.is_multiple_of(4) || size == 0 || !size.is_multiple_of(12) || b.len() < start + size {
+        return err(format!("container: bad ucode offset {ucode_offset:#x} or size {data_size:#x} ({:#x} bytes available)", b.len()));
+    }
+    let b = &b[..start + size];
+    let ctab = parse_ctab(b, ctab_off as usize)?;
+    let state = if state_off != 0 {
+        let o = state_off as usize;
+        let len = word(b, o + 16)? as usize;
+        Some(StateBlock {
+            mask: u64::from(word(b, o)?) << 32 | u64::from(word(b, o + 4)?),
+            flags: u64::from(word(b, o + 8)?) << 32 | u64::from(word(b, o + 12)?),
+            data: words(b, o + 24, o + 24 + len, "state data")?,
+        })
+    } else {
+        None
+    };
+    let old = words(b, info_off as usize, start, "info block")?;
+    if old.len() < 10 {
+        return err("container: info block shorter than 10 words");
+    }
+    // Program control, context misc and interpolator words first; the vertex fetch words of a vertex shader follow
+    // `old[6]` other words.
+    let extra = if kind == ShaderKind::Vertex { old[6] as usize } else { 0 };
+    let mask = if kind == ShaderKind::Pixel { old[6] } else { 0 };
+    let mut info = vec![0, data_size, old[0], old[1], old[2], old[4], mask, old[7], old[8], old[9]];
+    info.extend(old.get(10usize.saturating_add(extra)..).unwrap_or(&[]));
+    let ucode = words(b, start, start + size, "microcode")?;
+    let header = [ucode_offset, data_size, 0, ctab_off, state_off, info_off, 0, 0];
+    Ok(Container { kind, header, ucode_offset, ctab, state, info, literals: Vec::new(), ucode })
+}
+
 /// Addresses (guest, `base` + offset) of every aligned word of `image` that
 /// equals a container magic. Each is a candidate for [`parse`].
 pub fn find(image: &[u8], base: u32) -> Vec<u32> {
     (0..image.len() / 4)
         .filter(|&i| {
             let v = u32::from_be_bytes(image[4 * i..4 * i + 4].try_into().unwrap());
-            v == MAGIC_VS || v == MAGIC_PS
+            matches!(v, MAGIC_VS | MAGIC_PS | MAGIC_VS_2135 | MAGIC_PS_2135)
         })
         .map(|i| base + 4 * i as u32)
         .collect()
@@ -188,6 +235,40 @@ mod tests {
         let c = parse(&b).unwrap();
         assert!(c.ctab.constants.is_empty());
         assert_eq!((c.literals.len(), c.ucode.len()), (4, 3));
+    }
+
+    #[test]
+    fn parses_the_container_of_xdk_2135() {
+        // A vertex shader without constant table nor state block: header, info block, microcode. The info block has
+        // one word before the two vertex fetch words.
+        let info = [0x11_0002u32, 0, 0, 0, 0x1842, 0, 1, 2, 1, 0, 0x290, 0x10_0003, 0x5004];
+        let start = 0x18 + 4 * info.len() as u32;
+        let mut w = vec![MAGIC_VS_2135, start, 12, 0, 0, 0x18];
+        w.extend(info);
+        w.extend([0xaa, 0xbb, 0xcc]);
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_be_bytes()).collect();
+        let c = parse(&b).unwrap();
+        assert_eq!(c.kind, ShaderKind::Vertex);
+        assert_eq!((c.ucode, c.literals.len()), (vec![0xaa, 0xbb, 0xcc], 0));
+        assert_eq!(c.info, [0, 12, 0x11_0002, 0, 0, 0x1842, 0, 2, 1, 0, 0x10_0003, 0x5004]);
+        assert_eq!(find(&b, 0x1000), vec![0x1000]);
+        assert!(parse(&b[..b.len() - 4]).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs dumps/geometry-wars"]
+    fn geometry_wars_shaders_translate() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dumps/geometry-wars/extracted/default.xex");
+        let img = recomp::Image::from_xex(&std::fs::read(path).unwrap()).unwrap();
+        let found = find(&img.data, img.base);
+        assert_eq!(found.len(), 4, "{found:x?}");
+        for a in found {
+            let c = parse(&img.data[(a - img.base) as usize..]).unwrap_or_else(|e| panic!("{a:#x}: {e}"));
+            let p = crate::ucode::Program::decode(&c.ucode, c.kind).unwrap_or_else(|e| panic!("{a:#x}: {e}"));
+            let t = crate::glsl::translate(&c, &p).unwrap_or_else(|e| panic!("{a:#x}: {e}"));
+            crate::spirv::glsl_to_spirv(&t.glsl, c.kind).unwrap_or_else(|e| panic!("{a:#x}: {e}\n{}", t.glsl));
+            eprintln!("== {a:#x} info {:x?}\n{}\n{}", c.info, t.meta, t.glsl);
+        }
     }
 
     #[test]
