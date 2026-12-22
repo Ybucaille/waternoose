@@ -1374,7 +1374,8 @@ impl Gpu {
         if out_len > (RING_SIZE / 2) {
             return Err(format!("texture {obj:#x}: {}x{}x{} format {} (pitch {}, dimension {}) is implausible, not uploaded", f.width, f.height, d, f.format, f.pitch, f.dimension));
         }
-        let origin = if f.tiled && f.packed_mips { tiling::packed_base_offset(f.width, f.height, bw, bh) } else { (0, 0) };
+        // Small textures with a packed mip chain keep the base level 16 texels in, linear ones too.
+        let origin = if f.packed_mips && (f.tiled || !(volume || cube)) { tiling::packed_base_offset(f.width, f.height, bw, bh) } else { (0, 0) };
         let pitch_b = (f.pitch / bw).max(wb);
         let slice_rows = hb.next_multiple_of(32);
         // Cube faces follow each other in the base region, `face_stride` bytes apart: the face's size rounded
@@ -1389,7 +1390,7 @@ impl Gpu {
         } else if f.tiled {
             tiling::tiled_size(wb + origin.0, hb + origin.1, bpb)
         } else {
-            (((d as usize - 1) * slice_rows as usize + hb as usize - 1) * pitch_b as usize + wb as usize) * bpb as usize
+            (((d as usize - 1) * slice_rows as usize + (origin.1 + hb) as usize - 1) * pitch_b as usize + (origin.0 + wb) as usize) * bpb as usize
         };
         let chain = if cube || volume { None } else { self.mip_levels(f) };
         let levels = chain.as_ref().map_or(1, |c| c.len());
@@ -1457,7 +1458,8 @@ impl Gpu {
         } else if f.tiled {
             tiling::untile_2d(&words, dst, wb, hb, bpb, origin);
         } else {
-            tiling::linear_3d(&words, dst, (wb, hb, d), pitch_b, slice_rows, bpb);
+            let from = (origin.1 * pitch_b + origin.0) as usize * bpb as usize;
+            tiling::linear_3d(&words[from..], dst, (wb, hb, d), pitch_b, slice_rows, bpb);
         }
         self.end_rendering();
         self.transition(obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
