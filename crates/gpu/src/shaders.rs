@@ -125,6 +125,9 @@ pub struct Shader {
     /// Guest address of its container.
     pub address: u32,
     pub module: vk::ShaderModule,
+    /// Content hash, naming the shader in pipeline keys: of the microcode for a run-time translation (the name of
+    /// its `<id>.spv`), else of the SPIR-V words.
+    pub id: u64,
     pub meta: Meta,
     /// Whether it exports `gl_FragDepth` (a pixel shader that does not and writes no colour target has no effect).
     pub writes_depth: bool,
@@ -166,12 +169,12 @@ pub(crate) fn load(device: &ash::Device, dir: &Path) -> Result<crate::geom::FxMa
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
             .map_err(|e| format!("S{n}: vkCreateShaderModule {e:?}"))?;
-        out.insert(addr, Shader { index: n, address: addr, module, meta, writes_depth: spv_writes_depth(&words) });
+        out.insert(addr, Shader { index: n, address: addr, module, id: fnv_words(&words), meta, writes_depth: spv_writes_depth(&words) });
     }
     Ok(out)
 }
 
-fn fnv(words: &[u32]) -> u64 {
+fn fnv_words(words: &[u32]) -> u64 {
     words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
@@ -271,7 +274,7 @@ impl crate::vk::Gpu {
     /// or its code does not translate (reported once).
     pub fn runtime_shader(&mut self, obj: u32) -> Option<u32> {
         let o = read_object(obj)?;
-        let key = fnv(&[&[o.kind as u32][..], &o.info, &o.literals, &o.ucode].concat());
+        let key = fnv_words(&[&[o.kind as u32][..], &o.info, &o.literals, &o.ucode].concat());
         if let Some(&canonical) = self.rt_shaders.get(&key) {
             return (canonical != 0).then_some(canonical); // 0: failed before
         }
@@ -305,7 +308,7 @@ impl crate::vk::Gpu {
                 let ctab = xenos::ctab::Ctab { creator: String::new(), version: 0, flags: 0, target: String::new(), constants: Vec::new() };
                 xenos::glsl::translate_parts(o.kind, &p, &ctab, &o.literals, &o.info).map_err(|e| e.to_string())?.meta
             };
-            return self.shader_from_words(&words, &meta_text, index, addr);
+            return self.shader_from_words(&words, &meta_text, key, index, addr);
         }
         let from_disk = cached.as_ref().filter(|_| glsl_dir.is_none()).and_then(|(spv, meta)| Some((std::fs::read(spv).ok()?, std::fs::read_to_string(meta).ok()?)));
         let (spv, meta_text) = match from_disk {
@@ -334,15 +337,15 @@ impl crate::vk::Gpu {
             return Err(format!("cached SPIR-V of {} bytes", spv.len()));
         }
         let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        self.shader_from_words(&words, &meta_text, index, addr)
+        self.shader_from_words(&words, &meta_text, key, index, addr)
     }
 
-    fn shader_from_words(&self, words: &[u32], meta_text: &str, index: u32, addr: u32) -> Result<Shader, String> {
+    fn shader_from_words(&self, words: &[u32], meta_text: &str, id: u64, index: u32, addr: u32) -> Result<Shader, String> {
         let meta = Meta::parse(meta_text)?;
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
             .map_err(|e| format!("vkCreateShaderModule {e:?}"))?;
-        Ok(Shader { index, address: addr, module, meta, writes_depth: spv_writes_depth(words) })
+        Ok(Shader { index, address: addr, module, id, meta, writes_depth: spv_writes_depth(words) })
     }
 }
 

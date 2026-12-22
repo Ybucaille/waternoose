@@ -253,7 +253,12 @@ impl Gpu {
         for d in &cfg.more_shader_dirs {
             shaders.extend(crate::shaders::load(&device, d)?);
         }
-        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds, dyn_vi, float_bias)?;
+        let mut r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds, dyn_vi, float_bias)?;
+        let rt_dir = cfg.shader_dir.as_ref().map(|d| d.join(format!("rt-v{}", crate::shaders::RT_CACHE_VERSION)));
+        if let (Some(dir), Some(rt)) = (&cfg.shader_dir, &rt_dir) {
+            let id = crate::pipes::DeviceIdentity { vendor: props.vendor_id, device: props.device_id, uuid: props.pipeline_cache_uuid };
+            r.pipes.open(dir, rt, id, shaders.values().map(|s| (s.id, s.module)).collect());
+        }
         let mut g = Gpu {
             r,
             garbage: Vec::new(),
@@ -263,7 +268,7 @@ impl Gpu {
             last_front: 0,
             shaders,
             rt_shaders: std::collections::HashMap::new(),
-            rt_dir: cfg.shader_dir.as_ref().map(|d| d.join(format!("rt-v{}", crate::shaders::RT_CACHE_VERSION))),
+            rt_dir,
             images: Default::default(),
             _entry: entry,
             instance,

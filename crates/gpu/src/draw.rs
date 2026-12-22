@@ -14,6 +14,7 @@ use crate::tiling;
 use crate::texcache::{self, CpuTex, TexCache};
 use crate::geom::{self, FxMap, GeomCache};
 use crate::mirror::Mirrors;
+use crate::pipes::{PipeKey, Pipes};
 use crate::vk::Gpu;
 use ash::vk;
 use runtime::{mem, watch};
@@ -152,41 +153,6 @@ struct Tiling {
     rect: (u32, u32, u32, u32),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct PipeKey {
-    vs: u32,
-    ps: u32,
-    attrs: Vec<(u32, u32, i32, u32)>,
-    bindings: Vec<(u32, u32)>,
-    topology: i32,
-    blend: u32,
-    /// Format and write mask (`RB_COLOR_MASK` nibble) of each colour attachment.
-    /// (format, write mask) of the first `ncolours` attachments.
-    colours: [(i32, u32); 4],
-    ncolours: usize,
-    depth: Option<(bool, bool, u32)>,
-    /// Stencil functions and ops of both faces (`Shadows::stencil`); references and masks are dynamic.
-    stencil: Option<[(u32, u32, u32, u32); 2]>,
-    cull: (bool, bool, bool),
-    /// Polygon offset on (`Shadows::depth_bias`); the values are dynamic.
-    depth_bias: bool,
-    samples: u32,
-}
-
-/// Xenos stencil op code to Vulkan.
-fn stencil_op(v: u32) -> vk::StencilOp {
-    match v & 7 {
-        0 => vk::StencilOp::KEEP,
-        1 => vk::StencilOp::ZERO,
-        2 => vk::StencilOp::REPLACE,
-        3 => vk::StencilOp::INCREMENT_AND_CLAMP,
-        4 => vk::StencilOp::DECREMENT_AND_CLAMP,
-        5 => vk::StencilOp::INVERT,
-        6 => vk::StencilOp::INCREMENT_AND_WRAP,
-        _ => vk::StencilOp::DECREMENT_AND_WRAP,
-    }
-}
-
 /// Whether the variable is set, looked up once (for code run at every draw).
 macro_rules! env_flag {
     ($name:literal) => {{
@@ -241,7 +207,7 @@ pub struct Renderer {
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
-    pipelines: FxMap<PipeKey, vk::Pipeline>,
+    pub(crate) pipes: Pipes,
     /// `VK_EXT_vertex_input_dynamic_state`: vertex layouts are set per draw and left out of the pipeline key.
     vid: Option<ash::ext::vertex_input_dynamic_state::Device>,
     /// `VK_EXT_depth_bias_control`, to give the constant depth bias in depth units.
@@ -401,7 +367,7 @@ impl Renderer {
                 set_layout,
                 pipe_layout,
                 pool,
-                pipelines: Default::default(),
+                pipes: Pipes::new(device, pipe_layout, dyn_vi),
                 vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 float_bias: float_bias.then(|| ash::ext::depth_bias_control::Device::new(instance, device)),
                 samplers: Default::default(),
@@ -459,38 +425,6 @@ fn hash_bytes(b: &[u8]) -> u64 {
         h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
     }
     h
-}
-
-fn blend_factor(code: u32) -> vk::BlendFactor {
-    use vk::BlendFactor as B;
-    match code {
-        0 => B::ZERO,
-        1 => B::ONE,
-        4 => B::SRC_COLOR,
-        5 => B::ONE_MINUS_SRC_COLOR,
-        6 => B::SRC_ALPHA,
-        7 => B::ONE_MINUS_SRC_ALPHA,
-        8 => B::DST_COLOR,
-        9 => B::ONE_MINUS_DST_COLOR,
-        10 => B::DST_ALPHA,
-        11 => B::ONE_MINUS_DST_ALPHA,
-        12 => B::CONSTANT_COLOR,
-        13 => B::ONE_MINUS_CONSTANT_COLOR,
-        14 => B::CONSTANT_ALPHA,
-        15 => B::ONE_MINUS_CONSTANT_ALPHA,
-        16 => B::SRC_ALPHA_SATURATE,
-        _ => B::ONE,
-    }
-}
-
-fn blend_op(code: u32) -> vk::BlendOp {
-    match code {
-        1 => vk::BlendOp::SUBTRACT,
-        2 => vk::BlendOp::MIN,
-        3 => vk::BlendOp::MAX,
-        4 => vk::BlendOp::REVERSE_SUBTRACT,
-        _ => vk::BlendOp::ADD,
-    }
 }
 
 fn address_mode(a: Address) -> vk::SamplerAddressMode {
@@ -1878,108 +1812,17 @@ impl Gpu {
         Ok(s)
     }
 
-    fn pipeline(&mut self, key: &PipeKey, depth_fmt: Option<vk::Format>) -> Result<vk::Pipeline, String> {
-        if let Some(p) = self.r.pipelines.get(key) {
-            return Ok(*p);
+    fn pipeline(&mut self, key: &PipeKey, vs_addr: u32, ps_addr: u32) -> Result<vk::Pipeline, String> {
+        if let Some(p) = self.r.pipes.ready(key) {
+            return Ok(p);
         }
         count(3);
         if std::env::var_os("WN_PIPE_LOG").is_some() {
             eprintln!("[pipe] {key:?}");
         }
-        let vs = self.shaders.get(&key.vs).ok_or("vs")?.module;
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
-        if key.ps != 0 {
-            let ps = self.shaders.get(&key.ps).ok_or("ps")?.module;
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main"));
-        }
-        let binds: Vec<_> = key.bindings.iter().map(|&(b, s)| vk::VertexInputBindingDescription { binding: b, stride: s, input_rate: vk::VertexInputRate::VERTEX }).collect();
-        let attrs: Vec<_> = key.attrs.iter().map(|&(l, b, f, o)| vk::VertexInputAttributeDescription { location: l, binding: b, format: vk::Format::from_raw(f), offset: o }).collect();
-        let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
-        let dynamic_vi = self.r.vid.is_some();
-        // Strips and fans of 16-bit indices use 0xFFFF as the reset index (Xenos VGT_MULTI_PRIM_IB_RESET_INDX).
-        let restart = matches!(vk::PrimitiveTopology::from_raw(key.topology), vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN | vk::PrimitiveTopology::LINE_STRIP);
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::from_raw(key.topology)).primitive_restart_enable(restart);
-        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        // PA_SU_SC_MODE_CNTL bit 2 set: clockwise front faces in framebuffer space (checked against the video).
-        // The translated vertex shaders negate Y and the viewport is not flipped, so D3D's clip space maps
-        // to the framebuffer the way D3D does.
-        let (cf, cb, ccw) = key.cull;
-        let cull = match (cf, cb) {
-            (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
-            (true, false) => vk::CullModeFlags::FRONT,
-            (false, true) => vk::CullModeFlags::BACK,
-            _ => vk::CullModeFlags::NONE,
-        };
-        let rs = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(cull)
-            .front_face(if ccw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
-            .depth_bias_enable(key.depth_bias)
-            .line_width(1.0);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
-        let mut ds = vk::PipelineDepthStencilStateCreateInfo::default();
-        if let Some((test, write, func)) = key.depth {
-            ds = ds.depth_test_enable(test).depth_write_enable(test && write).depth_compare_op(vk::CompareOp::from_raw(func as i32));
-        }
-        if let Some([f, b]) = key.stencil {
-            let face = |(func, fail, zpass, zfail): (u32, u32, u32, u32)| vk::StencilOpState::default()
-                .compare_op(vk::CompareOp::from_raw(func as i32))
-                .fail_op(stencil_op(fail))
-                .pass_op(stencil_op(zpass))
-                .depth_fail_op(stencil_op(zfail));
-            ds = ds.stencil_test_enable(true).front(face(f)).back(face(b));
-        }
-        let b = key.blend;
-        let enabled = b != 0;
-        let att: Vec<_> = key
-            .colours[..key.ncolours]
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, m))| {
-                let mask = if key.ps == 0 { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::from_raw(m & 0xF) };
-                // Only RB_BLENDCONTROL0 is tracked: the other targets of a MRT draw are written unblended.
-                let (enabled, b) = if i == 0 { (enabled, b) } else { (false, 0) };
-                vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(mask)
-            .blend_enable(enabled)
-            .src_color_blend_factor(blend_factor(b & 0x1F))
-            .color_blend_op(blend_op((b >> 5) & 7))
-            .dst_color_blend_factor(blend_factor((b >> 8) & 0x1F))
-            .src_alpha_blend_factor(blend_factor((b >> 16) & 0x1F))
-            .alpha_blend_op(blend_op((b >> 21) & 7))
-            .dst_alpha_blend_factor(blend_factor((b >> 24) & 0x1F))
-            })
-            .collect();
-        let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
-        let mut dyns = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK];
-        if dynamic_vi {
-            dyns.push(vk::DynamicState::VERTEX_INPUT_EXT);
-        }
-        if key.depth_bias {
-            dyns.push(vk::DynamicState::DEPTH_BIAS);
-        }
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let cfmt: Vec<vk::Format> = key.colours[..key.ncolours].iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
-        let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
-        if let Some(d) = depth_fmt {
-            ri = ri.depth_attachment_format(d).stencil_attachment_format(d);
-        }
-        let ci = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
-            .viewport_state(&vp)
-            .rasterization_state(&rs)
-            .multisample_state(&ms)
-            .depth_stencil_state(&ds)
-            .color_blend_state(&cbs)
-            .dynamic_state(&dy)
-            .layout(self.r.pipe_layout)
-            .push_next(&mut ri);
-        // SAFETY: all referenced structures live through the call.
-        let p = unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("pipeline: {e:?}"))?[0];
-        self.r.pipelines.insert(key.clone(), p);
-        Ok(p)
+        let vs = self.shaders.get(&vs_addr).ok_or("vs")?.module;
+        let ps = if key.ps == 0 { None } else { Some(self.shaders.get(&ps_addr).ok_or("ps")?.module) };
+        self.r.pipes.get(key, vs, ps)
     }
 
     /// Where vertex stream `stream` of a draw lives: guest address of its first byte (the stream's offset included),
@@ -2574,22 +2417,24 @@ impl Gpu {
         let (fx, fy) = self.redirect_to_alias(st, &mut ckey, &mut dkey);
         let depth_fmt = dkey.map(|d| self.images[&d].format);
         let sh = Shadows::read(dev);
+        let shader_id = |a: u32| self.shaders.get(&a).map_or(0, |s| s.id);
         let key = PipeKey {
-            vs: vs_addr,
-            ps: ps_addr,
+            vs: shader_id(vs_addr),
+            ps: shader_id(ps_addr),
             attrs: if self.r.vid.is_some() { Vec::new() } else { attrs.clone() },
             bindings: if self.r.vid.is_some() { Vec::new() } else { bindings.clone() },
             topology: topology.as_raw(),
             blend: if sh.blend_enabled() { sh.blend_control0 } else { 0 },
             colours: std::array::from_fn(|i| ckey.keys().get(i).map_or((0, 0), |k| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF))),
             ncolours: ckey.n,
+            depth_fmt: depth_fmt.map_or(0, vk::Format::as_raw),
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             stencil: dkey.and(sh.stencil()),
             cull: sh.cull(),
             depth_bias: dkey.is_some() && sh.z_enable() && sh.depth_bias().is_some(),
             samples: self.images[if ckey.n > 0 { &ckey.k[0] } else { dkey.as_ref().ok_or("no attachments")? }].samples,
         };
-        let pipe = self.pipeline(&key, depth_fmt)?;
+        let pipe = self.pipeline(&key, vs_addr, ps_addr)?;
         lap.lap(5);
         self.begin_target(ckey, dkey)?;
         lap.lap(6);
@@ -2821,6 +2666,7 @@ mod tests {
 
     #[test]
     fn blend_codes() {
+        use crate::pipes::{blend_factor, blend_op};
         assert_eq!(blend_factor(6), vk::BlendFactor::SRC_ALPHA);
         assert_eq!(blend_factor(7), vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
         assert_eq!(blend_op(4), vk::BlendOp::REVERSE_SUBTRACT);

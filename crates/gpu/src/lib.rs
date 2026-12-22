@@ -15,6 +15,7 @@ mod mirror;
 mod texcache;
 pub mod layout;
 mod passes;
+mod pipes;
 pub mod native;
 mod res;
 pub mod tiling;
