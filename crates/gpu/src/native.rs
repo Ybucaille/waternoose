@@ -617,12 +617,25 @@ fn read_rects(count: u32, p: u32) -> Vec<draw::Rect> {
 pub fn clear(c: &mut PPCContext) {
     let (rects, flags, colour, z) = (read_rects(u(c.r[4]), u(c.r[5])), u(c.r[6]), u(c.r[7]), c.f[1] as f32);
     let stencil = u(c.r[9]);
+    clear_call(c, "Clear", rects, flags, draw::d3dcolor(colour), z, stencil);
+}
+
+/// `ClearF(dev, flags, rect, pColor (D3DVECTOR4), z, stencil)`: the float clear `Clear` wraps, which a title also
+/// calls directly (Far Cry 3 clears its HDR particle targets with it). The stencil value is in r8 (z, in f1, takes r7).
+pub fn clear_f(c: &mut PPCContext) {
+    let (flags, z, p, stencil) = (u(c.r[4]), c.f[1] as f32, u(c.r[6]), u(c.r[8]));
+    let rects = read_rects(u32::from(u(c.r[5]) != 0), u(c.r[5]));
+    let colour = if p == 0 { [0.0; 4] } else { std::array::from_fn(|i| f32::from_bits(mem::r32(p + 4 * i as u32))) };
+    clear_call(c, "ClearF", rects, flags, colour, z, stencil);
+}
+
+fn clear_call(c: &mut PPCContext, name: &str, rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32) {
     if record_with(u(c.r[3]), |snap, _| Op::Clear { rects: rects.clone(), flags, colour, z, stencil, snap }) {
         c.r[3] = 0;
         return;
     }
     let _d = DRAW.lock().unwrap();
-    log_consumer("Clear", c);
+    log_consumer(name, c);
     sync_surfaces(device());
     with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z, stencil));
     noop(c);
@@ -692,7 +705,7 @@ fn exec_resolve(flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32),
         // on the console; here the scene is drawn once into the whole tile buffer, so a per-tile clear would wipe
         // the tiles still to be resolved.
         if flags & 0x300 != 0 && !g.tiling() {
-            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, clear_colour, z, stencil)?;
+            g.clear(st, &[], if flags & 0x100 != 0 { 0xF } else { 0 } | if flags & 0x200 != 0 { 0x30 } else { 0 }, draw::d3dcolor(clear_colour), z, stencil)?;
         }
         Ok(())
     });
@@ -778,7 +791,7 @@ fn exec_draw(name: &str, dev: u32, prim: u32, src: Source) {
 enum Op {
     /// `up`: the vertices of a draw from a user pointer (`src` then holds no address).
     Draw { name: &'static str, prim: u32, src: Source, up: Option<Vec<u8>>, snap: Snap, tex: [u32; 16] },
-    Clear { rects: Vec<draw::Rect>, flags: u32, colour: u32, z: f32, stencil: u32, snap: Snap },
+    Clear { rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32, snap: Snap },
     Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32, snap: Snap },
 }
 

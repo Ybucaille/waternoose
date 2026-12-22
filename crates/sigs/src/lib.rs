@@ -57,6 +57,7 @@ pub const ENTRIES: &[(&str, u32)] = &[
     ("Device_SyncPresent", 0x980291E8),
     ("Swap", 0x980291F0),
     ("Device_FinishFrame", 0x98029958),
+    ("ClearF", 0x9802ABB0),
     ("Clear", 0x9802ACE8),
     ("BeginTiling", 0x9802B038),
     ("EndTiling", 0x9802B3A8),

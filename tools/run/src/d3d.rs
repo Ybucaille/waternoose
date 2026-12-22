@@ -70,6 +70,7 @@ fn kind_of(name: &str) -> Kind {
         "Device_SyncPresent" | "Device_FinishFrame" | "PersistDisplay" => Native(native::nothing),
         "Swap" => Native(native::swap),
         "Clear" => Native(native::clear),
+        "ClearF" => Native(native::clear_f),
         "BeginTiling" => Native(native::begin_tiling),
         "EndTiling" => Native(native::end_tiling),
         "BeginVertices" => Native(native::begin_vertices),

@@ -97,6 +97,12 @@ fn edram_half_tiles(w: u32) -> Vec<(u32, u32, u32)> {
     (0..w.div_ceil(40)).map(|i| (i * 40, (i ^ 1) * 40)).filter(|&(_, to)| to < w).map(|(from, to)| (from, to, 40.min(w - from).min(w - to))).collect()
 }
 
+/// A `D3DCOLOR` (ARGB) as RGBA floats.
+pub(crate) fn d3dcolor(colour: u32) -> [f32; 4] {
+    let ch = |s: u32| ((colour >> s) & 0xFF) as f32 / 255.0;
+    [ch(16), ch(8), ch(0), ch(24)]
+}
+
 fn vkerr(e: vk::Result) -> String {
     format!("{e:?}")
 }
@@ -838,44 +844,35 @@ impl Gpu {
         Ok(true)
     }
 
-    /// `Clear(flags, colour, z)`: D3DCLEAR_TARGET 0xF, ZBUFFER 0x10, STENCIL 0x20 (360 values).
-    pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: u32, z: f32, stencil: u32) -> Result<(), String> {
+    /// `Clear(flags, colour, z)`: D3DCLEAR_TARGET0..3 0x1, 0x2, 0x4, 0x8 (one bit per render target), ZBUFFER 0x10,
+    /// STENCIL 0x20 (360 values).
+    pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: [f32; 4], z: f32, stencil: u32) -> Result<(), String> {
         self.ensure_recording()?;
         let (c, d) = self.target_keys(st)?;
-        let full = rects.is_empty() && (flags & 0xF == 0xF || flags & 0xF == 0 || c.n == 0);
+        // Load ops clear every bound target or none.
+        let bound = (1u32 << c.n) - 1;
+        let full = rects.is_empty() && (flags & bound == bound || flags & bound == 0);
         let op = full.then(|| ClearOp {
-            colour: (flags & 0xF != 0).then(|| Self::clear_colour(colour)),
+            colour: (flags & bound != 0).then_some(colour),
             depth: (flags & 0x10 != 0 && d.is_some()).then_some(z.clamp(0.0, 1.0)),
             stencil: (flags & 0x20 != 0 && d.is_some()).then_some(stencil & 0xFF),
         });
         if self.begin_target_clearing(c, d, op)? && op.is_some() {
             return Ok(());
         }
-        if flags & 0xF != 0 && flags & 0xF != 0xF {
-            // A per-channel clear would need a masked draw; the animation only clears all channels or none.
-            crate::native::warn_once(&format!("Clear: partial colour channels {:#x} cleared as a whole", flags & 0xF));
-        }
-        self.clear_attachments(rects, flags & 0xF != 0, flags & 0x30, colour, z, stencil);
+        self.clear_attachments(rects, flags & 0xF, flags & 0x30, colour, z, stencil);
         Ok(())
     }
 
-    fn clear_colour(colour: u32) -> [f32; 4] {
-        let ch = |s: u32| ((colour >> s) & 0xFF) as f32 / 255.0;
-        [ch(16), ch(8), ch(0), ch(24)]
-    }
-
-    fn clear_attachments(&mut self, rects: &[Rect], do_colour: bool, ds: u32, colour: u32, z: f32, stencil: u32) {
+    fn clear_attachments(&mut self, rects: &[Rect], targets: u32, ds: u32, colour: [f32; 4], z: f32, stencil: u32) {
         let Some(a) = self.r.active else { return };
         let mut att = Vec::new();
-        if do_colour {
-            let ch = |s: u32| ((colour >> s) & 0xFF) as f32 / 255.0;
-            for i in 0..a.colour.n as u32 {
-                att.push(vk::ClearAttachment {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    color_attachment: i,
-                    clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [ch(16), ch(8), ch(0), ch(24)] } },
-                });
-            }
+        for i in (0..a.colour.n as u32).filter(|i| targets & (1 << i) != 0) {
+            att.push(vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: i,
+                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: colour } },
+            });
         }
         if ds != 0 && a.depth.is_some() {
             // D3DCLEAR_ZBUFFER 0x10, D3DCLEAR_STENCIL 0x20: each aspect only when asked.
@@ -928,9 +925,9 @@ impl Gpu {
         }
         self.r.tiling = Some(Tiling { rect: u });
         let (c, d) = self.target_keys(st)?;
-        let op = clear.then(|| ClearOp { colour: Some(Self::clear_colour(colour)), depth: Some(z.clamp(0.0, 1.0)), stencil: Some(stencil & 0xFF) });
+        let op = clear.then(|| ClearOp { colour: Some(d3dcolor(colour)), depth: Some(z.clamp(0.0, 1.0)), stencil: Some(stencil & 0xFF) });
         if !self.begin_target_clearing(c, d, op)? && clear {
-            self.clear_attachments(&[], true, 0x30, colour, z, stencil);
+            self.clear_attachments(&[], 0xF, 0x30, d3dcolor(colour), z, stencil);
         }
         Ok(())
     }
