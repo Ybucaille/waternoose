@@ -11,7 +11,8 @@ use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement}
 use crate::res::Kind;
 use crate::swap::{self, swap_copy};
 use crate::tiling;
-use crate::geom::{self, GeomCache};
+use crate::texcache::{self, CpuTex, TexCache};
+use crate::geom::{self, FxMap, GeomCache};
 use crate::vk::Gpu;
 use ash::vk;
 use runtime::{mem, watch};
@@ -159,7 +160,9 @@ struct PipeKey {
     topology: i32,
     blend: u32,
     /// Format and write mask (`RB_COLOR_MASK` nibble) of each colour attachment.
-    colours: Vec<(i32, u32)>,
+    /// (format, write mask) of the first `ncolours` attachments.
+    colours: [(i32, u32); 4],
+    ncolours: usize,
     depth: Option<(bool, bool, u32)>,
     /// Stencil functions and ops of both faces (`Shadows::stencil`); references and masks are dynamic.
     stencil: Option<[(u32, u32, u32, u32); 2]>,
@@ -238,20 +241,18 @@ pub struct Renderer {
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
-    pipelines: HashMap<PipeKey, vk::Pipeline>,
+    pipelines: FxMap<PipeKey, vk::Pipeline>,
     /// `VK_EXT_vertex_input_dynamic_state`: vertex layouts are set per draw and left out of the pipeline key.
     vid: Option<ash::ext::vertex_input_dynamic_state::Device>,
     /// `VK_EXT_depth_bias_control`, to give the constant depth bias in depth units.
     float_bias: Option<ash::ext::depth_bias_control::Device>,
     /// Keyed by (mag, min, three address modes, mip filter, top LOD, bottom LOD).
-    samplers: HashMap<(u32, u32, u32, u32, u32, u32, u32, u32), vk::Sampler>,
+    samplers: FxMap<(u32, u32, u32, u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
-    pub(crate) cpu_hash: HashMap<u32, u64>,
-    /// Frame at which a large CPU texture's bytes were last hashed.
-    cpu_checked: HashMap<u32, u64>,
+    pub(crate) tex: TexCache,
     /// Texture base address to the texture object last resolved into it: a game may resolve into one header and
     /// present another (a front buffer) that aliases the same memory.
-    pub(crate) resolved_base: HashMap<u32, u32>,
+    pub(crate) resolved_base: FxMap<u32, u32>,
     /// Texture objects of a 16-bit fixed-point format (24-26) that received a Resolve from a floating-point target: held as
     /// floats while they stay resolved (see `res::float_texture_format`).
     pub(crate) float_dest: std::collections::HashSet<u32>,
@@ -400,14 +401,13 @@ impl Renderer {
                 set_layout,
                 pipe_layout,
                 pool,
-                pipelines: HashMap::new(),
+                pipelines: Default::default(),
                 vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
                 float_bias: float_bias.then(|| ash::ext::depth_bias_control::Device::new(instance, device)),
-                samplers: HashMap::new(),
+                samplers: Default::default(),
                 default_sampler,
-                cpu_hash: HashMap::new(),
-                cpu_checked: HashMap::new(),
-                resolved_base: HashMap::new(),
+                tex: TexCache::new(),
+                resolved_base: Default::default(),
                 float_dest: Default::default(),
                 depth_resolved: HashMap::new(),
                 next_stencil_key: STENCIL_ALIAS_BASE,
@@ -1111,7 +1111,7 @@ impl Gpu {
             // no tiling in progress, or nothing to resolve to (the frame is presented from the tiles)
             return Ok(());
         }
-        self.copy_to_texture(TILE_COLOUR, dest, None, (0, 0))
+        self.changing_target(dest, |me| me.copy_to_texture(TILE_COLOUR, dest, None, (0, 0)))
     }
 
     /// Whether a `BeginTiling` is in progress.
@@ -1159,6 +1159,28 @@ impl Gpu {
     /// depth surface when `D3DRESOLVE_DEPTHSTENCIL` (4) is set, from the source rectangle (or the destination's
     /// extent) into `dest`, converting formats when they differ.
     pub fn resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
+        self.changing_target(dest, |me| me.record_resolve(st, flags, dest, src, at))
+    }
+
+    /// Runs a Resolve into `dest`, and forgets the remembered sampler slots if it changes what they depend on: the
+    /// same Resolves of the same targets, frame after frame, do not.
+    fn changing_target(&mut self, dest: u32, f: impl FnOnce(&mut Gpu) -> Result<(), String>) -> Result<(), String> {
+        let state = |me: &Gpu| {
+            (dest != 0).then(|| {
+                let image = me.images.get(&dest).map(|i| (i.resolved, i.resolve_exp, i.float_bits));
+                let by_base = me.r.resolved_base.get(&decode::read_texture_header(dest).base).copied();
+                (image, by_base, me.r.depth_resolved.get(&dest).copied(), me.r.float_dest.contains(&dest))
+            })
+        };
+        let before = state(self);
+        let result = f(self);
+        if state(self) != before {
+            self.r.tex.changed();
+        }
+        result
+    }
+
+    fn record_resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
         if crate::passes::active() {
             self.pass_flush();
             eprintln!("[pass] resolve flags {flags:#x} dest {dest:#x} rect {src:?} at {at:?} targets {:x?}", st.render_targets);
@@ -1599,7 +1621,8 @@ impl Gpu {
         chain.clone()
     }
 
-    /// Uploads a texture the guest filled (linear or tiled, 2D or volume) when its bytes changed (hash), leaving it in
+    /// Uploads a texture the guest filled (linear or tiled, 2D or volume) when its bytes changed (hash, taken only
+    /// when its memory was written), leaving it in
     /// TRANSFER_DST. A 2D texture reads every mip level `mip_levels` knows the layout of, else the base level only.
     fn upload_cpu_texture(&mut self, obj: u32, f: &TextureFetch) -> Result<(), String> {
         let (bw, bh, bpb) = tiling::block_info(f.format).ok_or_else(|| format!("texture {obj:#x}: unknown texel size of format {}", f.format))?;
@@ -1638,15 +1661,43 @@ impl Gpu {
         let mip_len = chain.as_ref().map_or(0, |c| c.iter().filter(|l| !l.in_base).map(|l| l.end(bpb)).max().unwrap_or(0));
         let mip_addr = if f.mip_base >= 0xA000_0000 { f.mip_base } else { mem::physical_to_view(f.mip_base, 0) };
         let mip_src = guest_bytes(mip_addr, mip_len);
-        // Hashing a large texture costs more than a draw's whole recording, and the game fills textures between
-        // frames: one check per frame (small textures, which UI code may rewrite between draws, are always checked).
+        let desc = [pitch_b, addr, mip_addr, src_len as u32, mip_len as u32, f.width, f.height, d, f.format | (f.endian << 8) | (f.dimension << 12) | (u32::from(f.tiled) << 16) | (u32::from(f.packed_mips) << 17) | ((levels as u32) << 18)];
         let frame = crate::native::frame();
-        if src_len + mip_len > 0x4000 && self.r.cpu_checked.get(&obj) == Some(&frame) && self.r.cpu_hash.contains_key(&obj) {
-            return Ok(());
+        let tracking = self.r.tex.enabled;
+        if let Some(e) = self.r.tex.cpu.get_mut(&obj).filter(|e| e.desc == desc) {
+            if tracking && e.clean() {
+                texcache::count(texcache::CLEAN);
+                return Ok(());
+            }
+            // Hashing a large texture costs more than a draw's whole recording, and the game fills textures between
+            // frames: one check per frame (small textures, which UI code may rewrite between draws, are always checked).
+            if src_len + mip_len > 0x4000 && e.checked == frame {
+                return Ok(());
+            }
         }
-        self.r.cpu_checked.insert(obj, frame);
-        let hash = hash_bytes(src) ^ if mip_len > 0 { hash_bytes(mip_src).rotate_left(17) } else { 0 } ^ (levels as u64) << 44 ^ u64::from(f.format) << 56 ^ u64::from(f.endian) << 52 ^ u64::from(f.width) << 20 ^ u64::from(f.height) << 8 ^ u64::from(d);
-        if self.r.cpu_hash.get(&obj) == Some(&hash) {
+        // Track first, read afterwards: a write that comes in between then changes a generation.
+        let epoch = watch::epoch();
+        let mut granules = Vec::new();
+        if tracking {
+            let range = |a: u32, len: usize| mem::in_physical_views(a, len).then(|| watch::granules(mem::physical_address(a), len as u32)).flatten();
+            let list = range(addr, src_len).and_then(|base| {
+                let mut list: Vec<u16> = base.collect();
+                if mip_len > 0 {
+                    list.extend(range(mip_addr, mip_len)?);
+                    list.sort_unstable();
+                    list.dedup();
+                }
+                Some(list)
+            });
+            // Nothing is appended for memory written too often: it is hashed as before.
+            if let Some(list) = list {
+                watch::track(&list, &mut granules);
+            }
+        }
+        texcache::count(texcache::HASHED);
+        let hash = hash_bytes(src) ^ if mip_len > 0 { hash_bytes(mip_src).rotate_left(17) } else { 0 };
+        if let Some(e) = self.r.tex.cpu.get_mut(&obj).filter(|e| e.desc == desc && e.hash == hash) {
+            (e.granules, e.epoch, e.checked) = (granules, epoch, frame);
             return Ok(());
         }
         // Endianness is a property of the memory words: swap first, then rearrange.
@@ -1716,7 +1767,9 @@ impl Gpu {
         regions.truncate(have.max(1));
         // SAFETY: recording, image in TRANSFER_DST, regions inside the ring.
         unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
-        self.r.cpu_hash.insert(obj, hash);
+        self.r.tex.serial += 1;
+        let serial = self.r.tex.serial;
+        self.r.tex.cpu.insert(obj, CpuTex { desc, hash, serial, granules, epoch, checked: frame });
         Ok(())
     }
 
@@ -1876,7 +1929,7 @@ impl Gpu {
         let b = key.blend;
         let enabled = b != 0;
         let att: Vec<_> = key
-            .colours
+            .colours[..key.ncolours]
             .iter()
             .enumerate()
             .map(|(i, &(_, m))| {
@@ -1903,7 +1956,7 @@ impl Gpu {
             dyns.push(vk::DynamicState::DEPTH_BIAS);
         }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let cfmt: Vec<vk::Format> = key.colours.iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
+        let cfmt: Vec<vk::Format> = key.colours[..key.ncolours].iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
         let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
         if let Some(d) = depth_fmt {
             ri = ri.depth_attachment_format(d).stencil_attachment_format(d);
@@ -1983,7 +2036,7 @@ impl Gpu {
         let vattrs = vsh.meta.vertex_attrs.clone();
         // No pixel shader bound (`SetPixelShader(NULL)`): depth-only pass, nothing is written to the colour target.
         let (ps_addr, samplers) = if st.ps == 0 {
-            (0, Vec::new())
+            (0, Default::default())
         } else {
             let psh = self.shaders.get(&st.ps_container()).ok_or_else(|| format!("pixel shader {:#x} (container {:#x}) not loaded", st.ps, st.ps_container()))?;
             (psh.address, psh.meta.samplers.clone())
@@ -1992,11 +2045,11 @@ impl Gpu {
         // from a pixel shader that does not export depth, and the GPU would run it for every covered pixel.
         let ps_effect = self.shaders.get(&ps_addr).is_some_and(|p| p.writes_depth);
         let (ps_addr, samplers) = if ps_addr != 0 && !ps_effect && self.target_keys(st).is_ok_and(|(c, _)| c.n == 0) {
-            (0, Vec::new())
+            (0, Default::default())
         } else {
             (ps_addr, samplers)
         };
-        let elements = st.elements(st.decl).ok_or("no vertex declaration")?.to_vec();
+        let elements = st.elements(st.decl).ok_or("no vertex declaration")?;
         let (topology, quad, rect) = match prim {
             1 => (vk::PrimitiveTopology::POINT_LIST, false, false),
             2 => (vk::PrimitiveTopology::LINE_LIST, false, false),
@@ -2012,7 +2065,7 @@ impl Gpu {
         lap.lap(0);
         // Geometry that has not changed since an earlier draw is already in the cache (`geom`).
         let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
-        let key = if self.r.geom.enabled && !quad && !rect && !has_indexed { self.geom_key(st, dev, prim, src, &vattrs, &elements) } else { None };
+        let key = if self.r.geom.enabled && !quad && !rect && !has_indexed { self.geom_key(st, dev, prim, src, &vattrs, elements) } else { None };
         let mut hit = None;
         // On a miss: (admitted, epoch before tracking, generations of the guest memory about to be read).
         let mut record: Option<(bool, u64, Vec<(u16, u32)>)> = None;
@@ -2124,7 +2177,7 @@ impl Gpu {
 
         lap.lap(1);
         // Streams used by the attributes: upload their vertex ranges.
-        let mut stream_off: HashMap<u32, (usize, u32)> = HashMap::new(); // stream -> (buffer offset, stride)
+        let mut stream_off: FxMap<u32, (usize, u32)> = Default::default(); // stream -> (buffer offset, stride)
         if let (Some(k), Some(c)) = (&key, &hit) {
             for (s, off) in k.streams().iter().zip(c.streams) {
                 stream_off.insert(s.0, (off as usize, s.2));
@@ -2133,9 +2186,9 @@ impl Gpu {
         let mut attrs = Vec::new();
         // Words of the indexed fetches (`xenos::glsl::INDEXED_WORDS_BASE`), by slot.
         let mut indexed_words: Vec<[u32; 4]> = Vec::new();
-        let cached_streams = if has_indexed && self.r.geom.enabled { self.cached_indexed_streams(st, dev, src, &vattrs, &elements) } else { None };
+        let cached_streams = if has_indexed && self.r.geom.enabled { self.cached_indexed_streams(st, dev, src, &vattrs, elements) } else { None };
         for (i, va) in vattrs.iter().enumerate() {
-            let el = element_of(va, i, &elements).ok_or_else(|| format!("no declaration element for location {}", va.location))?;
+            let el = element_of(va, i, elements).ok_or_else(|| format!("no declaration element for location {}", va.location))?;
             let stream = u32::from(el.stream);
             if let Some(slot) = va.indexed {
                 // The shader indexes this stream with a computed register (instanced geometry): it reads the stream
@@ -2301,10 +2354,41 @@ impl Gpu {
         let mut bound = Vec::new();
         // The depth resolve target whose stencil a bound texture reads (see the EDRAM alias report after the draw).
         let mut stencil_src: Option<u32> = None;
-        for s in &samplers {
+        // A remembered slot skips what follows; the logs of a frame want all of it.
+        let memo = self.r.tex.enabled && !crate::native::log_frame();
+        for s in samplers.iter() {
             let slot = s.fetch_constant;
             let mut obj = st.texture(slot);
             let header_obj = obj;
+            let slot_key = (memo && obj != 0).then(|| texcache::SlotKey {
+                obj,
+                header: decode::texture_header_words(obj),
+                fetch: decode::fetch_constant_words(dev, slot),
+                dimension: match s.dimension.as_str() {
+                    "D3" => 1,
+                    "Cube" => 2,
+                    _ => 0,
+                },
+            });
+            if let Some(m) = slot_key.as_ref().and_then(|k| self.r.tex.lookup(k)) {
+                if m.alias.is_none_or(|(k, words)| decode::texture_header_words(k) == words) {
+                    texcache::count(texcache::HIT);
+                    self.tick += 1;
+                    for k in m.target.into_iter().chain([m.key]) {
+                        if let Some(i) = self.images.get_mut(&k) {
+                            i.used = self.tick;
+                        }
+                    }
+                    self.end_rendering_if_layout_differs(m.key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    self.transition(m.key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    stencil_src = m.target.or(stencil_src);
+                    bound.push(Bound { slot, key: m.key, view: m.view, sampler: m.sampler, word: m.word });
+                    continue;
+                }
+            }
+            if slot_key.is_some() {
+                texcache::count(texcache::MISS);
+            }
             // A texture header may alias memory an earlier Resolve wrote through another header: sample that image.
             if obj != 0 {
                 let h = decode::read_texture_header(obj);
@@ -2414,6 +2498,11 @@ impl Gpu {
                             eprintln!("[gpu]    texture {header_obj:#x} reads the stencil of the depth resolve {obj:#x}");
                         }
                         stencil_src = Some(obj);
+                        if let Some(k) = slot_key {
+                            let alias = (obj != header_obj).then(|| (obj, decode::texture_header_words(obj)));
+                            let generation = self.r.tex.generation;
+                            self.r.tex.remember(k, texcache::SlotMemo { generation, key: a, view, sampler, word: 0, target: Some(obj), serial: None, alias });
+                        }
                         bound.push(Bound { slot, key: a, view, sampler, word: 0 });
                         continue;
                     }
@@ -2434,6 +2523,16 @@ impl Gpu {
             let view = self.sample_view(obj, use_swz.then_some(fc.swizzle), snorm)?;
             let levels = if self.images[&obj].resolved { 1 } else { self.images[&obj].levels };
             let sampler = self.sampler(&fc, levels)?;
+            if let Some(k) = slot_key {
+                // A CPU-filled texture is remembered only while its memory is tracked.
+                let serial = if self.images[&obj].resolved { Some(None) } else { self.r.tex.cpu.get_mut(&obj).and_then(|c| c.clean().then_some(Some(c.serial))) };
+                if let Some(serial) = serial {
+                    // (a header made up from the fetch constant has no object to read)
+                    let alias = (obj != header_obj && hdr_override.is_none()).then(|| (obj, decode::texture_header_words(obj)));
+                    let generation = self.r.tex.generation;
+                    self.r.tex.remember(k, texcache::SlotMemo { generation, key: obj, view, sampler, word, target: None, serial, alias });
+                }
+            }
             bound.push(Bound { slot, key: obj, view, sampler, word });
         }
         for b in &bound {
@@ -2469,7 +2568,8 @@ impl Gpu {
             bindings: if self.r.vid.is_some() { Vec::new() } else { bindings.clone() },
             topology: topology.as_raw(),
             blend: if sh.blend_enabled() { sh.blend_control0 } else { 0 },
-            colours: ckey.keys().iter().enumerate().map(|(i, k)| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF)).collect(),
+            colours: std::array::from_fn(|i| ckey.keys().get(i).map_or((0, 0), |k| (self.images[k].format.as_raw(), sh.color_mask() >> (4 * i) & 0xF))),
+            ncolours: ckey.n,
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             stencil: dkey.and(sh.stencil()),
             cull: sh.cull(),

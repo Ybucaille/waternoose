@@ -29,7 +29,7 @@ pub struct GpuImage {
     /// Attachment view (identity swizzle).
     pub view: vk::ImageView,
     /// Sampled views by fetch-constant swizzle.
-    pub views: std::collections::HashMap<[u8; 4], vk::ImageView>,
+    pub(crate) views: crate::geom::FxMap<[u8; 4], vk::ImageView>,
     pub layout: vk::ImageLayout,
     /// Written by a `Resolve`: holds true RGBA, not the memory order of a CPU-filled texture.
     pub resolved: bool,
@@ -311,6 +311,7 @@ impl Gpu {
             i.used = tick;
             return Ok(&*i);
         }
+        self.r.tex.changed();
         if let Some(old) = self.images.remove(&obj) {
             if std::env::var_os("WN_GPU_IMGLOG").is_some() { eprintln!("[gpu] image {obj:#x} recreated: old {}x{} {:?} {:?} -> {w}x{h} {format:?} {kind:?}", old.width, old.height, old.format, old.kind); }
             // Kept for reuse by another object of the same shape (a surface address flips between
@@ -322,7 +323,7 @@ impl Gpu {
                 self.garbage.push(g);
             }
             // Its contents are gone: the next upload must not be skipped as unchanged.
-            self.r.cpu_hash.remove(&obj);
+            self.r.tex.cpu.remove(&obj);
         }
         if let Some(i) = self.pool.iter().position(|i| i.matches(size, format, kind, levels)) {
             let mut img = self.pool.swap_remove(i);
@@ -412,7 +413,8 @@ impl Gpu {
             let i = self.images.remove(&k).unwrap();
             total -= i.bytes;
             n += 1;
-            self.r.cpu_hash.remove(&k);
+            self.r.tex.cpu.remove(&k);
+            self.r.tex.changed();
             self.r.resolved_base.retain(|_, d| *d != k);
             self.r.edram_writer.retain(|_, d| *d != k);
             self.r.edram.forget(k);

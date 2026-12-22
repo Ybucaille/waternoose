@@ -32,7 +32,9 @@ impl FxHasher {
 
 impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|&b| self.add(u64::from(b)));
+        let (words, rest) = bytes.as_chunks::<8>();
+        words.iter().for_each(|&w| self.add(u64::from_le_bytes(w)));
+        rest.iter().for_each(|&b| self.add(u64::from(b)));
     }
     fn write_u32(&mut self, v: u32) {
         self.add(u64::from(v));
@@ -48,6 +50,9 @@ impl Hasher for FxHasher {
         self.0.rotate_left(26)
     }
 }
+
+/// The tables looked up at every draw.
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Everything that decides the converted data, apart from the guest bytes themselves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,7 +105,7 @@ pub(crate) struct GeomCache {
     _memory: vk::DeviceMemory,
     ptr: *mut u8,
     used: usize,
-    entries: HashMap<Key, Entry, BuildHasherDefault<FxHasher>>,
+    entries: FxMap<Key, Entry>,
 }
 
 /// Hits, misses and draws that cannot be cached since the last report (`WN_FPS_LOG`).

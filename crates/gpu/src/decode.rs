@@ -201,11 +201,12 @@ pub fn read_vertex_buffer(obj: u32) -> VertexBufferFetch {
 
 /// Reads the six words of a texture header's fetch constant.
 pub fn read_texture_header(obj: u32) -> TextureFetch {
-    let mut w = [0u32; 6];
-    for (i, x) in w.iter_mut().enumerate() {
-        *x = mem::r32(obj + layout::current().tex_fetch + 4 * i as u32);
-    }
-    TextureFetch::decode(w)
+    TextureFetch::decode(texture_header_words(obj))
+}
+
+pub fn texture_header_words(obj: u32) -> [u32; 6] {
+    let a = obj + layout::current().tex_fetch;
+    std::array::from_fn(|i| mem::r32(a + 4 * i as u32))
 }
 
 pub fn read_surface_header(obj: u32) -> SurfaceHeader {
@@ -223,12 +224,12 @@ pub fn read_surface_header(obj: u32) -> SurfaceHeader {
 
 /// The fetch constant of sampler slot `slot` in the device structure.
 pub fn read_fetch_constant(dev: u32, slot: u32) -> TextureFetch {
+    TextureFetch::decode(fetch_constant_words(dev, slot))
+}
+
+pub fn fetch_constant_words(dev: u32, slot: u32) -> [u32; 6] {
     let a = dev + layout::current().fetch_constants + t::FETCH_CONSTANT_SIZE * slot;
-    let mut w = [0u32; 6];
-    for (i, x) in w.iter_mut().enumerate() {
-        *x = mem::r32(a + 4 * i as u32);
-    }
-    TextureFetch::decode(w)
+    std::array::from_fn(|i| mem::r32(a + 4 * i as u32))
 }
 
 /// 256 float4 constants starting at `base` (guest big-endian floats).

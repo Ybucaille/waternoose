@@ -39,12 +39,12 @@ pub struct Gpu {
     _debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) phys: vk::PhysicalDevice,
     pub(crate) device: Device,
-    pub(crate) shaders: std::collections::HashMap<u32, crate::shaders::Shader>,
+    pub(crate) shaders: crate::geom::FxMap<u32, crate::shaders::Shader>,
     /// Shaders translated at run time: content hash of the container -> the address it is registered under.
     pub(crate) rt_shaders: std::collections::HashMap<u64, u32>,
     /// Disk cache of the run-time translations.
     pub(crate) rt_dir: Option<std::path::PathBuf>,
-    pub(crate) images: std::collections::HashMap<u32, crate::res::GpuImage>,
+    pub(crate) images: crate::geom::FxMap<u32, crate::res::GpuImage>,
     pub(crate) queue: vk::Queue,
     pub(crate) cmd: vk::CommandBuffer,
     pub(crate) fence: vk::Fence,
@@ -248,7 +248,7 @@ impl Gpu {
         let (instance2, device2) = (instance.clone(), device.clone());
         let mut shaders = match &cfg.shader_dir {
             Some(d) => crate::shaders::load(&device, d)?,
-            None => std::collections::HashMap::new(),
+            None => Default::default(),
         };
         for d in &cfg.more_shader_dirs {
             shaders.extend(crate::shaders::load(&device, d)?);
@@ -264,7 +264,7 @@ impl Gpu {
             shaders,
             rt_shaders: std::collections::HashMap::new(),
             rt_dir: cfg.shader_dir.as_ref().map(|d| d.join(format!("rt-v{}", crate::shaders::RT_CACHE_VERSION))),
-            images: std::collections::HashMap::new(),
+            images: Default::default(),
             _entry: entry,
             instance,
             _debug: debug,

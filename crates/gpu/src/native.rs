@@ -226,6 +226,8 @@ fn fps_log(frame: u64) {
         let [hits, misses, ineligible] = crate::geom::take_stats();
         let used = crate::geom::USED.load(Ordering::Relaxed) >> 20;
         eprintln!("[fps]   geometry cache: hits {hits}, misses {misses}, ineligible {ineligible}, write faults {}, {used} MB used", runtime::watch::take_write_faults());
+        let [hits, misses, clean, hashed] = crate::texcache::take_stats();
+        eprintln!("[fps]   texture cache: slot hits {hits}, misses {misses}, uploads skipped unwritten {clean}, hashed {hashed}");
         let c = draw::take_counts();
         eprintln!("[fps]   render-pass ends {}, layout transitions {}, opens {}, pipelines built {}", c[0], c[1], c[2], c[3]);
         *w = Some((std::time::Instant::now(), frame));

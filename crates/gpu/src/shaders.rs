@@ -4,7 +4,6 @@
 
 use crate::layout::{self, ShaderObjects};
 use ash::vk;
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Version of the runtime shader translation; the on-disk cache (`<shader dir>/rt-v<N>/`) is keyed by microcode
@@ -52,8 +51,9 @@ pub struct Meta {
     pub registers: u32,
     /// `(register, CTAB name)`.
     pub float_constants: Vec<(u32, String)>,
-    pub vertex_attrs: Vec<VertexAttr>,
-    pub samplers: Vec<SamplerUse>,
+    /// Shared, so that a draw can hold them without copying.
+    pub vertex_attrs: std::sync::Arc<Vec<VertexAttr>>,
+    pub samplers: std::sync::Arc<Vec<SamplerUse>>,
 }
 
 fn kv<'a>(tokens: &[&'a str], key: &str) -> Option<&'a str> {
@@ -66,8 +66,9 @@ fn num(s: &str) -> Option<u32> {
 
 impl Meta {
     pub fn parse(text: &str) -> Result<Meta, String> {
-        let mut m = Meta { stage: Stage::Vertex, registers: 0, float_constants: Vec::new(), vertex_attrs: Vec::new(), samplers: Vec::new() };
+        let mut m = Meta { stage: Stage::Vertex, registers: 0, float_constants: Vec::new(), vertex_attrs: Default::default(), samplers: Default::default() };
         let mut have_stage = false;
+        let (mut vertex_attrs, mut samplers) = (Vec::new(), Vec::new());
         for line in text.lines() {
             let t: Vec<&str> = line.split_whitespace().collect();
             let Some(&head) = t.first() else { continue };
@@ -86,7 +87,7 @@ impl Meta {
                     let reg = t.get(1).and_then(|s| s.strip_prefix('c')).and_then(|s| s.parse().ok()).ok_or("meta: float_constant")?;
                     m.float_constants.push((reg, t.get(2).copied().unwrap_or("").to_string()));
                 }
-                "vertex_attr" => m.vertex_attrs.push(VertexAttr {
+                "vertex_attr" => vertex_attrs.push(VertexAttr {
                     location: need("location")?,
                     instr: need("instr")?,
                     fetch_constant: need("fetch_constant")?,
@@ -98,7 +99,7 @@ impl Meta {
                     offset: kv(&t, "offset").and_then(num).unwrap_or(0),
                     indexed: kv(&t, "indexed").and_then(num),
                 }),
-                "sampler" => m.samplers.push(SamplerUse {
+                "sampler" => samplers.push(SamplerUse {
                     texture_binding: need("texture_binding")?,
                     sampler_binding: need("sampler_binding")?,
                     fetch_constant: need("fetch_constant")?,
@@ -111,6 +112,8 @@ impl Meta {
         if !have_stage {
             return Err("meta: no stage line".into());
         }
+        m.vertex_attrs = vertex_attrs.into();
+        m.samplers = samplers.into();
         Ok(m)
     }
 }
@@ -145,9 +148,9 @@ fn spv_writes_depth(words: &[u32]) -> bool {
 }
 
 /// Reads `index.txt` and the `S<n>` files of `dir` into shader modules, keyed by container address.
-pub fn load(device: &ash::Device, dir: &Path) -> Result<HashMap<u32, Shader>, String> {
+pub(crate) fn load(device: &ash::Device, dir: &Path) -> Result<crate::geom::FxMap<u32, Shader>, String> {
     let index = std::fs::read_to_string(dir.join("index.txt")).map_err(|e| format!("{}/index.txt: {e}", dir.display()))?;
-    let mut out = HashMap::new();
+    let mut out = crate::geom::FxMap::default();
     for line in index.lines().filter(|l| !l.trim().is_empty()) {
         let t: Vec<&str> = line.split_whitespace().collect();
         let (Some(n), Some(addr)) = (t.first().and_then(|s| s.parse::<u32>().ok()), t.get(1).and_then(|s| num(s))) else {
