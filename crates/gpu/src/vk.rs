@@ -57,10 +57,10 @@ pub struct Gpu {
     pub(crate) pool: Vec<crate::res::GpuImage>,
     pub(crate) r: crate::draw::Renderer,
     last_front: u32,
-    readback: Option<(vk::Buffer, *mut u8)>,
+    pub(crate) readback: Option<(vk::Buffer, *mut u8)>,
     surf: Option<Surf>,
     deadline: Instant,
-    dump_dir: Option<std::path::PathBuf>,
+    pub(crate) dump_dir: Option<std::path::PathBuf>,
     dump_at: Vec<u64>,
 }
 
@@ -428,6 +428,9 @@ impl Gpu {
         }
         self.deadline = self.deadline.max(now - Duration::from_millis(50)) + Duration::from_nanos(16_666_667);
 
+        if crate::passes::active() {
+            self.pass_flush();
+        }
         self.ensure_recording()?;
         self.end_rendering();
         // The front buffer's header may alias the memory of the texture the game resolved into.
@@ -623,7 +626,7 @@ impl Gpu {
         self.write_png_data(data, w, h, name)
     }
 
-    fn write_png_data(&self, mut data: Vec<u8>, w: u32, h: u32, name: &str) -> Result<(), String> {
+    pub(crate) fn write_png_data(&self, mut data: Vec<u8>, w: u32, h: u32, name: &str) -> Result<(), String> {
         // The display ignores alpha: dumps show what the TV would.
         data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
         let path = self.dump_dir.as_ref().unwrap().join(format!("{name}.png"));
@@ -639,7 +642,7 @@ impl Gpu {
 }
 
 /// IEEE half to single precision.
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let (s, e, m) = (u32::from(h >> 15), u32::from((h >> 10) & 31), u32::from(h & 0x3ff));
     let sign = if s == 1 { -1.0 } else { 1.0 };
     match e {

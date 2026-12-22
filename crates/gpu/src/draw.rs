@@ -847,6 +847,10 @@ impl Gpu {
     /// `Clear(flags, colour, z)`: D3DCLEAR_TARGET0..3 0x1, 0x2, 0x4, 0x8 (one bit per render target), ZBUFFER 0x10,
     /// STENCIL 0x20 (360 values).
     pub fn clear(&mut self, st: &State, rects: &[Rect], flags: u32, colour: [f32; 4], z: f32, stencil: u32) -> Result<(), String> {
+        if crate::passes::active() {
+            self.pass_flush();
+            eprintln!("[pass] clear flags {flags:#x} colour {colour:?} z {z} stencil {stencil:#x} rects {} targets {:x?}", rects.len(), st.render_targets);
+        }
         self.ensure_recording()?;
         let (c, d) = self.target_keys(st)?;
         // Load ops clear every bound target or none.
@@ -952,6 +956,10 @@ impl Gpu {
     /// depth surface when `D3DRESOLVE_DEPTHSTENCIL` (4) is set, from the source rectangle (or the destination's
     /// extent) into `dest`, converting formats when they differ.
     pub fn resolve(&mut self, st: &State, flags: u32, dest: u32, src: Option<Rect>, at: (u32, u32)) -> Result<(), String> {
+        if crate::passes::active() {
+            self.pass_flush();
+            eprintln!("[pass] resolve flags {flags:#x} dest {dest:#x} rect {src:?} at {at:?} targets {:x?}", st.render_targets);
+        }
         self.ensure_recording()?;
         self.end_rendering();
         if dest == 0 {
@@ -1317,6 +1325,10 @@ impl Gpu {
             eprintln!("[gpu]    resolved dest {dest:#x} base {base:#x}");
         }
         self.r.resolved_base.insert(base, dest);
+        if crate::passes::active() {
+            eprintln!("[pass] resolved into {dest:#x} base {base:#x}");
+            self.pass_image(dest, "resolve");
+        }
     }
 
     /// The 1x1 (and 1x1x1) white fallback images, created on first use.
@@ -1697,6 +1709,24 @@ impl Gpu {
         let mut lap = Lap::new();
         self.ensure_recording()?;
         self.flush_ring_if_high()?;
+        // `WN_DUMP_PASSES`: before anything goes into the ring, since the dump submits the commands.
+        let pass = if crate::passes::active() {
+            let (c, d) = self.target_keys(st)?;
+            let sh = Shadows::read(dev);
+            let sig = crate::passes::PassSig {
+                colour: c.keys().to_vec(),
+                depth: d,
+                vs: self.shaders.get(&st.vs_container()).map_or(0, |s| s.address),
+                ps: if st.ps == 0 { 0 } else { self.shaders.get(&st.ps_container()).map_or(0, |s| s.address) },
+                blend: sh.blend_control0,
+                mask: sh.color_mask(),
+                depth_control: sh.depth_control,
+                stencil_ref_mask: sh.stencil_ref_mask,
+            };
+            self.pass_draw(sig.clone()).then_some(sig)
+        } else {
+            None
+        };
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
         let vs_addr = vsh.address;
         let vattrs = vsh.meta.vertex_attrs.clone();
@@ -2004,6 +2034,8 @@ impl Gpu {
         self.dummy()?;
         struct Bound {
             slot: u32,
+            /// The image sampled.
+            key: u32,
             view: vk::ImageView,
             sampler: vk::Sampler,
             /// The slot's sampling word (`xenos::glsl::TEXTURE_WORDS_BASE`).
@@ -2050,7 +2082,7 @@ impl Gpu {
                 let key = if want_cube { DUMMY_CUBE } else if want_volume { DUMMY_3D } else { DUMMY };
                 let view = me.sample_view(key, None, false)?;
                 me.transition(key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                Ok(Bound { slot, view, sampler: me.r.default_sampler, word: 0 })
+                Ok(Bound { slot, key, view, sampler: me.r.default_sampler, word: 0 })
             };
             if obj == 0 {
                 bound.push(dummy(self)?);
@@ -2125,7 +2157,7 @@ impl Gpu {
                             eprintln!("[gpu]    texture {header_obj:#x} reads the stencil of the depth resolve {obj:#x}");
                         }
                         stencil_src = Some(obj);
-                        bound.push(Bound { slot, view, sampler, word: 0 });
+                        bound.push(Bound { slot, key: a, view, sampler, word: 0 });
                         continue;
                     }
                 }
@@ -2145,7 +2177,7 @@ impl Gpu {
             let view = self.sample_view(obj, use_swz.then_some(fc.swizzle), snorm)?;
             let levels = if self.images[&obj].resolved { 1 } else { self.images[&obj].levels };
             let sampler = self.sampler(&fc, levels)?;
-            bound.push(Bound { slot, view, sampler, word });
+            bound.push(Bound { slot, key: obj, view, sampler, word });
         }
         for b in &bound {
             self.ring_slice(bl_off + BOOL_LOOP_SIZE + 4 * b.slot as usize, 4).copy_from_slice(&b.word.to_le_bytes());
@@ -2161,6 +2193,10 @@ impl Gpu {
             }
             let bias = if rect || matches!(src, Source::UserData { .. }) { 0 } else { first_vertex };
             self.ring_slice(base + 16 * n, 4).copy_from_slice(&bias.to_le_bytes());
+        }
+
+        if let Some(sig) = &pass {
+            self.pass_describe(sig, &bound.iter().map(|b| (b.slot, b.key)).collect::<Vec<_>>());
         }
 
         lap.lap(4);

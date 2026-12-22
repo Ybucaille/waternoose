@@ -8,6 +8,7 @@ pub mod cmdbuf;
 pub mod d3d17559;
 pub mod decode;
 pub(crate) mod draw;
+mod passes;
 pub mod native;
 mod res;
 pub mod tiling;
