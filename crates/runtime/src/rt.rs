@@ -150,10 +150,15 @@ pub unsafe extern "C" fn rt_mftb(_c: *mut PPCContext) -> u64 {
     timebase()
 }
 
-extern "C" fn on_segv(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+extern "C" fn on_segv(_sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     // SAFETY: called by the kernel with a valid siginfo.
     let addr = unsafe { (*info).si_addr() } as usize;
     let guest = addr.wrapping_sub(mem::GUEST_BASE);
+    // SAFETY: with SA_SIGINFO the third argument is the thread's ucontext; bit 1 of the page fault error is set for writes.
+    let write = unsafe { (*ctx.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_ERR as usize] } & 2 != 0;
+    if guest < mem::RESERVATION && crate::watch::fault(guest as u32, write) {
+        return;
+    }
     let cur = thread::current();
     backtrace();
     if let Some(regs) = thread::register_dump() {

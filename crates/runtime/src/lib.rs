@@ -4,6 +4,7 @@
 //! * [`module`]: indirect call tables filled from `<module>_function_table`.
 //! * [`thread`]: guest threads (host thread, `PPCContext`, guest stack, PCR and kernel thread block).
 //! * [`rt`]: the `rt_*` functions called by generated code.
+//! * [`watch`]: one-shot read watch on physical memory.
 
 pub mod alloc;
 pub mod ctx;
@@ -11,6 +12,7 @@ pub mod mem;
 pub mod module;
 pub mod rt;
 pub mod thread;
+pub mod watch;
 
 pub use ctx::{PPCContext, PPCFunc, PPCFuncEntry, PPCImportSlot, PPCVec};
 

@@ -96,6 +96,24 @@ pub fn untile_2d_in(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, orig
     }
 }
 
+/// Writes texels back into the guest memory of a 2D texture: `src` holds the `w` x `h` rectangle at (`x0`, `y0`), packed
+/// row by row in host byte order, `bpb` (2, 4, 8 or 16) bytes per texel; `dst` is the texture's memory, `pitch` texels
+/// per row, tiled or linear, with the fetch constant's endian swap `endian` (0 none, 1 8in16, 2 8in32, 3 16in32).
+pub fn store_2d(src: &[u8], dst: &mut [u8], (x0, y0, w, h): (u32, u32, u32, u32), bpb: u32, pitch: u32, tiled: bool, endian: u32) {
+    // Each swap mode is an exclusive or on the byte address.
+    let swap = [0, 1, 3, 2][(endian & 3) as usize];
+    let b = bpb as usize;
+    for (i, texel) in src.chunks_exact(b).take(w as usize * h as usize).enumerate() {
+        let (x, y) = (x0 + i as u32 % w, y0 + i as u32 / w);
+        let at = if tiled { tiled_offset_2d(x, y, pitch.next_multiple_of(32), bpb.trailing_zeros()) } else { (y as usize * pitch as usize + x as usize) * b };
+        for (k, &v) in texel.iter().enumerate() {
+            if let Some(to) = dst.get_mut((at + k) ^ swap) {
+                *to = v;
+            }
+        }
+    }
+}
+
 /// Where one mip level of a tiled 2D texture sits in guest memory (see [`mip_chain`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MipLevel {
@@ -335,5 +353,25 @@ mod tests {
         let mut dst = [0u8; 8];
         linear_3d(&src, &mut dst, (2, 2, 2), 4, 3, 1);
         assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn store_2d_is_the_inverse_of_the_upload() {
+        // An 80x44 R16G16 float target as Far Cry 3 reads it back: tiled, 96 texels per row, 8in32.
+        let (w, h, bpb, pitch) = (80u32, 44u32, 4u32, 96u32);
+        let src: Vec<u8> = (0..w * h * bpb).map(|i| (i % 251) as u8).collect();
+        let mut guest = vec![0u8; tiled_size(pitch, h, bpb)];
+        store_2d(&src, &mut guest, (0, 0, w, h), bpb, pitch, true, 2);
+        let mut words = guest.clone();
+        words.as_chunks_mut::<4>().0.iter_mut().for_each(|t| t.reverse());
+        let mut back = vec![0u8; src.len()];
+        untile_2d(&words, &mut back, w, h, bpb, (0, 0));
+        assert_eq!(back, src);
+
+        // Linear, a rectangle inside the texture, 16-bit texels.
+        let mut guest = vec![0u8; 8 * 4 * 2];
+        store_2d(&[1, 2, 3, 4], &mut guest, (1, 2, 2, 1), 2, 8, false, 1);
+        assert_eq!(&guest[34..38], &[2, 1, 4, 3]);
+        assert_eq!(guest.iter().filter(|&&v| v != 0).count(), 4);
     }
 }

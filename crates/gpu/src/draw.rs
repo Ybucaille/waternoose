@@ -48,6 +48,18 @@ fn resolve_exponent(flags: u32) -> i32 {
     flags as i32 >> 26
 }
 
+/// What is known about CPU reads of a Resolve destination: its memory is written back only when the CPU reads it.
+#[derive(Clone, Copy, Debug)]
+enum CpuReader {
+    /// Watched since this many resolves.
+    Watched(u32),
+    Reads,
+    Ignores,
+}
+
+/// Resolves of a destination during which its memory is watched; unread by then, it is left alone for good.
+const CPU_WATCH_RESOLVES: u32 = 120;
+
 /// What the draw bound, for [`edram_alias`].
 struct AliasState {
     colours: usize,
@@ -198,6 +210,8 @@ pub struct Renderer {
     next_stencil_key: u32,
     /// Mip layouts by (width, height, format, `mip_max`) of the textures whose chain is known.
     mip_chains: HashMap<(u32, u32, u32, u32), Option<std::sync::Arc<Vec<tiling::MipLevel>>>>,
+    /// Whether the CPU reads each Resolve destination, by (base, width, height, format).
+    cpu_readers: HashMap<(u32, u32, u32, u32), CpuReader>,
     /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
@@ -340,6 +354,7 @@ impl Renderer {
                 depth_resolved: HashMap::new(),
                 next_stencil_key: STENCIL_ALIAS_BASE,
                 mip_chains: HashMap::new(),
+                cpu_readers: HashMap::new(),
                 edram_writer: HashMap::new(),
                 drawn: Default::default(),
                 active: None,
@@ -568,6 +583,11 @@ impl Gpu {
         if self.r.ring_off <= CHUNK_BYTES && self.r.chunk_draws < CHUNK_DRAWS {
             return Ok(());
         }
+        self.submit_chunk()
+    }
+
+    /// Submits what is recorded and records on the next slot (see [`Gpu::flush_ring_if_high`]).
+    fn submit_chunk(&mut self) -> Result<(), String> {
         self.end_rendering();
         let cmds = [self.cmd];
         // SAFETY: recording with no open rendering instance; the slot we move to is waited for before reuse.
@@ -979,6 +999,76 @@ impl Gpu {
         if let Some(i) = self.images.get_mut(&dest) {
             i.resolve_exp = resolve_exponent(flags);
         }
+        self.write_back(from, dest, src, at, resolve_exponent(flags))
+    }
+
+    /// Copies a colour Resolve into the destination's guest memory, as the console's GPU does, when the CPU reads it
+    /// (found by watching the memory after the first resolves). The pending GPU work is waited for, so the texels are in
+    /// memory before Direct3D publishes the fence that follows the Resolve.
+    fn write_back(&mut self, from: u32, dest: u32, rect: Option<Rect>, at: (u32, u32), exp: i32) -> Result<(), String> {
+        let t = decode::read_texture_header(dest);
+        let Some(bpb) = decode::texel_bytes(t.format) else { return Ok(()) };
+        let pitch = t.pitch.max(t.width);
+        let len = if t.tiled { tiling::tiled_size(pitch, t.height, bpb) } else { pitch as usize * t.height as usize * bpb as usize } as u32;
+        let phys = mem::physical_address(t.base);
+        if t.dimension != 1 || !runtime::watch::watchable(phys, len) {
+            return Ok(());
+        }
+        let key = (t.base, t.width, t.height, t.format);
+        let state = match self.r.cpu_readers.get(&key).copied().unwrap_or(CpuReader::Watched(0)) {
+            CpuReader::Watched(_) if runtime::watch::was_read(phys) => {
+                eprintln!("[gpu] the CPU reads the Resolve target at {:#x} ({}x{} format {} tiled {} endian {} exponent {exp})", t.base, t.width, t.height, t.format, t.tiled, t.endian);
+                CpuReader::Reads
+            }
+            CpuReader::Watched(n) if n < CPU_WATCH_RESOLVES => {
+                runtime::watch::arm(phys, len);
+                CpuReader::Watched(n + 1)
+            }
+            CpuReader::Watched(_) => {
+                runtime::watch::disarm(phys);
+                CpuReader::Ignores
+            }
+            known => known,
+        };
+        self.r.cpu_readers.insert(key, state);
+        if !matches!(state, CpuReader::Reads) {
+            return Ok(());
+        }
+        // Only the float formats whose Vulkan texels are the guest's own, with no exponent bias to apply.
+        let same_layout = matches!((t.format, self.images[&dest].format), (30, vk::Format::R16_SFLOAT) | (31, vk::Format::R16G16_SFLOAT) | (32, vk::Format::R16G16B16A16_SFLOAT) | (36, vk::Format::R32_SFLOAT) | (37, vk::Format::R32G32_SFLOAT) | (38, vk::Format::R32G32B32A32_SFLOAT));
+        if !same_layout || exp != 0 {
+            crate::native::warn_once(&format!("write back of a Resolve read by the CPU not handled: format {} as {:?}, exponent {exp}", t.format, self.images[&dest].format));
+            return Ok(());
+        }
+        let (sw, sh, dw, dh) = (self.images[&from].width, self.images[&from].height, self.images[&dest].width, self.images[&dest].height);
+        let (_, _, w, h) = clip_rect(rect, (sw, sh), (dw, dh), at);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let size = w as usize * h as usize * bpb as usize;
+        let off = self.ring_alloc(size, 16)?;
+        self.transition(dest, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(off as u64)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_offset(vk::Offset3D { x: at.0 as i32, y: at.1 as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        let ring = self.r.ring;
+        // SAFETY: recording outside a rendering instance, layout set above, region inside the ring.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.cmd, self.images[&dest].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[region]);
+            self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
+        }
+        // The ring of the slot the copy is recorded in: submitting moves on to the next one.
+        let texels = self.ring_slice(off, size).as_ptr();
+        self.submit_chunk()?;
+        self.wait_all_submitted()?;
+        // SAFETY: the copy has completed and nothing records into that slot's ring before it comes round again.
+        let texels = unsafe { std::slice::from_raw_parts(texels, size) };
+        // SAFETY: the texture's memory, checked above to lie inside physical memory.
+        let guest = unsafe { std::slice::from_raw_parts_mut(mem::ptr(mem::physical_to_view(phys, 0)), len as usize) };
+        tiling::store_2d(texels, guest, (at.0, at.1, w, h), bpb, pitch, t.tiled, t.endian);
         Ok(())
     }
 
