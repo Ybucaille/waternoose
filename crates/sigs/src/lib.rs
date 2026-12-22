@@ -8,6 +8,10 @@
 //! `.pdata` start or (reference side) the next entry. Small functions that stay ambiguous are told apart by their
 //! distance, in functions, from a uniquely matched entry, or by the entries they branch to (`SetRenderTarget` is
 //! `b SetRenderTarget_internal`).
+//!
+//! Launch-era builds (XDK 2135) share no body with the reference: they are looked up by the digests of `xdk2135`.
+
+mod xdk2135;
 
 use recomp::image::Image;
 use std::collections::HashMap;
@@ -216,6 +220,39 @@ fn branch_target(at: u32, w: u32) -> Option<u32> {
     (w >> 26 == 18 && w & 2 == 0).then(|| at.wrapping_add((((w & 0x03FF_FFFC) as i32) << 6 >> 6) as u32))
 }
 
+/// Length in words and digest of the masked body of the function at `addr` (the form of the `xdk2135` table).
+pub fn digest(img: &Image, addr: u32) -> Option<(u32, u64)> {
+    let w = words(img, addr, end_of(img, addr)?)?;
+    Some((w.len() as u32, hash(&mask(&w, 0))))
+}
+
+/// Looks the XDK 2135 digests up among `starts` and, if the module is of that build, replaces the results.
+fn match_xdk2135(module: &Image, starts: &[u32], found: &mut [(&'static str, Found)], levels: &mut [Level]) {
+    let mut index: HashMap<(u32, u64), Vec<u32>> = HashMap::new();
+    for &b in starts {
+        if let Some(d) = digest(module, b) {
+            index.entry(d).or_default().push(b);
+        }
+    }
+    let hit = |name: &str| xdk2135::DIGESTS.iter().find(|d| d.0 == name).and_then(|d| index.get(&(d.1, d.2)));
+    let unique = found.iter().filter(|(n, _)| hit(n).is_some_and(|c| c.len() == 1)).count();
+    if unique < xdk2135::DIGESTS.len() / 2 {
+        return;
+    }
+    for ((name, f), level) in found.iter_mut().zip(levels) {
+        // What the reference pass left ambiguous here is noise: its bodies are another build's.
+        (*f, *level) = match hit(name).map(Vec::as_slice) {
+            Some([a]) => (Found::Unique(*a), LEVEL_XDK2135),
+            Some(c) => (Found::Ambiguous(c.to_vec()), LEVEL_XDK2135),
+            None if matches!(f, Found::Unique(_)) => continue,
+            None => (Found::Missing, 0),
+        };
+    }
+}
+
+/// [`Table::levels`] value of an entry found by its XDK 2135 digest.
+const LEVEL_XDK2135: Level = 4;
+
 /// Result of looking one entry up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
@@ -229,7 +266,8 @@ pub enum Found {
 pub struct Table {
     pub module: String,
     pub found: Vec<(&'static str, Found)>,
-    /// How each entry matched: 0 or 1 whole body (1 masks `bc` too), 2 or 3 the same cut at the first terminator.
+    /// How each entry matched: 0 or 1 whole body (1 masks `bc` too), 2 or 3 the same cut at the first terminator,
+    /// 4 the XDK 2135 digest.
     pub levels: Vec<Level>,
     /// `DEVICE_GLOBAL`: import slot of `VdGlobalDevice`. D3D keeps the device in that kernel variable, so the
     /// device is `**device_global` (the slot holds the variable's address). The bootanim's own constant is a
@@ -410,6 +448,10 @@ pub fn match_module(reference: &Image, module: &Image) -> Result<Table, Error> {
             }
         }
     }
+    // Another build of the library altogether: under half of the entries match the reference.
+    if found.iter().filter(|(_, f)| matches!(f, Found::Unique(_))).count() < ENTRIES.len() / 2 {
+        match_xdk2135(module, &mod_starts, &mut found, &mut levels);
+    }
     let device_global = import_slot(module, VD_GLOBAL_DEVICE);
     let xam_device_global = import_slot(module, VD_GLOBAL_XAM_DEVICE);
     let t = Table { module: module.module.clone(), found, levels, device_global, xam_device_global };
@@ -577,6 +619,67 @@ mod tests {
         check(&t, &[("Swap", 0x8365_9608), ("SetRenderTarget", 0x8366_2730), ("SetPixelShaderConstantF", 0x8365_DF38)]);
         let missing: Vec<_> = t.found.iter().filter(|(_, f)| *f == Found::Missing).map(|(n, _)| *n).collect();
         assert_eq!(missing, ["CreatePixelShader", "CreateVertexShader", "DrawVerticesUP"]);
+    }
+
+    #[test]
+    #[ignore = "needs dumps/geometry-wars"]
+    fn geometry_wars_addresses() {
+        let p = format!("{}/../../dumps/geometry-wars/extracted/default.xex", env!("CARGO_MANIFEST_DIR"));
+        let game = Image::from_xex(&std::fs::read(p).unwrap()).unwrap();
+        let t = match_module(&load("$flash_bootanim.xex", "bootanim"), &game).unwrap();
+        check(
+            &t,
+            &[
+                ("D3DDevice_Release", 0x8203_18C8),
+                ("Direct3D_CreateDevice", 0x8203_1920),
+                ("SetRenderState_CullMode", 0x8202_DE50),
+                ("SetRenderState_AlphaTestEnable", 0x8202_DEC0),
+                ("SetRenderState_AlphaBlendEnable", 0x8202_DF08),
+                ("SetRenderState_SrcBlend", 0x8202_E040),
+                ("SetRenderState_DestBlend", 0x8202_E0D8),
+                ("SetRenderState_AlphaRef", 0x8202_E378),
+                ("SetRenderState_AlphaFunc", 0x8202_E3E8),
+                ("SetRenderState_ZEnable", 0x8202_E540),
+                ("SetRenderState_ZWriteEnable", 0x8202_E590),
+                ("SetRenderState_ZFunc", 0x8202_E5C8),
+                ("SetRenderState_ColorWriteEnable", 0x8202_EBB0),
+                ("SetSamplerState_MinFilter", 0x8202_F828),
+                ("SetSamplerState_MagFilter", 0x8202_F938),
+                ("SetStreamSource", 0x8203_03D8),
+                ("GetRenderTarget", 0x8203_0478),
+                ("SetDepthStencilSurface", 0x8203_0C60),
+                ("BaseTexture_GetLevelCount", 0x8203_5780),
+                ("CreateTexture", 0x8203_5998),
+                ("CreateRenderTarget", 0x8203_5AB8),
+                ("SetTexture", 0x8203_5EA8),
+                ("SetPixelShader", 0x8203_3670),
+                ("SetVertexShader", 0x8203_39E0),
+                ("SetVertexDeclaration", 0x8203_3DC0),
+                ("CreateVertexDeclaration", 0x8203_3A48),
+                ("CreatePixelShader", 0x8203_3BF8),
+                ("CreateVertexShader", 0x8203_3CE8),
+                ("Swap", 0x8203_2898),
+                ("Clear", 0x8203_24C8),
+                ("DrawVertices", 0x8203_0E30),
+                ("Resolve", 0x8203_6800),
+                ("CreateVertexBuffer", 0x8203_16D8),
+                ("VertexBuffer_Unlock", 0x8203_17F8),
+                ("Resource_Release", 0x8203_15F0),
+                ("VertexBuffer_Lock", 0x8203_1788),
+                ("SetRenderTarget_internal", 0x8203_08F8),
+                ("BlockUntilFence", 0x8203_82D8),
+                ("BlockUntilIdle", 0x8203_8AC8),
+            ],
+        );
+        assert_eq!(t.unique_count(), xdk2135::DIGESTS.len());
+        assert_eq!(t.device_global(), Ok(0x8200_0514));
+    }
+
+    #[test]
+    fn xdk2135_names_are_entries() {
+        for d in xdk2135::DIGESTS {
+            assert!(ENTRIES.iter().any(|e| e.0 == d.0), "{}", d.0);
+        }
     }
 
     #[test]
