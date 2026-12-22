@@ -30,7 +30,7 @@ const DUMMY_CUBE: u32 = 0xFFFF_0005;
 /// Tile colour images of render targets 1..3 (`TILE_COLOUR_N + i`).
 const TILE_COLOUR_N: u32 = 0xFFFF_0010;
 /// Single-sample copy of a multisampled source, the intermediate of a Resolve that converts formats.
-const RESOLVE_TMP: u32 = 0xFFFF_0005;
+const RESOLVE_TMP: u32 = 0xFFFF_0007;
 /// R8 copy of a colour surface's red channel, the intermediate of the EDRAM colour -> stencil report.
 const ALIAS_TMP: u32 = 0xFFFF_0006;
 /// First key of the stencil images attached to depth resolve targets (`Renderer::depth_resolved`).
