@@ -22,6 +22,8 @@ pub const SEED_EXPORT: u8 = 32;
 pub const SEED_DATA: u8 = 64;
 /// `lis` + `addi`/`ori` pair that builds a code address.
 pub const SEED_CODE: u8 = 128;
+/// No origin bit: code that nothing names, found between two functions (see [`gap_starts`]).
+pub const SEED_GAP: u8 = 0;
 
 /// A discovered function.
 #[derive(Debug, Clone, Default)]
@@ -269,7 +271,53 @@ pub fn analyse(img: &Image, extra: &[u32]) -> Analysis {
         }
         st.drain();
     }
+    // What is left uncovered after a terminator is code only reached through computed addresses, such as
+    // the cases of a switch whose table has no bound check: a function each, so an indirect call finds it.
+    // Walking one start usually covers its neighbours: repeat until nothing is left.
+    loop {
+        let fresh = gap_starts(&st);
+        if fresh.is_empty() {
+            break;
+        }
+        for a in fresh {
+            st.add(a, SEED_GAP);
+        }
+        st.drain();
+    }
     st.an
+}
+
+/// The first possible function start of every uncovered run of code outside `.pdata`: it follows padding or
+/// an instruction that does not fall through, and it is not itself a code address (a table inside the code).
+fn gap_starts(st: &State) -> Vec<u32> {
+    let img = st.img;
+    let covered: HashSet<u32> = st.an.functions.values().flat_map(|f| f.addrs.iter().copied()).collect();
+    let mut out = Vec::new();
+    for &(s, e) in &img.exec {
+        let mut taken = false;
+        for a in (s + 4..e).step_by(4) {
+            let i = img.pdata.partition_point(|&(b, _)| b <= a);
+            if covered.contains(&a) || (i > 0 && a < img.pdata[i - 1].1) {
+                taken = false;
+                continue;
+            }
+            if taken || st.an.seeds.contains_key(&a) || !img.plausible_start(a) || img.word(a).is_some_and(|w| img.plausible_start(w)) {
+                continue;
+            }
+            let prev = img.word(a - 4).unwrap_or(0);
+            let insn = decode(prev, a - 4);
+            if prev != 0 && (!insn.is_valid() || falls_through(&insn)) {
+                continue;
+            }
+            let t = st.thunks.partition_point(|&t| t <= a);
+            if t > 0 && a < st.thunks[t - 1] + 16 {
+                continue;
+            }
+            out.push(a);
+            taken = true;
+        }
+    }
+    out
 }
 
 /// Walks the blocks reachable from `begin` inside `[begin, end)`.

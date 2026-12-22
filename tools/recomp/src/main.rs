@@ -224,6 +224,7 @@ fn print_report(img: &Image, an: &recomp::Analysis) {
         only_other(SEED_DATA),
         only_other(SEED_CODE)
     );
+    println!("found only between two functions (no origin): {}", an.seeds.values().filter(|&&b| b == 0).count());
     let new_funcs = an.seeds.values().filter(|&&b| b & (SEED_EXPORT | SEED_DATA | SEED_CODE) != 0 && b & (SEED_ENTRY | SEED_PDATA | SEED_SWEEP | SEED_EXTRA) == 0).count();
     println!("functions only reachable through exports, data pointers or lis+addi pairs: {new_funcs} (before body discovery: see 'single origin' lines)");
     let thunks = img.imports.iter().filter(|i| i.thunk).count();

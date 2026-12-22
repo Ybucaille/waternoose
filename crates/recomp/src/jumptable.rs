@@ -561,6 +561,30 @@ mod tests {
     }
 
     #[test]
+    fn cases_of_an_unbounded_table_are_still_found() {
+        // Byte offsets with no bound check: the table is not resolved, but the case blocks nothing else
+        // names become functions, which the indirect call finds.
+        let mut w = vec![0u32; 0x18];
+        blocks(&mut w, 3);
+        let table = BASE + 4 * TABLE as u32;
+        let code = BASE + 4 * CASES as u32;
+        let [a, b] = load_addr(12, table);
+        (w[0], w[1]) = (a, b);
+        w[2] = x(0, 12, 4, 87); // lbzx r0, r12, r4
+        w[3] = slwi(0, 0, 2);
+        let [a, b] = load_addr(11, code);
+        (w[4], w[5]) = (a, b);
+        w[6] = x(0, 0, 11, 266); // add r0, r0, r11
+        w[7] = MTCTR_R0;
+        w[8] = BCTR;
+        let an = analyse(&Image::from_words(BASE, &w), &[]);
+        assert_eq!(an.functions[&BASE].unresolved.len(), 1);
+        for k in 0..3 {
+            assert!(an.functions.contains_key(&case_addr(k)), "case {k}");
+        }
+    }
+
+    #[test]
     fn unbounded_or_invalid_tables_stay_unresolved() {
         // No bound check at all.
         let mut w = vec![0u32; 0x60];
