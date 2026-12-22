@@ -412,6 +412,7 @@ impl Gpu {
             self.r.cpu_hash.remove(&k);
             self.r.resolved_base.retain(|_, d| *d != k);
             self.r.edram_writer.retain(|_, d| *d != k);
+            self.r.edram.forget(k);
             self.r.drawn.remove(&k);
             i.destroy(&self.device);
             // Its stencil image would outlive it, out of the eviction order (internal keys are spared).

@@ -3,6 +3,7 @@
 //! current surfaces, a host-visible ring for vertices, indices, constants and texture uploads.
 //! Layouts are tracked per image and every change is a full barrier: correctness first.
 
+use crate::edram::{Edram, View, Writer};
 use crate::bind::State;
 use crate::layout;
 use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
@@ -227,6 +228,8 @@ pub struct Renderer {
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
     pub(crate) edram_writer: HashMap<(u32, u32, u32), u32>,
+    /// The same by EDRAM base and pitch, tried first: the size alone cannot tell surfaces apart.
+    pub(crate) edram: Edram,
     pub(crate) drawn: HashMap<u32, u64>,
     active: Option<Active>,
     tiling: Option<Tiling>,
@@ -367,6 +370,7 @@ impl Renderer {
                 mip_chains: HashMap::new(),
                 cpu_readers: HashMap::new(),
                 edram_writer: HashMap::new(),
+                edram: Edram::default(),
                 drawn: Default::default(),
                 active: None,
                 tiling: None,
@@ -785,11 +789,13 @@ impl Gpu {
         }
         self.end_rendering();
         count(2);
-        for &k in colour.keys() {
+        // Target 0 last: it wins when the headers of a set of targets name one EDRAM range.
+        for &k in colour.keys().iter().rev() {
             if k < 0xFFFF_0000 {
                 let i = &self.images[&k];
                 self.r.edram_writer.insert((i.width, i.height, i.samples), k);
                 self.r.drawn.insert(k, crate::native::frame());
+                self.r.edram.wrote(k, View::of(&decode::read_surface_header(k)));
             }
         }
         let (cw, ch) = {
@@ -957,6 +963,42 @@ impl Gpu {
         self.r.tiling.is_some()
     }
 
+    /// The surface holding the EDRAM content `want` (the view of surface `obj`) addresses, when it is another one, and
+    /// how many of its pixels stand for one of `obj`'s. `None` when unknown or not convertible by a blit.
+    fn edram_source(&self, obj: u32, want: View) -> Option<(Writer, (u32, u32))> {
+        let w = self.r.edram.writer(want).filter(|w| w.key != obj)?;
+        let ((ax, ay), (bx, by)) = (want.scale(), w.view.scale());
+        let scale = (ax / bx.max(1), ay / by.max(1));
+        let (i, o) = (self.images.get(&w.key)?, self.images.get(&obj)?);
+        // the same sample layout, or a single-sample writer read through a multisampled view
+        let ok = (ax, ay) == (bx, by) || (w.view.samples == 1 && i.width >= o.width * scale.0 && i.height >= o.height * scale.1);
+        ok.then_some((w, scale))
+    }
+
+    /// Far Cry 3 draws on top of its HDR scene through a 4x surface of half the size over the same EDRAM: each sample
+    /// there is a pixel of the scene. Such a draw goes to the scene's image, with the viewport scaled by the factor
+    /// returned.
+    fn redirect_to_alias(&mut self, st: &State, colour: &mut Cols, depth: &mut Option<u32>) -> (u32, u32) {
+        let rt = st.render_targets[0];
+        if self.r.tiling.is_some() || colour.n != 1 || colour.k[0] != rt {
+            return (1, 1);
+        }
+        let want = View::of(&decode::read_surface_header(rt));
+        if want.samples == 1 {
+            return (1, 1);
+        }
+        let Some((w, scale)) = self.edram_source(rt, want) else { return (1, 1) };
+        let (i, o) = (&self.images[&w.key], &self.images[&rt]);
+        let same_format = i.format == o.format && w.view.float_10() == want.float_10();
+        if !same_format || (i.width, i.height) != (o.width * scale.0, o.height * scale.1) || self.r.drawn.get(&w.key) != Some(&crate::native::frame()) {
+            return (1, 1);
+        }
+        let size = (i.width, i.height);
+        colour.k[0] = w.key;
+        *depth = (st.depth != 0 && self.images.get(&st.depth).is_some_and(|d| d.samples == 1 && (d.width, d.height) == size)).then_some(st.depth);
+        scale
+    }
+
     /// `Resolve(flags)`: a colour surface (`D3DRESOLVE_RENDERTARGET0..3` = index 0..3 in the low two bits), or the
     /// depth surface when `D3DRESOLVE_DEPTHSTENCIL` (4) is set, from the source rectangle (or the destination's
     /// extent) into `dest`, converting formats when they differ.
@@ -991,21 +1033,37 @@ impl Gpu {
             let i = &self.images[&from];
             eprintln!("[gpu]    resolve source {from:#x} {}x{} drawn {} edram writer {:?}", i.width, i.height, self.r.drawn.get(&from) == Some(&crate::native::frame()), self.r.edram_writer.get(&(i.width, i.height, i.samples)));
         }
+        // EDRAM aliasing: Far Cry 3 resolves through surface objects it never draws to, over the memory of another one
+        // (its HDR scene through a 4x surface of half the size, to downsample it, and through a 2_10_10_10 one, to
+        // keep the bits of its 7e3 floats). What they hold is what was last drawn at their EDRAM base and pitch.
+        let mut scale = (1, 1);
         if from < 0xFFFF_0000 && self.r.drawn.get(&from) != Some(&crate::native::frame()) {
-            // EDRAM aliasing: Far Cry 3 resolves its HDR scene through a second surface object of the same size
-            // (a different colour format) which it never draws to (it may have been drawn to in an earlier frame).
-            let i = &self.images[&from];
-            if let Some(&w) = self.r.edram_writer.get(&(i.width, i.height, i.samples)) {
-                if self.images.contains_key(&w) {
-                    from = w;
+            let want = View::of(&decode::read_surface_header(from));
+            if let Some((w, f)) = self.edram_source(from, want) {
+                scale = f;
+                from = w.key;
+            } else {
+                // last resort: a surface of the same size
+                let i = &self.images[&from];
+                if let Some(&w) = self.r.edram_writer.get(&(i.width, i.height, i.samples)) {
+                    if self.images.contains_key(&w) {
+                        from = w;
+                    }
                 }
             }
+        }
+        if crate::passes::active() {
+            self.pass_resolve_source(c.k[idx], from, scale);
         }
         let src_float = matches!(self.images[&from].format, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
         if src_float && crate::res::float_texture_format(decode::read_texture_header(dest).format).is_some() {
             self.r.float_dest.insert(dest);
         }
-        self.copy_to_texture(from, dest, src, at)?;
+        if scale == (1, 1) {
+            self.copy_to_texture(from, dest, src, at)?;
+        } else {
+            self.downsample_to_texture(from, dest, src, at, scale)?;
+        }
         if let Some(i) = self.images.get_mut(&dest) {
             i.resolve_exp = resolve_exponent(flags);
         }
@@ -1246,7 +1304,7 @@ impl Gpu {
             return Ok(());
         }
         if sfmt != dfmt {
-            return self.blit_to_texture(src_key, dest, (l, tp, w, h), at);
+            return self.blit_to_texture(src_key, dest, (l, tp, w, h), at, (1, 1));
         }
         self.transition(src_key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.transition(dest, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -1273,9 +1331,22 @@ impl Gpu {
         Ok(())
     }
 
+    /// Resolve through a multisampled view of a single-sample image: `scale` of its pixels are the samples of one
+    /// destination pixel, averaged by a linear blit.
+    fn downsample_to_texture(&mut self, src_key: u32, dest: u32, rect: Option<Rect>, at: (u32, u32), scale: (u32, u32)) -> Result<(), String> {
+        self.texture_image(dest)?;
+        let (sw, sh) = (self.images[&src_key].width / scale.0, self.images[&src_key].height / scale.1);
+        let (dw, dh) = (self.images[&dest].width, self.images[&dest].height);
+        let (l, tp, w, h) = clip_rect(rect, (sw, sh), (dw, dh), at);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.blit_to_texture(src_key, dest, (l, tp, w, h), at, scale)
+    }
+
     /// Resolve with a conversion (`sfmt` differs from the texture's): a nearest-neighbour blit, after a
     /// multisample resolve into a single-sample copy when needed.
-    fn blit_to_texture(&mut self, src_key: u32, dest: u32, (l, tp, w, h): (u32, u32, u32, u32), (dx, dy): (u32, u32)) -> Result<(), String> {
+    fn blit_to_texture(&mut self, src_key: u32, dest: u32, (l, tp, w, h): (u32, u32, u32, u32), (dx, dy): (u32, u32), (fx, fy): (u32, u32)) -> Result<(), String> {
         let (sfmt, dfmt, samples, (sw, sh)) = {
             let (s, d) = (&self.images[&src_key], &self.images[&dest]);
             (s.format, d.format, s.samples, (s.width, s.height))
@@ -1305,13 +1376,13 @@ impl Gpu {
         let off = |x: u32, y: u32| vk::Offset3D { x: x as i32, y: y as i32, z: 1 };
         let blit = vk::ImageBlit {
             src_subresource: layers,
-            src_offsets: [vk::Offset3D { x: l as i32, y: tp as i32, z: 0 }, off(l + w, tp + h)],
+            src_offsets: [vk::Offset3D { x: (l * fx) as i32, y: (tp * fy) as i32, z: 0 }, off((l + w) * fx, (tp + h) * fy)],
             dst_subresource: layers,
             dst_offsets: [vk::Offset3D { x: dx as i32, y: dy as i32, z: 0 }, off(dx + w, dy + h)],
         };
         // SAFETY: recording outside a rendering instance, layouts set above.
         unsafe {
-            self.device.cmd_blit_image(self.cmd, self.images[&src].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.images[&dest].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::NEAREST);
+            self.device.cmd_blit_image(self.cmd, self.images[&src].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.images[&dest].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], if (fx, fy) == (1, 1) { vk::Filter::NEAREST } else { vk::Filter::LINEAR });
         }
         self.note_resolved(dest);
         Ok(())
@@ -2189,12 +2260,13 @@ impl Gpu {
         }
 
         if let Some(sig) = &pass {
-            self.pass_describe(sig, &bound.iter().map(|b| (b.slot, b.key)).collect::<Vec<_>>());
+            self.pass_describe(sig, &bound.iter().map(|b| (b.slot, b.key, decode::read_fetch_constant(dev, b.slot).exp_adjust)).collect::<Vec<_>>());
         }
 
         lap.lap(4);
         // Target and state.
-        let (ckey, dkey) = self.target_keys(st)?;
+        let (mut ckey, mut dkey) = self.target_keys(st)?;
+        let (fx, fy) = self.redirect_to_alias(st, &mut ckey, &mut dkey);
         let depth_fmt = dkey.map(|d| self.images[&d].format);
         let sh = Shadows::read(dev);
         let key = PipeKey {
@@ -2214,7 +2286,9 @@ impl Gpu {
         lap.lap(5);
         self.begin_target(ckey, dkey)?;
         lap.lap(6);
-        let area = self.r.active.unwrap().area;
+        let target = self.r.active.unwrap().area;
+        // In the pixels of the surface the guest bound.
+        let area = (target.0 / fx, target.1 / fy);
 
         // Descriptor set.
         let layouts = [self.r.set_layout];
@@ -2281,7 +2355,9 @@ impl Gpu {
         // D3D's pixel centre is at the integer corner (`PA_SU_VTX_CNTL.PIX_CENTER` = D3D zero: Xenia adds half a pixel
         // to vertices then); the animation pre-compensates its quads by -0.5 px, so the hardware's +0.5 px is applied.
         let half = if std::env::var_os("WN_NO_HALF_PIXEL").is_some() { 0.0 } else { 0.5 };
-        let viewport = vk::Viewport { x: vx + half, y: vy + half, width: vw, height: vh, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };
+        let (sx, sy) = (fx as f32, fy as f32);
+        let sc = (sc.0 * fx, sc.1 * fy, sc.2 * fx, sc.3 * fy);
+        let viewport = vk::Viewport { x: (vx + half) * sx, y: (vy + half) * sy, width: vw * sx, height: vh * sy, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: sc.0 as i32, y: sc.1 as i32 }, extent: vk::Extent2D { width: sc.2 - sc.0, height: sc.3 - sc.1 } };
         lap.lap(8);
         // SAFETY: recording inside the rendering instance, everything bound is alive until the fence.

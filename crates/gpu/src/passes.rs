@@ -94,8 +94,20 @@ impl Gpu {
         }
     }
 
+    /// The log line of a colour Resolve: the surface asked for and the one its content is taken from.
+    pub(crate) fn pass_resolve_source(&self, asked: u32, from: u32, scale: (u32, u32)) {
+        let desc = |k: u32| {
+            if k >= 0xFFFF_0000 {
+                return format!("{k:#x}");
+            }
+            let h = crate::decode::read_surface_header(k);
+            format!("{k:#x} {}x{} surface_info {:#x} color_info {:#x} (base {:#x} format {} x{})", h.width, h.height, h.surface_info, h.color_info, h.color_info & 0xFFF, h.colour_format(), h.samples())
+        };
+        eprintln!("[pass] resolve asks {}; from {} scale {scale:?}", desc(asked), desc(from));
+    }
+
     /// The log line of the run that starts with this draw.
-    pub(crate) fn pass_describe(&self, sig: &PassSig, textures: &[(u32, u32)]) {
+    pub(crate) fn pass_describe(&self, sig: &PassSig, textures: &[(u32, u32, i32)]) {
         let idx = |a: u32| self.shaders.get(&a).map_or(-1, |s| i64::from(s.index));
         let desc = |k: u32| self.images.get(&k).map_or_else(|| format!("{k:#x}?"), |i| format!("{k:#x} {}x{} {:?} x{}{}{}", i.width, i.height, i.format, i.samples, if i.resolved { " resolved" } else { "" }, if i.resolve_exp != 0 { format!(" exp {}", i.resolve_exp) } else { String::new() }));
         let sh = Shadows { blend_control0: sig.blend, depth_control: sig.depth_control, stencil_ref_mask: sig.stencil_ref_mask, ..Default::default() };
@@ -116,9 +128,9 @@ impl Gpu {
             sh.stencil(),
             sh.stencil_masks()[0],
         );
-        for &(slot, k) in textures {
+        for &(slot, k, exp_adjust) in textures {
             let base = if k < 0xFD00_0000 && k != 0 { crate::decode::read_texture_header(k).base } else { 0 };
-            eprintln!("[pass]     slot {slot}: {} base {base:#x}", desc(k));
+            eprintln!("[pass]     slot {slot}: {} base {base:#x} exp_adjust {exp_adjust}", desc(k));
         }
     }
 
