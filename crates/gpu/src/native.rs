@@ -875,10 +875,13 @@ pub fn run_command_buffers(_c: &mut PPCContext, a: &[u64; 8]) {
     }
 }
 
+/// How long a submit waits for the job that runs its parent.
+const RUN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The game's job submit (`SubmitJob(frame, index)`, run before its body): the main thread submits a job's parent buffer
-/// before the job has run its children into it, and the console's GPU waits for them in the ring. Nothing waits in the
-/// ring here, and the submit itself cannot wait (the game calls it holding the job's lock, which the job's run takes),
-/// so the wait is here, before the lock. Returns false: the game's body runs.
+/// before the job has run its children into it, and the console's GPU waits for them in the ring. The submit itself
+/// cannot wait on this path (the game calls it holding the job's lock, which the job's run takes), so the wait is
+/// here, before the lock. Returns false: the game's body runs.
 pub fn wait_job_run(c: &mut PPCContext) -> bool {
     let (frame_obj, index) = (u(c.r[3]), u(c.r[4]));
     let jobs = mem::r32(frame_obj + 240);
@@ -888,7 +891,7 @@ pub fn wait_job_run(c: &mut PPCContext) -> bool {
     }
     let parent = mem::r32(job + 8);
     let t0 = std::time::Instant::now();
-    let arrived = crate::cmdbuf::wait_fresh(&RECORDER, &RUN_ARRIVED, parent, std::time::Duration::from_millis(500));
+    let arrived = crate::cmdbuf::wait_fresh(&RECORDER, &RUN_ARRIVED, parent, RUN_WAIT);
     record_time("job wait", t0);
     if !arrived {
         CB_WAIT_LATE.fetch_add(1, Ordering::Relaxed);
@@ -900,10 +903,17 @@ pub fn wait_job_run(c: &mut PPCContext) -> bool {
 }
 
 /// `SubmitCommandBuffer(dev, parent, flags, ...)` (the XDK's `RunCommandBuffer` on the main device): the parent's
-/// children execute now, on the calling thread, in the order of the main thread's own calls.
+/// children execute now, on the calling thread, in the order of the main thread's own calls. A parent not run yet is
+/// waited for: the game also submits its jobs' parents without `SubmitJob` (Far Cry 3's deferred lighting, submitted
+/// ahead of the jobs that build its tile lists).
 pub fn submit_command_buffer(c: &mut PPCContext, a: &[u64; 8]) {
     let parent = u(a[1]);
-    let list = RECORDER.lock().unwrap().submit(parent);
+    let t0 = std::time::Instant::now();
+    let (list, ran) = crate::cmdbuf::submit_when_run(&RECORDER, &RUN_ARRIVED, parent, RUN_WAIT);
+    record_time("run wait", t0);
+    if !ran {
+        CB_WAIT_LATE.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(list) = list else {
         CB_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
         {

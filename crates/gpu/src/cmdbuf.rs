@@ -7,8 +7,8 @@
 //! thread submits the parents to the main device in order (`SubmitCommandBuffer(dev, parent, ...)`), which is where
 //! the work executes: in the order of the main thread's own calls, not of the jobs' completion. The main thread
 //! usually submits a parent before its job has run its children into it (the console's GPU waits for the job in
-//! the ring), so the game's submit waits for the parent's run first ([`wait_fresh`]); it cannot wait inside the
-//! submit, which the game calls holding the job's lock, the one the job's run needs.
+//! the ring), so a submit waits for the parent's run ([`submit_when_run`]). Where the game holds the job's lock
+//! around the submit, the lock the job's run needs, the wait is made before the lock is taken ([`wait_fresh`]).
 //! Each context keeps its own full state (Begin is called with no inherited or persistent state tags, so the
 //! buffer re-emits everything on its first draw). The operations carry a snapshot of that state, so a replay never
 //! reads the context or the main device as they are by then.
@@ -186,6 +186,13 @@ pub fn wait_fresh<E>(rec: &Mutex<Recorder<E>>, arrived: &Condvar, parent: u32, t
     true
 }
 
+/// [`Recorder::submit`] once the parent has been run: nothing waits in a ring here, so the thread that submits
+/// does, up to `timeout`. The flag is false when the run did not arrive in time (nothing is executed then).
+pub fn submit_when_run<E>(rec: &Mutex<Recorder<E>>, arrived: &Condvar, parent: u32, timeout: Duration) -> (Option<Vec<Arc<Buffer<E>>>>, bool) {
+    let ran = wait_fresh(rec, arrived, parent, timeout);
+    (rec.lock().unwrap().submit(parent), ran)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +259,29 @@ mod tests {
         assert_eq!(got[0].ops, [7]);
         // Nobody runs this parent: the wait gives up.
         assert!(!wait_fresh(&shared.0, &shared.1, 0x91, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_submit_ahead_of_its_run_executes_it() {
+        let rec = Arc::new((Mutex::new(Recorder::<u32>::default()), Condvar::new()));
+        let job = {
+            let rec = rec.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let mut r = rec.0.lock().unwrap();
+                r.begin(1, 0xA);
+                r.push(1, 7);
+                r.end(1);
+                r.run(0x90, &[0xA]);
+                rec.1.notify_all();
+            })
+        };
+        let (list, ran) = submit_when_run(&rec.0, &rec.1, 0x90, Duration::from_secs(5));
+        job.join().unwrap();
+        assert!(ran);
+        assert_eq!(list.unwrap()[0].ops, [7]);
+        let (list, ran) = submit_when_run(&rec.0, &rec.1, 0x90, Duration::from_millis(20));
+        assert!(!ran && list.is_none(), "one run, one execution");
     }
 
     #[test]
