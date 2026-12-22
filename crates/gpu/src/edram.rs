@@ -36,6 +36,11 @@ impl View {
         matches!(self.format, 3 | 12)
     }
 
+    /// 2_10_10_10 unsigned normalised: over 7e3 content it reads the bits of the floats.
+    pub fn unorm_10(&self) -> bool {
+        matches!(self.format, 2 | 10)
+    }
+
     /// 64 bits per sample.
     fn wide(&self) -> bool {
         matches!(self.format, 5 | 7 | 15)

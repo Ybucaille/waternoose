@@ -95,7 +95,7 @@ impl Gpu {
     }
 
     /// The log line of a colour Resolve: the surface asked for and the one its content is taken from.
-    pub(crate) fn pass_resolve_source(&self, asked: u32, from: u32, scale: (u32, u32)) {
+    pub(crate) fn pass_resolve_source(&self, asked: u32, from: u32, scale: (u32, u32), float_bits: bool) {
         let desc = |k: u32| {
             if k >= 0xFFFF_0000 {
                 return format!("{k:#x}");
@@ -103,7 +103,7 @@ impl Gpu {
             let h = crate::decode::read_surface_header(k);
             format!("{k:#x} {}x{} surface_info {:#x} color_info {:#x} (base {:#x} format {} x{})", h.width, h.height, h.surface_info, h.color_info, h.color_info & 0xFFF, h.colour_format(), h.samples())
         };
-        eprintln!("[pass] resolve asks {}; from {} scale {scale:?}", desc(asked), desc(from));
+        eprintln!("[pass] resolve asks {}; from {} scale {scale:?} float bits {float_bits}", desc(asked), desc(from));
     }
 
     /// The log line of the run that starts with this draw.
@@ -130,7 +130,8 @@ impl Gpu {
         );
         for &(slot, k, exp_adjust) in textures {
             let base = if k < 0xFD00_0000 && k != 0 { crate::decode::read_texture_header(k).base } else { 0 };
-            eprintln!("[pass]     slot {slot}: {} base {base:#x} exp_adjust {exp_adjust}", desc(k));
+            let bits = if self.images.get(&k).is_some_and(|i| i.float_bits) { " as 7e3 bits" } else { "" };
+            eprintln!("[pass]     slot {slot}: {} base {base:#x} exp_adjust {exp_adjust}{bits}", desc(k));
         }
     }
 

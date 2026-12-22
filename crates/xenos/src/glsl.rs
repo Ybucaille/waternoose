@@ -34,6 +34,8 @@ pub const BOOL_LOOP_BINDING: u32 = 2;
 /// (after the view's swizzle; 0 unsigned = unchanged, 2 biased = `2x - 1`, 3 PWL gamma to linear; 1, signed, is done
 /// by the view's SNORM format), bits 8-13 the signed exponent adjust (the result is scaled by `2^n`).
 pub const TEXTURE_WORDS_BASE: u32 = 40;
+/// Sampling-word flag: the texel is the 7e3 encoding (2_10_10_10_FLOAT) of the float sampled, read as unorm.
+pub const TEXTURE_FLOAT_BITS: u32 = 1 << 14;
 /// Binding of the read-only storage buffer (`uint[]`, the draw's upload ring) that indexed vertex fetches read.
 pub const VERTEX_DATA_BINDING: u32 = 3;
 /// `uvec4` of `bl[]` holding the screen-space transform of a vertex shader, as float bits: xy the scale minus one, zw
@@ -195,10 +197,10 @@ fn float_lit(v: f32) -> String {
 
 /// Helper functions of the generated source; each is emitted only when used.
 /// A helper may only use the ones before it.
-const HELPERS: &[(&str, &str)] = &[
+pub(crate) const HELPERS: &[(&str, &str)] = &[
     // Texture fetch constant sampling word (see `TEXTURE_WORDS_BASE`): the Xenos PWL gamma curve (four linear
     // segments with breakpoints 64, 96 and 192 of 255, slopes 1/4, 1/2, 1, 2; not sRGB), bias and exponent.
-    ("texfix", "float texpwl(float g) {\n    if (g < 0.25) return g * 0.25;\n    if (g < 0.375) return g * 0.5 - 0.0625;\n    if (g < 0.75) return g - 0.25;\n    return g * 2.0 - 1.0;\n}\nfloat texfix1(float v, uint m) {\n    if (m == 2u) return v * 2.0 - 1.0;\n    if (m == 3u) return texpwl(v);\n    return v;\n}\nvec4 texfix(vec4 v, uint w) {\n    if (w == 0u) return v;\n    v = vec4(texfix1(v.x, w & 3u), texfix1(v.y, (w >> 2) & 3u), texfix1(v.z, (w >> 4) & 3u), texfix1(v.w, (w >> 6) & 3u));\n    int e = (int((w >> 8) & 63u) << 26) >> 26;\n    return e != 0 ? v * exp2(float(e)) : v;\n}"),
+    ("texfix", "float texpwl(float g) {\n    if (g < 0.25) return g * 0.25;\n    if (g < 0.375) return g * 0.5 - 0.0625;\n    if (g < 0.75) return g - 0.25;\n    return g * 2.0 - 1.0;\n}\nfloat texfix1(float v, uint m) {\n    if (m == 2u) return v * 2.0 - 1.0;\n    if (m == 3u) return texpwl(v);\n    return v;\n}\nfloat to7e3(float x) {\n    x = x > 0.0 ? min(x, 31.875) : 0.0;\n    if (x < 0.25) return floor(x * 512.0 + 0.5) / 1023.0;\n    return float(((floatBitsToUint(x) + 0x8000u) >> 16) - 15872u) / 1023.0;\n}\nvec4 texfix(vec4 v, uint w) {\n    if (w == 0u) return v;\n    if ((w & 0x4000u) != 0u) v = vec4(to7e3(v.x), to7e3(v.y), to7e3(v.z), floor(clamp(v.w, 0.0, 1.0) * 3.0 + 0.5) / 3.0);\n    v = vec4(texfix1(v.x, w & 3u), texfix1(v.y, (w >> 2) & 3u), texfix1(v.z, (w >> 4) & 3u), texfix1(v.w, (w >> 6) & 3u));\n    int e = (int((w >> 8) & 63u) << 26) >> 26;\n    return e != 0 ? v * exp2(float(e)) : v;\n}"),
     // Shader Model 3 multiply: 0 * x is 0 even when x is infinite or NaN.
     ("lmul1", "float lmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }"),
     ("lmul4", "vec4 lmul4(vec4 a, vec4 b) { return vec4(lmul1(a.x, b.x), lmul1(a.y, b.y), lmul1(a.z, b.z), lmul1(a.w, b.w)); }"),

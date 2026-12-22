@@ -36,6 +36,9 @@ pub struct GpuImage {
     /// Exponent bias of the `Resolve` that wrote it (`D3DRESOLVE_EXPONENTBIAS`). The pixels are held unscaled: the
     /// bias is added to the fetch constant's exponent adjust when the image is sampled.
     pub resolve_exp: i32,
+    /// Resolved through a 2_10_10_10 view of 7e3 content: the guest's texels are the bits of the floats held here,
+    /// encoded when the image is sampled.
+    pub float_bits: bool,
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
@@ -380,7 +383,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(err)?;
-            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, resolve_exp: 0, memory, width: w, height: h, levels: levels.max(1), depth: d, format, kind, samples, bytes: req.size, used: 0 }
+            GpuImage { image, view, views: Default::default(), layout: vk::ImageLayout::UNDEFINED, resolved: false, resolve_exp: 0, float_bits: false, memory, width: w, height: h, levels: levels.max(1), depth: d, format, kind, samples, bytes: req.size, used: 0 }
         };
         let mut img = img;
         img.used = tick;

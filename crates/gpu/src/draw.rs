@@ -1037,10 +1037,12 @@ impl Gpu {
         // (its HDR scene through a 4x surface of half the size, to downsample it, and through a 2_10_10_10 one, to
         // keep the bits of its 7e3 floats). What they hold is what was last drawn at their EDRAM base and pitch.
         let mut scale = (1, 1);
+        let mut float_bits = false;
         if from < 0xFFFF_0000 && self.r.drawn.get(&from) != Some(&crate::native::frame()) {
             let want = View::of(&decode::read_surface_header(from));
             if let Some((w, f)) = self.edram_source(from, want) {
                 scale = f;
+                float_bits = want.unorm_10() && w.view.float_10();
                 from = w.key;
             } else {
                 // last resort: a surface of the same size
@@ -1053,7 +1055,7 @@ impl Gpu {
             }
         }
         if crate::passes::active() {
-            self.pass_resolve_source(c.k[idx], from, scale);
+            self.pass_resolve_source(c.k[idx], from, scale, float_bits);
         }
         let src_float = matches!(self.images[&from].format, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
         if src_float && crate::res::float_texture_format(decode::read_texture_header(dest).format).is_some() {
@@ -1066,6 +1068,7 @@ impl Gpu {
         }
         if let Some(i) = self.images.get_mut(&dest) {
             i.resolve_exp = resolve_exponent(flags);
+            i.float_bits = float_bits;
         }
         self.write_back(from, dest, src, at, resolve_exponent(flags))
     }
@@ -1393,6 +1396,7 @@ impl Gpu {
         let img = self.images.get_mut(&dest).unwrap();
         img.resolved = true;
         img.resolve_exp = 0;
+        img.float_bits = false;
         if let Some(e) = self.r.depth_resolved.get_mut(&dest) {
             e.1 = false;
         }
@@ -1573,7 +1577,10 @@ impl Gpu {
     fn sampling_word(&mut self, key: u32, fc: &TextureFetch, swizzled: bool) -> (bool, u32) {
         let img = &self.images[&key];
         let bias = if img.resolved { img.resolve_exp } else { 0 };
-        let exp = ((fc.exp_adjust + bias).clamp(-32, 31) as u32 & 63) << 8;
+        let mut exp = ((fc.exp_adjust + bias).clamp(-32, 31) as u32 & 63) << 8;
+        if img.resolved && img.float_bits {
+            exp |= xenos::glsl::TEXTURE_FLOAT_BITS;
+        }
         let fmt = img.format;
         let fixed_point = !matches!(fmt, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
         if !swizzled || !fixed_point {

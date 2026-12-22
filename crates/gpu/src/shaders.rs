@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// Version of the runtime shader translation; the on-disk cache (`<shader dir>/rt-v<N>/`) is keyed by microcode
 /// hash only, so bump this whenever `xenos` translates differently to drop stale SPIR-V.
-pub const RT_CACHE_VERSION: u32 = 9;
+pub const RT_CACHE_VERSION: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
