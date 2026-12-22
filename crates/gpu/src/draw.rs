@@ -161,6 +161,8 @@ struct PipeKey {
     /// Stencil functions and ops of both faces (`Shadows::stencil`); references and masks are dynamic.
     stencil: Option<[(u32, u32, u32, u32); 2]>,
     cull: (bool, bool, bool),
+    /// Polygon offset on (`Shadows::depth_bias`); the values are dynamic.
+    depth_bias: bool,
     samples: u32,
 }
 
@@ -204,6 +206,8 @@ pub struct Renderer {
     pipelines: HashMap<PipeKey, vk::Pipeline>,
     /// `VK_EXT_vertex_input_dynamic_state`: vertex layouts are set per draw and left out of the pipeline key.
     vid: Option<ash::ext::vertex_input_dynamic_state::Device>,
+    /// `VK_EXT_depth_bias_control`, to give the constant depth bias in depth units.
+    float_bias: Option<ash::ext::depth_bias_control::Device>,
     /// Keyed by (mag, min, three address modes, mip filter, top LOD, bottom LOD).
     samplers: HashMap<(u32, u32, u32, u32, u32, u32, u32, u32), vk::Sampler>,
     default_sampler: vk::Sampler,
@@ -286,7 +290,7 @@ impl Renderer {
         self.slots[self.cur].pending = true;
     }
 
-    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)], dyn_vi: bool) -> Result<Renderer, String> {
+    pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)], dyn_vi: bool, float_bias: bool) -> Result<Renderer, String> {
         // SAFETY: valid device; every object is kept for the life of the process.
         unsafe {
             let new_ring = || -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
@@ -359,6 +363,7 @@ impl Renderer {
                 pool,
                 pipelines: HashMap::new(),
                 vid: dyn_vi.then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, device)),
+                float_bias: float_bias.then(|| ash::ext::depth_bias_control::Device::new(instance, device)),
                 samplers: HashMap::new(),
                 default_sampler,
                 cpu_hash: HashMap::new(),
@@ -1702,6 +1707,7 @@ impl Gpu {
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(cull)
             .front_face(if ccw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
+            .depth_bias_enable(key.depth_bias)
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
         let mut ds = vk::PipelineDepthStencilStateCreateInfo::default();
@@ -1741,6 +1747,9 @@ impl Gpu {
         let mut dyns = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK];
         if dynamic_vi {
             dyns.push(vk::DynamicState::VERTEX_INPUT_EXT);
+        }
+        if key.depth_bias {
+            dyns.push(vk::DynamicState::DEPTH_BIAS);
         }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
         let cfmt: Vec<vk::Format> = key.colours.iter().map(|&(f, _)| vk::Format::from_raw(f)).collect();
@@ -2287,6 +2296,7 @@ impl Gpu {
             depth: dkey.map(|_| (sh.z_enable(), sh.z_write(), sh.z_func())),
             stencil: dkey.and(sh.stencil()),
             cull: sh.cull(),
+            depth_bias: dkey.is_some() && sh.z_enable() && sh.depth_bias().is_some(),
             samples: self.images[if ckey.n > 0 { &ckey.k[0] } else { dkey.as_ref().ok_or("no attachments")? }].samples,
         };
         let pipe = self.pipeline(&key, depth_fmt)?;
@@ -2378,6 +2388,18 @@ impl Gpu {
             }
             d.cmd_set_viewport(self.cmd, 0, &[viewport]);
             d.cmd_set_scissor(self.cmd, 0, &[scissor]);
+            if let (true, Some((constant, slope))) = (key.depth_bias, sh.depth_bias()) {
+                // The slope is per guest pixel; a surface drawn with more host pixels has flatter slopes per pixel.
+                let slope = slope * fx.max(fy) as f32;
+                if let Some(ext) = &self.r.float_bias {
+                    let mut rep = vk::DepthBiasRepresentationInfoEXT::default().depth_bias_representation(vk::DepthBiasRepresentationEXT::FLOAT);
+                    let info = vk::DepthBiasInfoEXT::default().depth_bias_constant_factor(constant).depth_bias_slope_factor(slope).push_next(&mut rep);
+                    (ext.fp().cmd_set_depth_bias2_ext)(self.cmd, &info);
+                } else {
+                    // One core unit of a float depth buffer is 2^-24 for depths in [0.5, 1).
+                    d.cmd_set_depth_bias(self.cmd, constant * (1 << 24) as f32, 0.0, slope);
+                }
+            }
             if key.stencil.is_some() {
                 for (face, (r, m, w)) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().zip(sh.stencil_masks()) {
                     d.cmd_set_stencil_reference(self.cmd, face, r);

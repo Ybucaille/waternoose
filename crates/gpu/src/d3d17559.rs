@@ -64,6 +64,10 @@ pub const LAYOUT: Layout = Layout {
     rb_colorcontrol: 0x293C,
     pa_su_sc_mode_cntl: 0x2948,
     pa_cl_vte_cntl: 0x294C,
+    // Far Cry 3: `SetRenderState_SlopeScaleDepthBias` 0x8365F8F8 stores 16 x the value at 0x2A50 / 0x2A58,
+    // `SetRenderState_DepthBias` 0x8365F9C0 the value itself at 0x2A54 / 0x2A5C; both set the enable bits
+    // 11 and 12 of `pa_su_sc_mode_cntl` when non zero.
+    pa_su_poly_offset: Some(0x2A50),
     viewport_args: 0x32E0,
     viewport_args_int: false,
     viewport_rect: 0x32FC,

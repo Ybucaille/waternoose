@@ -105,6 +105,8 @@ pub struct Layout {
     pub rb_colorcontrol: u32,
     pub pa_su_sc_mode_cntl: u32,
     pub pa_cl_vte_cntl: u32,
+    /// `PA_SU_POLY_OFFSET_FRONT_SCALE` (0x2380), then front offset, back scale, back offset: four floats.
+    pub pa_su_poly_offset: Option<u32>,
     /// `SetViewport` arguments as stored (logs only): x, y, width, height, minz, maxz.
     pub viewport_args: u32,
     /// The first four are ints (else floats).

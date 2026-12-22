@@ -52,6 +52,7 @@ pub const LAYOUT: Layout = Layout {
     rb_colorcontrol: 0x2D7C,     // SetRenderState_AlphaFunc: 8202E3FC stw r10, 11644
     pa_su_sc_mode_cntl: 0x2D88,  // block 0x2200 at dev + 11636 (8203CFC8), getter 8202DEB0 lwz r11, 11656
     pa_cl_vte_cntl: 0x2D8C,      // 8202F1A4 stw r11, 11660
+    pa_su_poly_offset: Some(0x2E90), // state flush: 8203CE80 addi r6, r31, 11920, 8203CE84 li r5, 9088 (0x2380)
     viewport_args: 0x3208,       // SetViewport: 820302A4..820302CC
     viewport_args_int: true,     // stw for x, y, w, h; stfs for minz, maxz
     viewport_rect: 0x3220,       // 82030108..82030118 (left, top, right, bottom)

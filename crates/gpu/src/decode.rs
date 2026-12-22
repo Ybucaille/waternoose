@@ -264,6 +264,8 @@ pub struct Shadows {
     pub color_control: u32,
     pub su_sc_mode: u32,
     pub vte_cntl: u32,
+    /// Front scale, front offset, back scale, back offset (zero when the layout does not have them).
+    pub poly_offset: [f32; 4],
     pub color_mask: u32,
     /// `XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET` as floats.
     pub vport: [f32; 6],
@@ -291,6 +293,7 @@ impl Shadows {
             color_control: r(l.rb_colorcontrol),
             su_sc_mode: r(l.pa_su_sc_mode_cntl),
             vte_cntl: r(l.pa_cl_vte_cntl),
+            poly_offset: l.pa_su_poly_offset.map_or([0.0; 4], |o| std::array::from_fn(|i| f(o + 4 * i as u32))),
             color_mask: r(l.rb_color_mask),
             vport: std::array::from_fn(|i| f(l.vport + 4 * i as u32)),
             scissor_tl: r(l.window_scissor_tl),
@@ -356,6 +359,20 @@ impl Shadows {
     /// Cull flags `(front, back)` and winding (`true` = clockwise front faces).
     pub fn cull(&self) -> (bool, bool, bool) {
         (self.su_sc_mode & 1 != 0, self.su_sc_mode & 2 != 0, self.su_sc_mode & 4 != 0)
+    }
+    /// Polygon offset as `(constant, slope)`: an absolute window depth, and a factor of the depth slope per guest
+    /// pixel (the register counts in 1/16 pixel, D3D writes 16 times its `SLOPESCALEDEPTHBIAS`). `None` when
+    /// disabled or zero. Vulkan has one bias for both faces: the front one, unless it is culled or disabled.
+    pub fn depth_bias(&self) -> Option<(f32, f32)> {
+        let front = self.su_sc_mode & (1 << 11) != 0 && self.su_sc_mode & 1 == 0;
+        let back = self.su_sc_mode & (1 << 12) != 0 && self.su_sc_mode & 2 == 0;
+        let [front_scale, front_offset, back_scale, back_offset] = self.poly_offset;
+        let (scale, offset) = match (front, back) {
+            (true, _) => (front_scale, front_offset),
+            (false, true) => (back_scale, back_offset),
+            _ => return None,
+        };
+        (scale != 0.0 || offset != 0.0).then_some((offset, scale / 16.0))
     }
     /// Blend factors and ops of `RB_BLENDCONTROL0`: `(src, op, dst, src_a, op_a, dst_a)` (hardware
     /// codes: factor 0 zero, 1 one, 4 src colour, 5 inv src colour, 6 src alpha, 7 inv src alpha...).
@@ -505,6 +522,17 @@ mod tests {
         // The same size as `CreateRenderTarget` of XDK 2135 packs it.
         let e = SurfaceHeader::decode(SurfaceSize::Fetch, 0x0001_0500, 0, 0, 1279 | 719 << 13, 0);
         assert_eq!((e.width, e.height, e.samples(), e.pitch()), (1280, 720, 2, 1280));
+    }
+
+    #[test]
+    fn polygon_offset_follows_the_enabled_and_drawn_face() {
+        // As Far Cry 3 sets it: slope scale 2 stored as 32, constant offset as is, both faces enabled.
+        let s = Shadows { su_sc_mode: 3 << 11, poly_offset: [32.0, 0.001, 16.0, 0.002], ..Shadows::default() };
+        assert_eq!(s.depth_bias(), Some((0.001, 2.0)));
+        let front_culled = Shadows { su_sc_mode: 3 << 11 | 1, ..s.clone() };
+        assert_eq!(front_culled.depth_bias(), Some((0.002, 1.0)));
+        assert_eq!(Shadows { su_sc_mode: 0, ..s.clone() }.depth_bias(), None);
+        assert_eq!(Shadows { poly_offset: [0.0; 4], ..s }.depth_bias(), None);
     }
 
     #[test]

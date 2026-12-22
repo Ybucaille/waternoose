@@ -181,11 +181,28 @@ impl Gpu {
         if dyn_vi {
             dev_exts.push(ash::ext::vertex_input_dynamic_state::NAME.as_ptr());
         }
+        // The guest's constant depth offset is absolute, the depth buffer here is a float one whose core bias unit
+        // shrinks with the depth: the float representation takes the guest value as it is.
+        let mut fdb = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
+        // SAFETY: valid physical device and structures.
+        unsafe { instance.get_physical_device_features2(phys, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdb)) };
+        // SAFETY: valid physical device.
+        let float_bias = unsafe { instance.enumerate_device_extension_properties(phys) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ash::ext::depth_bias_control::NAME)))
+            && fdb.depth_bias_control == vk::TRUE
+            && fdb.float_representation == vk::TRUE;
+        if float_bias {
+            dev_exts.push(ash::ext::depth_bias_control::NAME.as_ptr());
+        }
+        let mut fdb = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default().depth_bias_control(true).float_representation(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let mut fvi = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(true);
         let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dev_exts).push_next(&mut f13);
         if dyn_vi {
             dci = dci.push_next(&mut fvi);
+        }
+        if float_bias {
+            dci = dci.push_next(&mut fdb);
         }
         // SAFETY: valid physical device and structures.
         let device = unsafe { instance.create_device(phys, &dci, None) }.map_err(vkerr)?;
@@ -236,7 +253,7 @@ impl Gpu {
         for d in &cfg.more_shader_dirs {
             shaders.extend(crate::shaders::load(&device, d)?);
         }
-        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds, dyn_vi)?;
+        let r = crate::draw::Renderer::new(&instance, phys, &device, &slot_cmds, dyn_vi, float_bias)?;
         let mut g = Gpu {
             r,
             garbage: Vec::new(),
