@@ -177,6 +177,11 @@ fn stencil_op(v: u32) -> vk::StencilOp {
     }
 }
 
+/// Triangle-list indices of `count` groups of four vertices, `pattern` giving the corners of each group.
+fn list_indices(count: u32, pattern: [u32; 6]) -> impl Iterator<Item = u32> {
+    (0..count).flat_map(move |q| pattern.map(|v| q * 4 + v))
+}
+
 pub struct Renderer {
     pub(crate) recording: bool,
     /// Submission slots (command buffer, fence, upload ring, descriptor pool): the one being recorded is `cur`, its
@@ -1972,31 +1977,17 @@ impl Gpu {
                 d[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
             }
             (Some(off), idx.len() as u32, -(min_index as i32))
-        } else if rect {
-            let rects = vcount / 4;
-            let off = self.ring_alloc(rects as usize * 12, 4)?;
-            let d = self.ring_slice(off, rects as usize * 12);
-            for q in 0..rects as u16 {
-                // Corners 0 (top left), 1 (top right), 2 (bottom left), 3 (opposite 0): two triangles.
-                for (k, v) in [0u16, 1, 2, 1, 3, 2].iter().enumerate() {
-                    let x = (q * 4 + v).to_le_bytes();
-                    let o = (q as usize * 6 + k) * 2;
-                    d[o..o + 2].copy_from_slice(&x);
-                }
+        } else if rect || quad {
+            // Corners 0 (top left), 1 (top right), 2 (bottom left), 3 (opposite 0) of a rectangle, or the four of a
+            // quad in order: two triangles each.
+            let pattern = if rect { [0, 1, 2, 1, 3, 2] } else { [0, 1, 2, 0, 2, 3] };
+            let count = vcount / 4 * 6;
+            let off = self.ring_alloc(count as usize * 4, 4)?;
+            let d = self.ring_slice(off, count as usize * 4);
+            for (o, i) in d.as_chunks_mut::<4>().0.iter_mut().zip(list_indices(vcount / 4, pattern)) {
+                *o = i.to_le_bytes();
             }
-            (Some(off), rects * 6, 0)
-        } else if quad {
-            let quads = vcount / 4;
-            let off = self.ring_alloc(quads as usize * 12, 4)?;
-            let d = self.ring_slice(off, quads as usize * 12);
-            for q in 0..quads as u16 {
-                for (k, v) in [0u16, 1, 2, 0, 2, 3].iter().enumerate() {
-                    let x = (q * 4 + v).to_le_bytes();
-                    let o = (q as usize * 6 + k) * 2;
-                    d[o..o + 2].copy_from_slice(&x);
-                }
-            }
-            (Some(off), quads * 6, 0)
+            (Some(off), count, 0)
         } else {
             (None, 0, 0)
         };
@@ -2308,7 +2299,9 @@ impl Gpu {
                 p.draws += 1;
             }
             if let Some(io) = idx_off {
-                d.cmd_bind_index_buffer(self.cmd, self.r.ring, io as u64, vk::IndexType::UINT16);
+                // The guest's indices are 16-bit; the lists built here are not, a draw can exceed 65536 vertices.
+                let ty = if indices.is_some() { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
+                d.cmd_bind_index_buffer(self.cmd, self.r.ring, io as u64, ty);
                 d.cmd_draw_indexed(self.cmd, idx_count, 1, 0, vertex_offset, 0);
             } else {
                 d.cmd_draw(self.cmd, vcount, 1, 0, 0);
@@ -2344,6 +2337,11 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quad_lists_go_past_65536_vertices() {
+        assert_eq!(list_indices(20_000, [0, 1, 2, 0, 2, 3]).last(), Some(79_999));
+    }
 
     #[test]
     fn resolve_exponent_bias() {
