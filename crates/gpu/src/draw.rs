@@ -6,13 +6,15 @@
 use crate::edram::{Edram, View, Writer};
 use crate::bind::State;
 use crate::layout;
+use crate::shaders::VertexAttr;
 use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
 use crate::res::Kind;
 use crate::swap::{self, swap_copy};
 use crate::tiling;
+use crate::geom::{self, GeomCache};
 use crate::vk::Gpu;
 use ash::vk;
-use runtime::mem;
+use runtime::{mem, watch};
 use std::collections::HashMap;
 
 /// Image keys that are not guest objects.
@@ -189,6 +191,29 @@ macro_rules! env_flag {
     }};
 }
 
+/// Largest index count a draw is believed to have.
+const MAX_INDICES: u32 = 0x10_0000;
+
+/// The declaration element that feeds attribute `va`, the `i`th of its shader.
+fn element_of<'a>(va: &VertexAttr, i: usize, elements: &'a [VertexElement]) -> Option<&'a VertexElement> {
+    // A usage the declaration lacks is patched by D3D (`0x9803F8B0`, unmatched path) into an unsigned
+    // normalised 8_8_8_8 fetch at offset 0 of stream 0, with stream 0's stride: the first four bytes of
+    // each vertex (the floor quad's "normal" is the low bytes of its X coordinate).
+    static UNMATCHED: VertexElement = VertexElement { stream: 0, offset: 0, ty: 6, method: 0, usage: 0, usage_index: 0 };
+    let found = va.usage.and_then(|u| elements.iter().find(|e| u32::from(e.usage) == u && e.usage_index == 0));
+    match (found, va.usage) {
+        (Some(e), _) => Some(e),
+        (None, Some(_)) => Some(&UNMATCHED),
+        // No usage (a fetch constant the guest wrote itself): the instruction's own stream (fetch constant
+        // 95 - stream) and dword offset pick the element; the declaration order is the last resort.
+        (None, None) => elements
+            .iter()
+            .find(|e| u32::from(e.stream) == 95u32.wrapping_sub(va.fetch_constant) && u32::from(e.offset) == 4 * va.offset)
+            .or_else(|| elements.get(i))
+            .or_else(|| elements.first()),
+    }
+}
+
 /// Triangle-list indices of `count` groups of four vertices, `pattern` giving the corners of each group.
 fn list_indices(count: u32, pattern: [u32; 6]) -> impl Iterator<Item = u32> {
     (0..count).flat_map(move |q| pattern.map(|v| q * 4 + v))
@@ -209,6 +234,7 @@ pub struct Renderer {
     /// Copies of whole vertex streams in the ring for indexed fetches: (guest address, length) to (hash of the guest bytes,
     /// ring offset). Emptied when the ring restarts.
     indexed_streams: HashMap<(u32, usize), (u64, usize)>,
+    pub(crate) geom: GeomCache,
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
@@ -302,10 +328,10 @@ impl Renderer {
     pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)], dyn_vi: bool, float_bias: bool) -> Result<Renderer, String> {
         // SAFETY: valid device; every object is kept for the life of the process.
         unsafe {
-            let new_ring = || -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+            let new_buffer = |size: usize| -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
             let ring = device
                 .create_buffer(
-                    &vk::BufferCreateInfo::default().size(RING_SIZE as u64).usage(
+                    &vk::BufferCreateInfo::default().size(size as u64).usage(
                         vk::BufferUsageFlags::VERTEX_BUFFER
                             | vk::BufferUsageFlags::INDEX_BUFFER
                             | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -321,10 +347,10 @@ impl Renderer {
                 .ok_or("no host-visible memory")?;
             let mem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(vkerr)?;
             device.bind_buffer_memory(ring, mem, 0).map_err(vkerr)?;
-            let ring_ptr = device.map_memory(mem, 0, RING_SIZE as u64, vk::MemoryMapFlags::empty()).map_err(vkerr)?.cast::<u8>();
+            let ring_ptr = device.map_memory(mem, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(vkerr)?.cast::<u8>();
             Ok((ring, mem, ring_ptr))
             };
-            let (ring, mem, ring_ptr) = new_ring()?;
+            let (ring, mem, ring_ptr) = new_buffer(RING_SIZE)?;
 
             let mut b = vec![
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
@@ -351,7 +377,7 @@ impl Renderer {
             let pool = new_pool()?;
             let mut slots = vec![Slot { cmd: cmds[0].0, fence: cmds[0].1, ring, ring_ptr, pool, pending: false }];
             for &(cmd, fence) in &cmds[1..] {
-                let (ring, _, ring_ptr) = new_ring()?;
+                let (ring, _, ring_ptr) = new_buffer(RING_SIZE)?;
                 slots.push(Slot { cmd, fence, ring, ring_ptr, pool: new_pool()?, pending: false });
             }
             let default_sampler = device
@@ -366,6 +392,10 @@ impl Renderer {
                 _ring_mem: mem,
                 ring_ptr,
                 ring_off: 0,
+                geom: {
+                    let (buffer, memory, ptr) = new_buffer(geom::SIZE)?;
+                    GeomCache::new(buffer, memory, ptr)
+                },
                 indexed_streams: HashMap::new(),
                 set_layout,
                 pipe_layout,
@@ -653,6 +683,128 @@ impl Gpu {
             self.r.slots.iter_mut().for_each(|s| s.pending = false);
         }
         Ok(())
+    }
+
+    /// Room for a draw's geometry: in the cache when the draw is admitted to it (the caller has checked that it
+    /// fits), else in the ring.
+    fn data_alloc(&mut self, cached: bool, size: usize, align: usize) -> Result<usize, String> {
+        if cached {
+            self.r.geom.alloc(size, align).ok_or_else(|| "geometry cache full".into())
+        } else {
+            self.ring_alloc(size, align)
+        }
+    }
+
+    fn data_slice(&mut self, cached: bool, off: usize, len: usize) -> &mut [u8] {
+        if cached { self.r.geom.slice(off, len) } else { self.ring_slice(off, len) }
+    }
+
+    /// The index buffer object bound to the device. The device's own slot, not the `SetIndices` hook's copy: the
+    /// guest also binds index buffers by storing the slot directly, which the hook never sees.
+    fn index_buffer(st: &State, dev: u32) -> u32 {
+        match layout::current().index_buffer.map_or(0, |o| mem::r32(dev + o)) {
+            0 => st.indices,
+            o => o,
+        }
+    }
+
+    /// What identifies a draw's geometry in the cache, `None` when it cannot be cached.
+    fn geom_key(&self, st: &State, dev: u32, prim: u32, src: Source, attrs: &[VertexAttr], elements: &[VertexElement]) -> Option<geom::Key> {
+        let (ib, count, start) = match src {
+            Source::Streams { start, count } => (0, count, start),
+            Source::Indexed { start_index, base_vertex, count } => {
+                let obj = Self::index_buffer(st, dev);
+                if obj == 0 || count > MAX_INDICES {
+                    return None;
+                }
+                let a = decode::read_vertex_buffer(obj).address + 2 * start_index;
+                if a < mem::PHYS_VIEWS[0] || !mem::in_physical_views(a, 2 * count as usize) {
+                    return None;
+                }
+                (a, count, base_vertex as u32)
+            }
+            Source::UserData { .. } => return None,
+        };
+        if count == 0 {
+            return None;
+        }
+        let mut key = geom::Key { ib, count, start, prim, nstreams: 0, streams: [(0, 0, 0); geom::STREAMS] };
+        for (i, va) in attrs.iter().enumerate() {
+            let stream = u32::from(element_of(va, i, elements)?.stream);
+            if key.streams().iter().any(|s| s.0 == stream) {
+                continue;
+            }
+            let (base, stride, _) = self.stream_source(st, dev, src, stream, va.stride).ok()?;
+            if stride == 0 || base < mem::PHYS_VIEWS[0] || key.nstreams as usize == geom::STREAMS {
+                return None;
+            }
+            key.streams[key.nstreams as usize] = (stream, base, stride);
+            key.nstreams += 1;
+        }
+        Some(key)
+    }
+
+    /// (guest address, stride, bytes) of a stream that the shader indexes with a computed register: it is uploaded
+    /// whole, up to what the fetches can read.
+    fn indexed_stream(&self, st: &State, dev: u32, src: Source, stream: u32, instr_stride: Option<u32>) -> Result<(u32, u32, usize), String> {
+        let (base, stride, avail) = self.stream_source(st, dev, src, stream, instr_stride)?;
+        if stride == 0 {
+            return Err(format!("stream {stream} stride 0"));
+        }
+        let mut len = if avail == 0 { INDEXED_STREAM_CAP } else { avail as usize };
+        if len > INDEXED_STREAM_CAP {
+            crate::native::warn_once(&format!("indexed vertex stream {stream} is {len} bytes: only the first {INDEXED_STREAM_CAP} are readable"));
+            len = INDEXED_STREAM_CAP;
+        }
+        Ok((base, stride, len - len % stride as usize))
+    }
+
+    /// The streams of a draw's indexed fetches as (guest address, length) and offset into the geometry cache, `None`
+    /// unless all of them are there. Each is admitted like a draw, on its own: the draws that share an instance
+    /// stream share its copy, which otherwise is hashed at every draw and uploaded at every chunk.
+    fn cached_indexed_streams(&mut self, st: &State, dev: u32, src: Source, attrs: &[VertexAttr], elements: &[VertexElement]) -> Option<Vec<((u32, usize), usize)>> {
+        if matches!(src, Source::UserData { .. }) {
+            return None;
+        }
+        let mut streams = Vec::new();
+        for (i, va) in attrs.iter().enumerate().filter(|(_, va)| va.indexed.is_some()) {
+            let stream = u32::from(element_of(va, i, elements)?.stream);
+            let (base, _, len) = self.indexed_stream(st, dev, src, stream, va.stride).ok()?;
+            if base < mem::PHYS_VIEWS[0] || !mem::in_physical_views(base, len) {
+                return None;
+            }
+            if !streams.contains(&(base, len)) {
+                streams.push((base, len));
+            }
+        }
+        let mut out = Vec::with_capacity(streams.len());
+        let count = streams.len();
+        for (base, len) in streams {
+            // A key no draw has: no primitive type is `u32::MAX`.
+            let mut key = geom::Key { ib: 0, count: len as u32, start: 0, prim: u32::MAX, nstreams: 1, streams: [(0, 0, 0); geom::STREAMS] };
+            key.streams[0] = (0, base, 1);
+            let admit = match self.r.geom.lookup(&key) {
+                geom::Lookup::Hit(c) => {
+                    out.push(((base, len), c.streams[0] as usize));
+                    continue;
+                }
+                geom::Lookup::Miss { admit } => admit,
+            };
+            let epoch = watch::epoch();
+            let (mut list, mut seen) = (Vec::new(), Vec::new());
+            if geom::vertex_granules(&key, 0, len as u32, None, &mut list).is_none() || !watch::track(&list, &mut seen) {
+                continue;
+            }
+            let data = admit.then(|| self.r.geom.alloc(len, 16)).flatten().map(|off| {
+                swap_copy(self.r.geom.slice(off, len), guest_bytes(base, len), 2);
+                out.push(((base, len), off));
+                let mut offsets = [0; geom::STREAMS];
+                offsets[0] = off as u32;
+                geom::Cached { vcount: 0, vertex_offset: 0, indices: None, streams: offsets }
+            });
+            self.r.geom.insert(key, seen, epoch, data);
+        }
+        (out.len() == count).then_some(out)
     }
 
     fn ring_alloc(&mut self, size: usize, align: usize) -> Result<usize, String> {
@@ -1802,6 +1954,12 @@ impl Gpu {
         let mut lap = Lap::new();
         self.ensure_recording()?;
         self.flush_ring_if_high()?;
+        if self.r.geom.full() {
+            // Nothing recorded may still point into the buffer when it is filled again.
+            self.submit_chunk()?;
+            self.wait_all_submitted()?;
+            self.r.geom.clear();
+        }
         // `WN_DUMP_PASSES`: before anything goes into the ring, since the dump submits the commands.
         let pass = if crate::passes::active() {
             let (c, d) = self.target_keys(st)?;
@@ -1852,18 +2010,31 @@ impl Gpu {
         };
 
         lap.lap(0);
+        // Geometry that has not changed since an earlier draw is already in the cache (`geom`).
+        let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
+        let key = if self.r.geom.enabled && !quad && !rect && !has_indexed { self.geom_key(st, dev, prim, src, &vattrs, &elements) } else { None };
+        let mut hit = None;
+        // On a miss: (admitted, epoch before tracking, generations of the guest memory about to be read).
+        let mut record: Option<(bool, u64, Vec<(u16, u32)>)> = None;
+        match key.as_ref().map(|k| (k, self.r.geom.lookup(k))) {
+            Some((_, geom::Lookup::Hit(c))) => hit = Some(c),
+            Some((k, geom::Lookup::Miss { admit })) => {
+                let epoch = watch::epoch();
+                let mut seen = Vec::new();
+                // Track first, read afterwards: a write that comes in between then changes a generation.
+                let tracked = k.ib == 0 || watch::granules(mem::physical_address(k.ib), 2 * k.count).is_some_and(|r| watch::track(&r.collect::<Vec<_>>(), &mut seen));
+                record = tracked.then_some((admit, epoch, seen));
+            }
+            None => {}
+        }
         // Vertex range and indices.
         let mut first_min = 0u32;
         let (first_vertex, mut vcount, mut indices): (u32, u32, Option<Vec<u16>>) = match src {
+            _ if hit.is_some() => (0, hit.map_or(0, |c: geom::Cached| c.vcount), None),
             Source::Streams { start, count } => (start, count, None),
             Source::UserData { count, .. } => (0, count, None),
             Source::Indexed { start_index, base_vertex, count } => {
-                // The device's own slot, not the `SetIndices` hook's copy: the guest also binds index buffers by
-                // storing the slot directly, which the hook never sees.
-                let obj = match layout::current().index_buffer.map_or(0, |o| mem::r32(dev + o)) {
-                    0 => st.indices,
-                    o => o,
-                };
+                let obj = Self::index_buffer(st, dev);
                 if obj == 0 {
                     return Err("no index buffer".into());
                 }
@@ -1872,7 +2043,7 @@ impl Gpu {
                 // The command processor reads `count` indices from the address whatever the object's size field says
                 // (Far Cry 3 binds buffers whose header is shorter than the draws that use them), so only an unmapped
                 // range stops the draw.
-                if count > 0x10_0000 {
+                if count > MAX_INDICES {
                     return Err(format!("index count {count}"));
                 }
                 // Physical memory is mapped in every view, so it is read in place (a watched page faults and is
@@ -1894,7 +2065,6 @@ impl Gpu {
         // Draws index sparsely into big shared buffers: upload only the vertices the indices reach (renumbered)
         // rather than the whole min..max range, which cost hundreds of MB of ring per frame.
         // (not when a fetch indexes the stream with a computed register: the guest index must stay recoverable)
-        let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
         let mut gather: Option<Vec<u32>> = None;
         if let (Some(idx), Source::Indexed { base_vertex, .. }) = (indices.as_mut().filter(|_| !has_indexed), src) {
             let min = idx.iter().copied().filter(|&i| i != 0xFFFF).min().unwrap_or(0) as usize;
@@ -1932,54 +2102,59 @@ impl Gpu {
             return Ok(());
         }
 
+        // A miss: track the vertex memory before copying it; an admitted draw is converted into the cache.
+        let mut admit = false;
+        if let (Some(k), Some((again, _, seen))) = (&key, record.as_mut()) {
+            let mut list = Vec::new();
+            let tracked = geom::vertex_granules(k, first_vertex, vcount, gather.as_deref(), &mut list).is_some() && watch::track(&list, seen);
+            if tracked {
+                let bytes: usize = k.streams().iter().map(|s| vcount as usize * s.2 as usize + 16).sum();
+                admit = *again && self.r.geom.fits(bytes + indices.as_ref().map_or(0, |i| 2 * i.len() + 4));
+            } else {
+                record = None;
+            }
+        }
+        geom::count(match (&hit, &record) {
+            (Some(_), _) => geom::HIT,
+            (None, Some(_)) => geom::MISS,
+            (None, None) => geom::INELIGIBLE,
+        });
+        // Whether the draw reads its geometry from the cache's buffer rather than the ring.
+        let in_cache = admit || hit.is_some();
+
         lap.lap(1);
         // Streams used by the attributes: upload their vertex ranges.
-        let mut stream_off: HashMap<u32, (usize, u32)> = HashMap::new(); // stream -> (ring offset, stride)
+        let mut stream_off: HashMap<u32, (usize, u32)> = HashMap::new(); // stream -> (buffer offset, stride)
+        if let (Some(k), Some(c)) = (&key, &hit) {
+            for (s, off) in k.streams().iter().zip(c.streams) {
+                stream_off.insert(s.0, (off as usize, s.2));
+            }
+        }
         let mut attrs = Vec::new();
         // Words of the indexed fetches (`xenos::glsl::INDEXED_WORDS_BASE`), by slot.
         let mut indexed_words: Vec<[u32; 4]> = Vec::new();
+        let cached_streams = if has_indexed && self.r.geom.enabled { self.cached_indexed_streams(st, dev, src, &vattrs, &elements) } else { None };
         for (i, va) in vattrs.iter().enumerate() {
-            let found = va.usage.and_then(|u| elements.iter().find(|e| u32::from(e.usage) == u && e.usage_index == 0));
-            // A usage the declaration lacks is patched by D3D (`0x9803F8B0`, unmatched path) into an unsigned
-            // normalised 8_8_8_8 fetch at offset 0 of stream 0, with stream 0's stride: the first four bytes of
-            // each vertex (the floor quad's "normal" is the low bytes of its X coordinate).
-            let unmatched = VertexElement { stream: 0, offset: 0, ty: 6, method: 0, usage: 0, usage_index: 0 };
-            let el = match (found, va.usage) {
-                (Some(e), _) => e,
-                (None, Some(_)) => &unmatched,
-                // No usage (a fetch constant the guest wrote itself): the instruction's own stream (fetch constant
-                // 95 - stream) and dword offset pick the element; the declaration order is the last resort.
-                (None, None) => elements
-                    .iter()
-                    .find(|e| u32::from(e.stream) == 95u32.wrapping_sub(va.fetch_constant) && u32::from(e.offset) == 4 * va.offset)
-                    .or_else(|| elements.get(i))
-                    .or_else(|| elements.first())
-                    .ok_or_else(|| format!("no declaration element for location {}", va.location))?,
-            };
+            let el = element_of(va, i, &elements).ok_or_else(|| format!("no declaration element for location {}", va.location))?;
             let stream = u32::from(el.stream);
             if let Some(slot) = va.indexed {
                 // The shader indexes this stream with a computed register (instanced geometry): it reads the stream
                 // from the storage buffer, so the whole stream from its start is copied, not the draw's vertices.
-                let (base, stride, avail) = self.stream_source(st, dev, src, stream, va.stride)?;
-                if stride == 0 {
-                    return Err(format!("stream {stream} stride 0"));
-                }
-                let mut len = if avail == 0 { INDEXED_STREAM_CAP } else { avail as usize };
-                if len > INDEXED_STREAM_CAP {
-                    crate::native::warn_once(&format!("indexed vertex stream {stream} is {len} bytes: only the first {INDEXED_STREAM_CAP} are readable"));
-                    len = INDEXED_STREAM_CAP;
-                }
-                len -= len % stride as usize;
-                let g = guest_bytes(base, len);
-                let h = hash_bytes(g);
-                let off = match self.r.indexed_streams.get(&(base, len)) {
-                    Some(&(hh, o)) if hh == h => o,
-                    _ => {
-                        let o = self.ring_alloc(len, 16)?;
-                        RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                        swap_copy(self.ring_slice(o, len), g, 2);
-                        self.r.indexed_streams.insert((base, len), (h, o));
-                        o
+                let (base, stride, len) = self.indexed_stream(st, dev, src, stream, va.stride)?;
+                let off = if let Some(cached) = &cached_streams {
+                    cached.iter().find(|c| c.0 == (base, len)).ok_or("indexed stream not prepared")?.1
+                } else {
+                    let g = guest_bytes(base, len);
+                    let h = hash_bytes(g);
+                    match self.r.indexed_streams.get(&(base, len)) {
+                        Some(&(hh, o)) if hh == h => o,
+                        _ => {
+                            let o = self.ring_alloc(len, 16)?;
+                            RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                            swap_copy(self.ring_slice(o, len), g, 2);
+                            self.r.indexed_streams.insert((base, len), (h, o));
+                            o
+                        }
                     }
                 };
                 if !matches!(el.ty & 0x3F, 6 | 7 | 25 | 26 | 31 | 32 | 36 | 37 | 38 | 57) {
@@ -1998,17 +2173,17 @@ impl Gpu {
                     return Err(format!("stream {stream} stride 0"));
                 }
                 let len = vcount as usize * stride as usize;
-                let off = self.ring_alloc(len, 16)?;
+                let off = self.data_alloc(admit, len, 16)?;
                 RING_BYTES[0].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 if let Some(g) = &gather {
                     let st_ = stride as usize;
-                    let dst = self.ring_slice(off, len);
+                    let dst = self.data_slice(admit, off, len);
                     for (k, &v) in g.iter().enumerate() {
                         swap_copy(&mut dst[k * st_..(k + 1) * st_], guest_bytes(base + v * stride, st_), 2);
                     }
                 } else {
                     let from = guest_bytes(base + first_vertex * stride, len);
-                    swap_copy(self.ring_slice(off, len), from, 2);
+                    swap_copy(self.data_slice(admit, off, len), from, 2);
                 }
                 v.insert((off, stride));
             }
@@ -2048,11 +2223,13 @@ impl Gpu {
             vcount = nrect as u32 * 4;
         }
         // Index data: the draw's own indices, or a triangle list for a quad list.
-        let (idx_off, idx_count, vertex_offset): (Option<usize>, u32, i32) = if let Some(idx) = &indices {
-            let off = self.ring_alloc(idx.len() * 2, 4)?;
-            let d = self.ring_slice(off, idx.len() * 2);
-            for (k, v) in idx.iter().enumerate() {
-                d[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+        let (idx_off, idx_count, vertex_offset): (Option<usize>, u32, i32) = if let Some(c) = &hit {
+            (c.indices.map(|i| i.0 as usize), c.indices.map_or(0, |i| i.1), c.vertex_offset)
+        } else if let Some(idx) = &indices {
+            let off = self.data_alloc(admit, idx.len() * 2, 4)?;
+            let d = self.data_slice(admit, off, idx.len() * 2);
+            for (d, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(idx) {
+                *d = v.to_le_bytes();
             }
             (Some(off), idx.len() as u32, -(min_index as i32))
         } else if rect || quad {
@@ -2069,6 +2246,15 @@ impl Gpu {
         } else {
             (None, 0, 0)
         };
+        if let (Some(k), Some((_, epoch, seen))) = (key, record) {
+            let data = admit.then(|| geom::Cached {
+                vcount,
+                vertex_offset,
+                indices: idx_off.map(|o| (o as u32, idx_count)),
+                streams: std::array::from_fn(|i| k.streams().get(i).and_then(|s| stream_off.get(&s.0)).map_or(0, |s| s.0 as u32)),
+            });
+            self.r.geom.insert(k, seen, epoch, data);
+        }
 
         lap.lap(2);
         // Constants: both 4 KiB blocks, word-swapped.
@@ -2093,7 +2279,7 @@ impl Gpu {
             for &(l, s, f, o) in &attrs {
                 if let Some(&(off, stride)) = stream_off.get(&s) {
                     let n = (vcount as usize).min(3);
-                    let sl = self.ring_slice(off, stride as usize * n);
+                    let sl = self.data_slice(in_cache, off, stride as usize * n);
                     let v: Vec<String> = (0..n).map(|i| sl[i * stride as usize + o as usize..].iter().take(vk_bytes(f)).map(|b| format!("{b:02x}")).collect::<String>()).collect();
                     eprintln!("[gpu]    vdbg attr loc {l} stream {s} fmt {f} +{o} stride {stride}: {}", v.join(" "));
                 }
@@ -2303,11 +2489,13 @@ impl Gpu {
         // SAFETY: valid pool and layout.
         let set = unsafe { self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.r.pool).set_layouts(&layouts)) }
             .map_err(|e| format!("descriptor set: {e:?}"))?[0];
+        // The buffer the indexed fetches' offsets point into.
+        let (fetched, fetched_len) = if cached_streams.is_some() { (self.r.geom.buffer, geom::SIZE) } else { (self.r.ring, RING_SIZE) };
         let bi = [
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: UBO_SIZE as u64 },
             vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: BL_BLOCK_SIZE as u64 },
-            vk::DescriptorBufferInfo { buffer: self.r.ring, offset: 0, range: RING_SIZE as u64 },
+            vk::DescriptorBufferInfo { buffer: fetched, offset: 0, range: fetched_len as u64 },
         ];
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = bound
             .iter()
@@ -2399,8 +2587,9 @@ impl Gpu {
                 }
             }
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.r.pipe_layout, 0, &[set], &[vs_off as u32, ps_off as u32, bl_off as u32]);
+            let geometry = if in_cache { self.r.geom.buffer } else { self.r.ring };
             for &(s, _) in &bindings {
-                d.cmd_bind_vertex_buffers(self.cmd, s, &[self.r.ring], &[stream_off[&s].0 as u64]);
+                d.cmd_bind_vertex_buffers(self.cmd, s, &[geometry], &[stream_off[&s].0 as u64]);
             }
             self.r.chunk_draws += 1;
             if let Some(p) = self.r.prof.as_mut() {
@@ -2408,8 +2597,8 @@ impl Gpu {
             }
             if let Some(io) = idx_off {
                 // The guest's indices are 16-bit; the lists built here are not, a draw can exceed 65536 vertices.
-                let ty = if indices.is_some() { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
-                d.cmd_bind_index_buffer(self.cmd, self.r.ring, io as u64, ty);
+                let ty = if indices.is_some() || hit.is_some() { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
+                d.cmd_bind_index_buffer(self.cmd, geometry, io as u64, ty);
                 d.cmd_draw_indexed(self.cmd, idx_count, 1, 0, vertex_offset, 0);
             } else {
                 d.cmd_draw(self.cmd, vcount, 1, 0, 0);

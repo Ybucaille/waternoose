@@ -223,6 +223,9 @@ fn fps_log(frame: u64) {
         let st = draw::take_stages();
         let line: Vec<String> = st.iter().zip(draw::STAGE_NAMES).map(|(ns, n)| format!("{n} {:.3}s", *ns as f64 * 1e-9)).collect();
         eprintln!("[fps]   draw stages: {}", line.join(", "));
+        let [hits, misses, ineligible] = crate::geom::take_stats();
+        let used = crate::geom::USED.load(Ordering::Relaxed) >> 20;
+        eprintln!("[fps]   geometry cache: hits {hits}, misses {misses}, ineligible {ineligible}, write faults {}, {used} MB used", runtime::watch::take_write_faults());
         let c = draw::take_counts();
         eprintln!("[fps]   render-pass ends {}, layout transitions {}, opens {}, pipelines built {}", c[0], c[1], c[2], c[3]);
         *w = Some((std::time::Instant::now(), frame));
@@ -240,6 +243,7 @@ pub fn swap(c: &mut PPCContext) {
         );
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    runtime::watch::tick();
     fps_log(frame);
     cb_stat(frame);
     if std::env::var_os("WN_SWAP_TRACE").is_some() {

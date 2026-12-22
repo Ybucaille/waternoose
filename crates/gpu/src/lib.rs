@@ -10,6 +10,7 @@ pub mod d3d2135;
 pub mod decode;
 mod edram;
 pub(crate) mod draw;
+mod geom;
 pub mod layout;
 mod passes;
 pub mod native;
