@@ -8,6 +8,7 @@ use crate::bind::State;
 use crate::layout;
 use crate::decode::{self, Address, Filter, Shadows, TextureFetch, VertexElement};
 use crate::res::Kind;
+use crate::swap::{self, swap_copy};
 use crate::tiling;
 use crate::vk::Gpu;
 use ash::vk;
@@ -178,6 +179,14 @@ fn stencil_op(v: u32) -> vk::StencilOp {
         6 => vk::StencilOp::INCREMENT_AND_WRAP,
         _ => vk::StencilOp::DECREMENT_AND_WRAP,
     }
+}
+
+/// Whether the variable is set, looked up once (for code run at every draw).
+macro_rules! env_flag {
+    ($name:literal) => {{
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| std::env::var_os($name).is_some())
+    }};
 }
 
 /// Triangle-list indices of `count` groups of four vertices, `pattern` giving the corners of each group.
@@ -390,16 +399,6 @@ impl Renderer {
                 },
             })
         }
-    }
-}
-
-/// Copies `src` to `dst` with the Xenos endian swap `mode` (0 none, 1 8in16, 2 8in32, 3 16in32).
-fn swap_copy(dst: &mut [u8], src: &[u8], mode: u32) {
-    match mode {
-        1 => dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0).for_each(|(d, s)| *d = [s[1], s[0]]),
-        2 => dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(d, s)| *d = [s[3], s[2], s[1], s[0]]),
-        3 => dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(d, s)| *d = [s[2], s[3], s[0], s[1]]),
-        _ => dst.copy_from_slice(src),
     }
 }
 
@@ -1876,27 +1875,19 @@ impl Gpu {
                 if count > 0x10_0000 {
                     return Err(format!("index count {count}"));
                 }
-                let bytes = mem::try_read_bytes(a, 2 * count as usize).ok_or_else(|| format!("index buffer at {a:#x} not mapped"))?;
-                let (mut min, mut max) = (u16::MAX, 0u16);
-                let idx: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| {
-                        let i = u16::from_be_bytes(*c);
-                        if i != 0xFFFF {
-                            min = min.min(i);
-                            max = max.max(i);
-                        }
-                        i
-                    })
-                    .collect();
-                if min > max {
-                    min = 0;
-                }
+                // Physical memory is mapped in every view, so it is read in place (a watched page faults and is
+                // released); anything else is checked by the kernel first, the address being the guest's word.
+                let len = 2 * count as usize;
+                let copy;
+                let bytes = if mem::in_physical_views(a, len) {
+                    guest_bytes(a, len)
+                } else {
+                    copy = mem::try_read_bytes(a, len).ok_or_else(|| format!("index buffer at {a:#x} not mapped"))?;
+                    &copy
+                };
+                let (idx, min, max) = swap::indices(bytes);
                 first_min = u32::from(min);
                 let first = (i64::from(min) + i64::from(base_vertex)).max(0) as u32;
-                let _ = max;
                 (first, u32::from(max - min) + 1, Some(idx))
             }
         };
@@ -1936,7 +1927,7 @@ impl Gpu {
                 }
             }
         }
-        let min_index = if gather.is_some() { u32::from(indices.iter().flatten().copied().filter(|&x| x != 0xFFFF).min().unwrap_or(0)) } else { first_min };
+        let min_index = if gather.is_some() { 0 } else { first_min };
         if vcount == 0 {
             return Ok(());
         }
@@ -2143,7 +2134,7 @@ impl Gpu {
             // The device's fetch constant is what the console samples: a texture object left over from an earlier
             // binding (a game reuses its header objects) may not describe it. If the fetch constant points at memory
             // a Resolve wrote, sample that image (`WN_NO_FC_ALIAS=1` disables this).
-            if obj != 0 && std::env::var_os("WN_NO_FC_ALIAS").is_none() && !self.images.get(&obj).is_some_and(|i| i.resolved) {
+            if obj != 0 && !env_flag!("WN_NO_FC_ALIAS") && !self.images.get(&obj).is_some_and(|i| i.resolved) {
                 let f = decode::read_fetch_constant(dev, slot);
                 let key = f.base.wrapping_sub(0x1000) | 0xE000_0000;
                 if let Some(&k) = self.r.resolved_base.get(&key) {
@@ -2173,7 +2164,7 @@ impl Gpu {
             // constant disagree and only the fetch constant has the dimension the shader samples, decode that instead
             // (`WN_NO_FC_TEX=1` disables this).
             let mut hdr_override: Option<decode::TextureFetch> = None;
-            if std::env::var_os("WN_NO_FC_TEX").is_none() && !self.images.get(&obj).is_some_and(|i| i.resolved) {
+            if !env_flag!("WN_NO_FC_TEX") && !self.images.get(&obj).is_some_and(|i| i.resolved) {
                 let h = decode::read_texture_header(obj);
                 let dim_of = |d: u32| if d == 3 { "Cube" } else if d == 2 { "D3" } else { "D2" };
                 let h_base = (h.base & 0x1FFF_FFFF).wrapping_add(0x1000);
@@ -2371,7 +2362,7 @@ impl Gpu {
         };
         // D3D's pixel centre is at the integer corner (`PA_SU_VTX_CNTL.PIX_CENTER` = D3D zero: Xenia adds half a pixel
         // to vertices then); the animation pre-compensates its quads by -0.5 px, so the hardware's +0.5 px is applied.
-        let half = if std::env::var_os("WN_NO_HALF_PIXEL").is_some() { 0.0 } else { 0.5 };
+        let half = if env_flag!("WN_NO_HALF_PIXEL") { 0.0 } else { 0.5 };
         let (sx, sy) = (fx as f32, fy as f32);
         let sc = (sc.0 * fx, sc.1 * fy, sc.2 * fx, sc.3 * fy);
         let viewport = vk::Viewport { x: (vx + half) * sx, y: (vy + half) * sy, width: vw * sx, height: vh * sy, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) };

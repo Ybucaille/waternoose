@@ -16,6 +16,7 @@ pub mod native;
 mod res;
 pub mod tiling;
 pub mod shaders;
+mod swap;
 mod vk;
 
 pub use vk::WindowHandles;

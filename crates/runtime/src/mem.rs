@@ -166,6 +166,12 @@ pub fn try_read_bytes(ea: u32, len: usize) -> Option<Vec<u8>> {
     (n == len as isize).then_some(v)
 }
 
+/// True when the whole range lies in the views of physical memory, which are always mapped.
+pub fn in_physical_views(ea: u32, len: usize) -> bool {
+    let end = PHYS_VIEWS[2] as usize + PHYS_SIZE - E0_PHYS_OFFSET as usize;
+    ea >= PHYS_VIEWS[0] && ea as usize + len <= end
+}
+
 pub fn write_bytes(ea: u32, data: &[u8]) {
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr(ea), data.len()) };
 }
