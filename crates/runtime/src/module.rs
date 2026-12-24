@@ -2,14 +2,16 @@
 
 use crate::ctx::{PPCFunc, PPCFuncEntry};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 struct Table {
     base: u32,
     slots: Vec<Option<PPCFunc>>,
 }
 
-static TABLES: RwLock<Vec<&'static Table>> = RwLock::new(Vec::new());
+/// Filled in order, never removed. Read without a lock: every indirect guest call looks here, and a shared lock made
+/// the guest's threads contend on its counter.
+static TABLES: [OnceLock<Table>; 64] = [const { OnceLock::new() }; 64];
 static NATIVES: RwLock<Option<HashMap<u32, PPCFunc>>> = RwLock::new(None);
 
 /// Registers one module: `table` is a zero-terminated `PPCFuncEntry` array; slots cover `[base, end)`.
@@ -31,9 +33,14 @@ pub unsafe fn register_functions(base: u32, end: u32, table: *const PPCFuncEntry
             p = p.add(1);
         }
     }
-    let t: &'static Table = Box::leak(Box::new(Table { base, slots }));
-    TABLES.write().unwrap().push(t);
-    n
+    let mut t = Table { base, slots };
+    for cell in &TABLES {
+        match cell.set(t) {
+            Ok(()) => return n,
+            Err(back) => t = back,
+        }
+    }
+    panic!("too many function tables");
 }
 
 /// Registers a native function reachable through a guest address (fake code address).
@@ -43,7 +50,7 @@ pub fn register_native(addr: u32, f: PPCFunc) {
 
 /// The function behind a guest code address, from any module or the natives.
 pub fn lookup(addr: u32) -> Option<PPCFunc> {
-    for t in TABLES.read().unwrap().iter() {
+    for t in TABLES.iter().map_while(OnceLock::get) {
         if addr >= t.base && ((addr - t.base) / 4) < t.slots.len() as u32 && addr.is_multiple_of(4) {
             if let Some(f) = t.slots[((addr - t.base) / 4) as usize] {
                 return Some(f);
