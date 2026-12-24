@@ -82,16 +82,39 @@ pub fn untile_2d(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin:
 
 /// Like [`untile_2d`] for an area `aligned_w` blocks wide (a multiple of 32), shared with other levels.
 pub fn untile_2d_in(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, origin: (u32, u32), aligned_w: u32) {
-    let l = bpb.trailing_zeros();
-    let b = bpb as usize;
-    for y in 0..hb {
-        for x in 0..wb {
-            let s = tiled_offset_2d(x + origin.0, y + origin.1, aligned_w, l);
-            let d = (y as usize * wb as usize + x as usize) * b;
+    // One instance per block size: the copies are then plain moves, not calls with a length.
+    match bpb {
+        1 => untile::<1>(src, dst, wb, hb, origin, aligned_w),
+        2 => untile::<2>(src, dst, wb, hb, origin, aligned_w),
+        4 => untile::<4>(src, dst, wb, hb, origin, aligned_w),
+        8 => untile::<8>(src, dst, wb, hb, origin, aligned_w),
+        _ => untile::<16>(src, dst, wb, hb, origin, aligned_w),
+    }
+}
+
+fn untile<const B: usize>(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, origin: (u32, u32), aligned_w: u32) {
+    let l = B.trailing_zeros();
+    // Blocks that follow each other in memory: 16 bytes' worth, from a multiple of that, never past 8 blocks.
+    let run = (16 / B).min(8);
+    for (y, row) in dst.as_chunks_mut::<B>().0.chunks_exact_mut(wb.max(1) as usize).take(hb as usize).enumerate() {
+        let y = y as u32 + origin.1;
+        let mut x = 0;
+        while x < row.len() {
+            let at = x as u32 + origin.0;
+            let s = tiled_offset_2d(at, y, aligned_w, l);
+            let n = (run - at as usize % run).min(row.len() - x);
             // Narrow formats can address a little past the 32-aligned area: those blocks stay zero.
-            if let Some(from) = src.get(s..s + b) {
-                dst[d..d + b].copy_from_slice(from);
+            match src.get(s..s + n * B) {
+                Some(from) if n == run => row[x..x + run].as_flattened_mut().copy_from_slice(from),
+                _ => {
+                    for (k, to) in row[x..x + n].iter_mut().enumerate() {
+                        if let Some(from) = src.get(s + k * B..s + (k + 1) * B) {
+                            to.copy_from_slice(from);
+                        }
+                    }
+                }
             }
+            x += n;
         }
     }
 }
@@ -102,13 +125,33 @@ pub fn untile_2d_in(src: &[u8], dst: &mut [u8], wb: u32, hb: u32, bpb: u32, orig
 pub fn store_2d(src: &[u8], dst: &mut [u8], (x0, y0, w, h): (u32, u32, u32, u32), bpb: u32, pitch: u32, tiled: bool, endian: u32) {
     // Each swap mode is an exclusive or on the byte address.
     let swap = [0, 1, 3, 2][(endian & 3) as usize];
-    let b = bpb as usize;
-    for (i, texel) in src.chunks_exact(b).take(w as usize * h as usize).enumerate() {
+    let at = (x0, y0, w, h, pitch, tiled, swap);
+    match bpb {
+        1 => store::<1>(src, dst, at),
+        2 => store::<2>(src, dst, at),
+        4 => store::<4>(src, dst, at),
+        8 => store::<8>(src, dst, at),
+        _ => store::<16>(src, dst, at),
+    }
+}
+
+fn store<const B: usize>(src: &[u8], dst: &mut [u8], (x0, y0, w, h, pitch, tiled, swap): (u32, u32, u32, u32, u32, bool, usize)) {
+    for (i, texel) in src.as_chunks::<B>().0.iter().take(w as usize * h as usize).enumerate() {
         let (x, y) = (x0 + i as u32 % w, y0 + i as u32 / w);
-        let at = if tiled { tiled_offset_2d(x, y, pitch.next_multiple_of(32), bpb.trailing_zeros()) } else { (y as usize * pitch as usize + x as usize) * b };
-        for (k, &v) in texel.iter().enumerate() {
-            if let Some(to) = dst.get_mut((at + k) ^ swap) {
-                *to = v;
+        let at = if tiled { tiled_offset_2d(x, y, pitch.next_multiple_of(32), B.trailing_zeros()) } else { (y as usize * pitch as usize + x as usize) * B };
+        // Blocks start at a multiple of their size: a swap narrower than one stays inside it.
+        match dst.get_mut(at..at + B) {
+            Some(to) if swap < B => {
+                for (k, v) in to.iter_mut().enumerate() {
+                    *v = texel[(k ^ swap) % B];
+                }
+            }
+            _ => {
+                for (k, &v) in texel.iter().enumerate() {
+                    if let Some(to) = dst.get_mut((at + k) ^ swap) {
+                        *to = v;
+                    }
+                }
             }
         }
     }
@@ -373,5 +416,58 @@ mod tests {
         store_2d(&[1, 2, 3, 4], &mut guest, (1, 2, 2, 1), 2, 8, false, 1);
         assert_eq!(&guest[34..38], &[2, 1, 4, 3]);
         assert_eq!(guest.iter().filter(|&&v| v != 0).count(), 4);
+    }
+
+    fn noise(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8).collect()
+    }
+
+    #[test]
+    fn untile_matches_the_block_by_block_definition() {
+        for bpb in [1u32, 2, 4, 8, 16] {
+            for (wb, hb, origin) in [(1u32, 1u32, (0u32, 0u32)), (40, 35, (0, 0)), (13, 7, (4, 0)), (3, 33, (16, 16)), (64, 32, (5, 3))] {
+                let aligned_w = (wb + origin.0).next_multiple_of(32);
+                let b = bpb as usize;
+                // Short of the whole area: the blocks past the end stay as they were.
+                for cut in [0, tiled_size(aligned_w, hb + origin.1, bpb) / 3] {
+                    let src = noise(tiled_size(aligned_w, hb + origin.1, bpb) - cut);
+                    let mut want = vec![0u8; (wb * hb) as usize * b];
+                    for y in 0..hb {
+                        for x in 0..wb {
+                            let s = tiled_offset_2d(x + origin.0, y + origin.1, aligned_w, bpb.trailing_zeros());
+                            let d = (y * wb + x) as usize * b;
+                            if let Some(from) = src.get(s..s + b) {
+                                want[d..d + b].copy_from_slice(from);
+                            }
+                        }
+                    }
+                    let mut got = vec![0u8; want.len()];
+                    untile_2d_in(&src, &mut got, wb, hb, bpb, origin, aligned_w);
+                    assert!(got == want, "{bpb} bytes, {wb}x{hb} at {origin:?}, cut {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_matches_the_byte_by_byte_definition() {
+        for (bpb, endian, tiled) in [1u32, 2, 4, 8, 16].into_iter().flat_map(|b| (0..4).flat_map(move |e| [(b, e, false), (b, e, true)])) {
+            let (x0, y0, w, h, pitch) = (3u32, 5u32, 30u32, 9u32, 40u32);
+            let b = bpb as usize;
+            let src = noise((w * h) as usize * b);
+            let len = tiled_size(pitch, y0 + h, bpb);
+            let swap = [0, 1, 3, 2][endian as usize];
+            let mut want = vec![0u8; len];
+            for (i, texel) in src.chunks_exact(b).enumerate() {
+                let (x, y) = (x0 + i as u32 % w, y0 + i as u32 / w);
+                let at = if tiled { tiled_offset_2d(x, y, pitch.next_multiple_of(32), bpb.trailing_zeros()) } else { (y * pitch + x) as usize * b };
+                for (k, &v) in texel.iter().enumerate() {
+                    want[(at + k) ^ swap] = v;
+                }
+            }
+            let mut got = vec![0u8; len];
+            store_2d(&src, &mut got, (x0, y0, w, h), bpb, pitch, tiled, endian);
+            assert!(got == want, "{bpb} bytes, endian {endian}, tiled {tiled}");
+        }
     }
 }
