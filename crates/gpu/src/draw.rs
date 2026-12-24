@@ -39,7 +39,7 @@ const STENCIL_ALIAS_BASE: u32 = 0xFFFF_1000;
 
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
-const UBO_SIZE: usize = 4096;
+pub(crate) const UBO_SIZE: usize = 4096;
 /// Boolean constants (8 words) and loop constants (32 words) of both stages, copied from the device as is.
 const BOOL_LOOP_SIZE: usize = 160;
 /// The whole `BoolLoopConstants` block: those, then one sampling word per texture slot (`xenos::glsl::TEXTURE_WORDS_BASE`).
@@ -1888,22 +1888,24 @@ impl Gpu {
         };
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
         let vs_addr = vsh.address;
-        let vattrs = vsh.meta.vertex_attrs.clone();
+        let vs_meta = vsh.meta.clone();
+        let vattrs = &vs_meta.vertex_attrs[..];
         // No pixel shader bound (`SetPixelShader(NULL)`): depth-only pass, nothing is written to the colour target.
-        let (ps_addr, samplers) = if st.ps == 0 {
-            (0, Default::default())
+        let (ps_addr, ps_meta) = if st.ps == 0 {
+            (0, None)
         } else {
             let psh = self.shaders.get(&st.ps_container()).ok_or_else(|| format!("pixel shader {:#x} (container {:#x}) not loaded", st.ps, st.ps_container()))?;
-            (psh.address, psh.meta.samplers.clone())
+            (psh.address, Some(psh.meta.clone()))
         };
         // A pass with no colour target (shadow maps: the guest leaves the previous pixel shader bound) gains nothing
         // from a pixel shader that does not export depth, and the GPU would run it for every covered pixel.
         let ps_effect = self.shaders.get(&ps_addr).is_some_and(|p| p.writes_depth);
-        let (ps_addr, samplers) = if ps_addr != 0 && !ps_effect && self.target_keys(st).is_ok_and(|(c, _)| c.n == 0) {
-            (0, Default::default())
+        let (ps_addr, ps_meta) = if ps_addr != 0 && !ps_effect && self.target_keys(st).is_ok_and(|(c, _)| c.n == 0) {
+            (0, None)
         } else {
-            (ps_addr, samplers)
+            (ps_addr, ps_meta)
         };
+        let samplers = ps_meta.as_ref().map_or(&[][..], |m| &m.samplers[..]);
         let elements = st.elements(st.decl).ok_or("no vertex declaration")?;
         let (topology, quad, rect) = match prim {
             1 => (vk::PrimitiveTopology::POINT_LIST, false, false),
@@ -1920,7 +1922,7 @@ impl Gpu {
         lap.lap(0);
         // Geometry that has not changed since an earlier draw is already in the cache (`geom`).
         let has_indexed = vattrs.iter().any(|a| a.indexed.is_some());
-        let key = if self.r.geom.enabled && !quad && !rect { self.geom_key(st, dev, prim, src, &vattrs, elements) } else { None };
+        let key = if self.r.geom.enabled && !quad && !rect { self.geom_key(st, dev, prim, src, vattrs, elements) } else { None };
         let mut hit = None;
         // On a miss: (admitted, epoch before tracking, generations of the guest memory about to be read).
         let mut record: Option<(bool, u64, Vec<(u16, u32)>)> = None;
@@ -2040,10 +2042,10 @@ impl Gpu {
                 stream_off.insert(s.0, (off as usize, s.2));
             }
         }
-        let mut attrs = Vec::new();
+        let mut attrs = Vec::with_capacity(vattrs.len());
         // Words of the indexed fetches (`xenos::glsl::INDEXED_WORDS_BASE`), by slot.
         let mut indexed_words: Vec<[u32; 4]> = Vec::new();
-        let cached_streams = if has_indexed && self.r.geom.enabled { self.cached_indexed_streams(st, dev, src, &vattrs, elements) } else { None };
+        let cached_streams = if has_indexed && self.r.geom.enabled { self.cached_indexed_streams(st, dev, src, vattrs, elements) } else { None };
         for (i, va) in vattrs.iter().enumerate() {
             let el = element_of(va, i, elements).ok_or_else(|| format!("no declaration element for location {}", va.location))?;
             let stream = u32::from(el.stream);
@@ -2172,10 +2174,14 @@ impl Gpu {
 
         lap.lap(2);
         // Constants: both 4 KiB blocks, word-swapped.
+        let constants = |at: u32| match &st.snapshot {
+            Some(s) => &s[at as usize..at as usize + UBO_SIZE],
+            None => guest_bytes(dev + at, UBO_SIZE),
+        };
         let vs_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(vs_off, UBO_SIZE), guest_bytes(dev + layout::current().vs_constants, UBO_SIZE), 2);
+        swap_copy(self.ring_slice(vs_off, UBO_SIZE), constants(layout::current().vs_constants), 2);
         let ps_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(ps_off, UBO_SIZE), guest_bytes(dev + layout::current().ps_constants, UBO_SIZE), 2);
+        swap_copy(self.ring_slice(ps_off, UBO_SIZE), constants(layout::current().ps_constants), 2);
 
         // Boolean and loop constants: the device's register shadows of 0x4900.. (8 words) and 0x4908.. (32 words).
         let bl_off = self.ring_alloc(BL_BLOCK_SIZE, 256)?;
@@ -2212,7 +2218,7 @@ impl Gpu {
             /// The slot's sampling word (`xenos::glsl::TEXTURE_WORDS_BASE`).
             word: u32,
         }
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(samplers.len());
         // The depth resolve target whose stencil a bound texture reads (see the EDRAM alias report after the draw).
         let mut stencil_src: Option<u32> = None;
         // A remembered slot skips what follows; the logs of a frame want all of it.
@@ -2465,12 +2471,13 @@ impl Gpu {
             .map(|b| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: b.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }])
             .collect();
         let si: Vec<[vk::DescriptorImageInfo; 1]> = bound.iter().map(|b| [vk::DescriptorImageInfo { sampler: b.sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }]).collect();
-        let mut w = vec![
+        let mut w = Vec::with_capacity(4 + 2 * bound.len());
+        w.extend([
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[0..1]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[1..2]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&bi[2..3]),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(xenos::glsl::VERTEX_DATA_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi[3..4]),
-        ];
+        ]);
         for (k, b) in bound.iter().enumerate() {
             w.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(16 + b.slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii[k]));
             w.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(32 + b.slot).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&si[k]));

@@ -1119,7 +1119,15 @@ fn run_op(op: &Op, direct: Option<Direct>) {
     let dev = match op.dev() {
         Dev::Live(a) => *a,
         Dev::Snap(snap, _) => {
-            mem::write_bytes(scratch.dev, snap);
+            // A draw reads the two constant blocks from the snapshot itself (`State::snapshot`): they are most of it,
+            // and copying them for every operation was a tenth of the thread's time. The logs read them all.
+            if matches!(op, Op::Draw { .. }) && !log_frame() && !logging() && !crate::passes::active() {
+                for r in outside_constants(layout::current()) {
+                    mem::write_bytes(scratch.dev + r.start as u32, &snap[r]);
+                }
+            } else {
+                mem::write_bytes(scratch.dev, snap);
+            }
             scratch.dev
         }
     };
@@ -1140,7 +1148,12 @@ fn run_op(op: &Op, direct: Option<Direct>) {
             let t0 = std::time::Instant::now();
             let mut lap = direct.map(|_| draw::Lap::new());
             sync_bindings(dev);
-            with_state(|s| s.tex_override = Some(*tex));
+            with_state(|s| {
+                s.tex_override = Some(*tex);
+                if let Dev::Snap(snap, _) = op.dev() {
+                    s.snapshot = Some(snap.clone());
+                }
+            });
             match direct {
                 Some(_) => log(),
                 None if log_frame() => log_consumer_on(&format!("cb:{name} {prim} {src:?}"), dev, [0; 4]),
@@ -1151,7 +1164,10 @@ fn run_op(op: &Op, direct: Option<Direct>) {
                 record_time("sync", t0);
             }
             exec_draw(name, dev, *prim, src);
-            with_state(|s| s.tex_override = None);
+            with_state(|s| {
+                s.tex_override = None;
+                s.snapshot = None;
+            });
         }
         Op::Clear { rects, flags, colour, z, stencil, .. } => {
             log();
@@ -1173,6 +1189,13 @@ fn run_op(op: &Op, direct: Option<Direct>) {
             with_gpu("EndTiling", |g, _| g.end_tiling(*dest));
         }
     }
+}
+
+/// The parts of a device snapshot around the vertex and pixel constant blocks.
+fn outside_constants(l: &layout::Layout) -> [std::ops::Range<usize>; 3] {
+    let block = draw::UBO_SIZE;
+    let (vs, ps) = (l.vs_constants as usize, l.ps_constants as usize);
+    [0..vs, vs + block..ps, ps + block..SNAPSHOT_SIZE as usize]
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1643,4 +1666,20 @@ pub fn report() -> String {
         FRAMES.load(Ordering::Relaxed),
         FENCE_UPDATES.load(Ordering::Relaxed)
     )
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn the_constant_blocks_and_the_rest_make_up_the_snapshot() {
+        for l in [&crate::d3d17559::LAYOUT, &crate::d3d2135::LAYOUT] {
+            let [a, b, c] = outside_constants(l);
+            assert_eq!((a.start, a.end), (0, l.vs_constants as usize));
+            assert_eq!((b.start, b.end), (a.end + draw::UBO_SIZE, l.ps_constants as usize));
+            assert_eq!((c.start, c.end), (b.end + draw::UBO_SIZE, SNAPSHOT_SIZE as usize));
+            assert!(b.start <= b.end && c.start <= c.end);
+        }
+    }
 }

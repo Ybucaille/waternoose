@@ -33,6 +33,8 @@ pub struct State {
     pub depth: u32,
     /// Texture bindings of the command buffer being replayed: they replace `textures` (the main device's) while set.
     pub tex_override: Option<[u32; 16]>,
+    /// The device snapshot of the draw being run, when its constant blocks are to be read from it.
+    pub snapshot: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl State {

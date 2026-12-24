@@ -42,6 +42,8 @@ pub struct Gpu {
     pub(crate) shaders: crate::geom::FxMap<u32, crate::shaders::Shader>,
     /// Shaders translated at run time: content hash of the container -> the address it is registered under.
     pub(crate) rt_shaders: std::collections::HashMap<u64, u32>,
+    /// What each run-time shader object held when it was last read.
+    pub(crate) rt_seen: std::collections::HashMap<u32, crate::shaders::Seen>,
     /// Disk cache of the run-time translations.
     pub(crate) rt_dir: Option<std::path::PathBuf>,
     pub(crate) images: crate::geom::FxMap<u32, crate::res::GpuImage>,
@@ -268,6 +270,7 @@ impl Gpu {
             last_front: 0,
             shaders,
             rt_shaders: std::collections::HashMap::new(),
+            rt_seen: std::collections::HashMap::new(),
             rt_dir,
             images: Default::default(),
             _entry: entry,
