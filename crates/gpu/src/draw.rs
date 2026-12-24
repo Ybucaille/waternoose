@@ -462,6 +462,11 @@ pub enum Source {
 /// A rectangle of a guest `D3DRECT` (left, top, right, bottom).
 pub type Rect = (i32, i32, i32, i32);
 
+/// The streams of a declaration that a vertex shader reads at an index it computes.
+pub(crate) fn computed_streams(attrs: &[VertexAttr], elements: &[VertexElement]) -> Vec<u32> {
+    attrs.iter().enumerate().filter(|(_, a)| a.indexed.is_some()).filter_map(|(i, a)| element_of(a, i, elements)).map(|e| u32::from(e.stream)).collect()
+}
+
 impl Gpu {
     /// Begins the frame's command buffer if it is not recording.
     pub(crate) fn ensure_recording(&mut self) -> Result<(), String> {

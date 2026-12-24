@@ -5,6 +5,7 @@
 //! Bit layouts follow Xenia's `xenos.h` / `register_table.inc` (read only references).
 
 use crate::d3d17559 as t;
+use crate::latch::{self, Kind};
 use crate::layout::{self, SurfaceSize};
 use runtime::mem;
 
@@ -195,8 +196,14 @@ impl VertexBufferFetch {
 }
 
 pub fn read_vertex_buffer(obj: u32) -> VertexBufferFetch {
-    let l = layout::current();
-    VertexBufferFetch::decode(mem::r32(obj + l.vb_address), mem::r32(obj + l.vb_size))
+    let w = vertex_buffer_words(obj);
+    VertexBufferFetch::decode(w[0], w[1])
+}
+
+/// The two words of a buffer header (vertex or index).
+pub fn vertex_buffer_words(obj: u32) -> [u32; 2] {
+    let w = latch::header(obj, Kind::Buffer);
+    [w[0], w[1]]
 }
 
 /// Reads the six words of a texture header's fetch constant.
@@ -205,21 +212,12 @@ pub fn read_texture_header(obj: u32) -> TextureFetch {
 }
 
 pub fn texture_header_words(obj: u32) -> [u32; 6] {
-    let a = obj + layout::current().tex_fetch;
-    std::array::from_fn(|i| mem::r32(a + 4 * i as u32))
+    latch::header(obj, Kind::Texture)
 }
 
 pub fn read_surface_header(obj: u32) -> SurfaceHeader {
-    let l = layout::current();
-    let optional = |o: Option<u32>| o.map_or(0, |o| mem::r32(obj + o));
-    SurfaceHeader::decode(
-        l.surf_size_packing,
-        mem::r32(obj + l.surf_surface_info),
-        mem::r32(obj + l.surf_color_info),
-        optional(l.surf_extra),
-        mem::r32(obj + l.surf_size),
-        optional(l.surf_format),
-    )
+    let [surface_info, color_info, extra, size, format, _] = latch::header(obj, Kind::Surface);
+    SurfaceHeader::decode(layout::current().surf_size_packing, surface_info, color_info, extra, size, format)
 }
 
 /// The fetch constant of sampler slot `slot` in the device structure.

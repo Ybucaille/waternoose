@@ -8,7 +8,7 @@
 use crate::video::{gpu_state, GpuState};
 use runtime::mem;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const OP_NOP: u32 = 0x10;
@@ -43,6 +43,23 @@ pub struct Pm4 {
     pub regs: BTreeMap<u32, u32>,
     /// Frame counter written by `EVENT_WRITE_SHD` when the initiator asks for it.
     pub counter: u32,
+    /// The wait still due before the next effect the guest can see: the [`Gate`]'s function and its sample.
+    pub hold: Option<(fn(u64), u64)>,
+}
+
+/// Holds back what the guest can see of the ring until work done elsewhere has caught up (the GPU thread of
+/// `crates/gpu`, which this crate does not depend on; `run` installs it). `sample` is taken after `CP_RB_WPTR`
+/// is read, so it covers every call made before that kick; `wait` returns once that much is done.
+#[derive(Clone, Copy)]
+pub struct Gate {
+    pub sample: fn() -> u64,
+    pub wait: fn(u64),
+}
+
+static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+
+pub fn set_gate(gate: Gate) {
+    let _ = GATE.set(gate);
 }
 
 /// `WN_PM4_LOG=file` (diagnosis): every fence write, `INTERRUPT` (with the scratch registers) and kick, with
@@ -107,6 +124,13 @@ const SCRATCH_UMSK: u32 = 0x01DC;
 const SCRATCH_ADDR: u32 = 0x01DD;
 
 impl Pm4 {
+    /// Waits for the gate, once per batch, before anything the guest can see.
+    fn settle(&mut self) {
+        if let Some((wait, sample)) = self.hold.take() {
+            wait(sample);
+        }
+    }
+
     /// Writes a GPU register. A scratch register whose bit is set in `SCRATCH_UMSK` is also written to
     /// memory at `SCRATCH_ADDR` + 4 * index (the command processor's scratch write-back): Direct3D's
     /// `InsertCallback` stores the callback and its context there, and the interrupt handler reads them.
@@ -117,6 +141,7 @@ impl Pm4 {
             let umsk = self.regs.get(&SCRATCH_UMSK).copied().unwrap_or(0);
             if umsk >> i & 1 != 0 {
                 let addr = self.regs.get(&SCRATCH_ADDR).copied().unwrap_or(0);
+                self.settle();
                 mem::w32(view(addr) + 4 * i, value);
             }
         }
@@ -184,6 +209,7 @@ impl Pm4 {
             OP_INTERRUPT if n >= 1 => {
                 let sc: Vec<String> = (0..8).map(|i| format!("{:x}", self.regs.get(&(SCRATCH_REG0 + i)).copied().unwrap_or(0))).collect();
                 pm4_log(format_args!("INTERRUPT {:#x} at {d:#x} scratch {}", w(0), sc.join(" ")));
+                self.settle();
                 match self.on_interrupt.as_mut() {
                 Some(f) => f(w(0)),
                 None => self.interrupts.push(w(0)),
@@ -191,11 +217,13 @@ impl Pm4 {
             }
             OP_EVENT_WRITE_SHD if n >= 3 => {
                 let value = if w(0) >> 31 != 0 { self.counter } else { w(2) };
+                self.settle();
                 pm4_log(format_args!("EVENT_WRITE_SHD {:#x} = {value:#x} at {d:#x}", w(1)));
                 store(w(1), value);
             }
             OP_EVENT_WRITE_EXT if n >= 2 => {} // sample counts: nothing to report
             OP_MEM_WRITE if n >= 2 => {
+                self.settle();
                 let a = w(0);
                 for k in 1..n {
                     // Consecutive dwords; the endianness bits only apply to the first address word.
@@ -208,6 +236,7 @@ impl Pm4 {
                 let value = if info & 0x10 != 0 { mem::r32(view(poll & !3)) } else { self.regs.get(&poll).copied().unwrap_or(0) };
                 if compare(info, value & mask, reference) {
                     if info & 0x100 != 0 {
+                        self.settle();
                         store(w(4), w(5));
                     } else {
                         self.set_reg(w(4), w(5));
@@ -344,10 +373,14 @@ pub fn start() {
             }
             idle_since = std::time::Instant::now();
             pm4_log(format_args!("kick {rptr:#x} -> {wptr:#x}"));
+            // The write pointer first, the sample after: see `Gate`.
+            fence(Ordering::SeqCst);
+            pm4.hold = GATE.get().map(|g| (g.wait, (g.sample)()));
             consume(&mut pm4, &g, wptr, &mut rptr);
             RPTR.store(rptr, Ordering::Relaxed);
             // The read pointer write-back Direct3D watches to tell that the GPU still makes progress.
             if g.writeback != 0 {
+                pm4.settle();
                 mem::w32(view(g.writeback), rptr);
             }
         }
@@ -439,6 +472,21 @@ mod tests {
         let mut pm4 = Pm4::default();
         pm4.run(ring, 8, 0);
         assert_eq!(pm4.take_interrupts(), vec![1]);
+    }
+
+    #[test]
+    fn the_gate_is_waited_once_before_the_first_visible_effect() {
+        static WAITED: AtomicU64 = AtomicU64::new(0);
+        mem::init().unwrap();
+        let phys = mem::phys_alloc(0x1000, 0x1000).unwrap();
+        let ring = mem::sys_alloc(0x100, 16);
+        let mut pm4 = Pm4 { hold: Some((|s| assert_eq!(WAITED.fetch_add(s, Ordering::SeqCst), 0), 7)), ..Default::default() };
+        put(ring, &[t3(OP_NOP, 1), 0]);
+        pm4.run(ring, 2, 0);
+        assert_eq!(WAITED.load(Ordering::SeqCst), 0);
+        put(ring, &[t3(OP_MEM_WRITE, 2), phys | 2, 1, t3(OP_INTERRUPT, 1), 1]);
+        pm4.run(ring, 5, 0);
+        assert_eq!(WAITED.load(Ordering::SeqCst), 7);
     }
 
     #[test]

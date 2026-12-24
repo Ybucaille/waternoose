@@ -2,11 +2,13 @@
 //! the live context of the guest call.
 
 use crate::bind::State;
-use crate::cmdbuf::Recorder;
+use crate::cmdbuf::{Buffer, Recorder};
 use crate::d3d17559 as t;
 use crate::layout::{self, StreamOffset};
 use crate::decode::{self, Shadows};
 use crate::draw::{self, Source};
+use crate::exec::Queue;
+use crate::latch;
 use crate::vk::Gpu;
 use runtime::{mem, PPCContext};
 use std::fmt::Write as _;
@@ -14,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
-/// Bindings recorded by the wrapped setters. Lock order: `STATE` before `GPU`.
+/// Bindings recorded by the wrapped setters. Lock order: `STATE` before `GPU`. While the GPU thread's queue is in
+/// use ([`queued`]), `STATE` and `GPU` are its own: no guest call takes them.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Command buffers: what context devices record between Begin and End, and the texture bindings of those devices
 /// (`crate::cmdbuf`). Lock order: `DRAW`, `RECORDER` (never held across a draw), `STATE`, `GPU`.
@@ -22,9 +25,12 @@ static RECORDER: std::sync::LazyLock<Mutex<Recorder<Op>>> = std::sync::LazyLock:
 /// Notified when a `RunCommandBuffers` gives a parent its children (a waiting `SubmitCommandBuffer`).
 static RUN_ARRIVED: Condvar = Condvar::new();
 static CB_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-/// Serialises the sequences that set the shared bindings and then draw (a draw of the main device and the replay
-/// of a command buffer from another thread must not interleave).
+/// Serialises, on the synchronous path, the sequences that set the shared bindings and then draw (a draw of the
+/// main device and the replay of a command buffer from another thread must not interleave). The GPU thread is alone
+/// on the queued path and does not take it.
 static DRAW: Mutex<()> = Mutex::new(());
+/// The sixteen texture bindings of the main device: all the guest side keeps that a snapshot does not hold.
+static TEXTURES: Mutex<[u32; 16]> = Mutex::new([0; 16]);
 /// Counters of the command-buffer path (`WN_CB_LOG=1` also logs each Begin, End and Run).
 static CB_BEGUN: AtomicU64 = AtomicU64::new(0);
 static CB_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +51,8 @@ static WPTR_SEEN: AtomicU32 = AtomicU32::new(0);
 static WPTR_REPORTED: AtomicBool = AtomicBool::new(false);
 /// `CP_RB_WPTR` when the device was created: once the guest moves it, the ring is live.
 static WPTR_AT_CREATE: AtomicU32 = AtomicU32::new(0);
+/// Latched by [`ring_live`]: the write pointer may come round to its first value again.
+static LIVE: AtomicBool = AtomicBool::new(false);
 /// `dev + offset` of a 64-bit word D3D keeps its in-flight command segments in (high word: one bit per segment
 /// in flight, low word: counter); 0 when the build has none known. Set per module by [`set_segment_state`].
 static SEGMENT_STATE: AtomicU32 = AtomicU32::new(0);
@@ -111,12 +119,20 @@ pub fn create_device(_c: &mut PPCContext, args: &[u64; 8]) {
     let wptr = mem::r32(t::CP_RB_WPTR);
     WPTR_SEEN.store(wptr, Ordering::Relaxed);
     WPTR_AT_CREATE.store(wptr, Ordering::Relaxed);
+    LIVE.store(false, Ordering::SeqCst);
 }
 
 /// Whether guest code feeds the ring: it has moved `CP_RB_WPTR` since the device was created. The kernel's
 /// command processor (`gpu-cp`) then executes the fence writes and `INTERRUPT`s D3D put in the ring, in order.
 pub fn ring_live() -> bool {
-    mem::r32(t::CP_RB_WPTR) != WPTR_AT_CREATE.load(Ordering::Relaxed)
+    if LIVE.load(Ordering::SeqCst) {
+        return true;
+    }
+    let moved = mem::r32(t::CP_RB_WPTR) != WPTR_AT_CREATE.load(Ordering::Relaxed);
+    if moved {
+        LIVE.store(true, Ordering::SeqCst);
+    }
+    moved
 }
 
 /// D3D's fence bookkeeping for what the native side replaces.
@@ -230,6 +246,7 @@ fn fps_log(frame: u64) {
         eprintln!("[fps]   texture cache: slot hits {hits}, misses {misses}, uploads skipped unwritten {clean}, hashed {hashed}");
         let c = draw::take_counts();
         eprintln!("[fps]   render-pass ends {}, layout transitions {}, opens {}, pipelines built {}", c[0], c[1], c[2], c[3]);
+        thread_report();
         *w = Some((std::time::Instant::now(), frame));
     }
 }
@@ -245,8 +262,6 @@ pub fn swap(c: &mut PPCContext) {
         );
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
-    runtime::watch::tick();
-    fps_log(frame);
     cb_stat(frame);
     if std::env::var_os("WN_SWAP_TRACE").is_some() {
         // Debug: which thread presents, and D3D's fence/segment bookkeeping at that moment.
@@ -262,6 +277,24 @@ pub fn swap(c: &mut PPCContext) {
             ring_live()
         );
     }
+    if queued() {
+        let headers = latch::capture(&[(front, latch::Kind::Texture)][usize::from(front == 0)..]);
+        let work = Work::Present { front, headers };
+        let job = Job { frame, layout: layout::current(), work };
+        let (_, waited) = queue().push_present(job);
+        count_wait(&GUEST_WAIT, waited);
+    } else {
+        drain();
+        run_work(frame, Work::Present { front, headers: latch::Set::from([]) });
+    }
+    c.r[3] = 0;
+    complete_fences();
+}
+
+/// The present item: the frame's bookkeeping, then the swap chain.
+fn exec_present(frame: u64, front: u32) {
+    runtime::watch::tick();
+    fps_log(frame);
     if let Some(g) = GPU.lock().unwrap().as_mut() {
         let t0 = std::time::Instant::now();
         let r = g.present(frame, front);
@@ -270,8 +303,6 @@ pub fn swap(c: &mut PPCContext) {
             eprintln!("[gpu] present failed at frame {frame}: {e}");
         }
     }
-    c.r[3] = 0;
-    complete_fences();
 }
 
 
@@ -290,6 +321,10 @@ fn u(v: u64) -> u32 {
 /// `CreateVertexShader(container)` / `CreatePixelShader(container)`: object to container address.
 pub fn create_shader(c: &mut PPCContext, a: &[u64; 8]) {
     let (obj, container) = (u(c.r[3]), u(a[0]));
+    submit(Work::CreateShader { obj, container });
+}
+
+fn exec_create_shader(obj: u32, container: u32) {
     with_state(|s| s.create_shader(obj, container));
     if logging() {
         let g = GPU.lock().unwrap();
@@ -306,7 +341,7 @@ pub fn create_declaration(c: &mut PPCContext, a: &[u64; 8]) {
         let f: Vec<String> = elems.iter().map(|e| format!("s{} +{} usage {}/{} ty {:#x} fmt {} {:?}", e.stream, e.offset, e.usage, e.usage_index, e.ty, e.format(), crate::res::vertex_format(e.format()))).collect();
         eprintln!("[gpu] declaration {obj:#x}: {}", f.join("; "));
     }
-    with_state(|s| s.create_decl(obj, elems));
+    submit(Work::CreateDecl { obj, elems });
 }
 
 /// True for the wrapped setters of a context device: its bindings live in its own device structure (snapshotted
@@ -315,23 +350,29 @@ fn on_context(a: &[u64; 8]) -> bool {
     RECORDER.lock().unwrap().is_context(u(a[0]))
 }
 
+/// True when a wrapped setter has nothing to record: a context device's bindings are in its own device structure,
+/// and on the queued path every binding but the textures is read from the operation's snapshot.
+fn ignored_setter(a: &[u64; 8]) -> bool {
+    on_context(a) || queued()
+}
+
 /// `SetStreamSource(dev, stream, vb, offset, stride, dirtyMask)`.
 pub fn set_stream_source(_c: &mut PPCContext, a: &[u64; 8]) {
-    if on_context(a) {
+    if ignored_setter(a) {
         return;
     }
     with_state(|s| s.set_stream(u(a[1]), u(a[2]), u(a[3]), u(a[4])));
 }
 
 pub fn set_indices(_c: &mut PPCContext, a: &[u64; 8]) {
-    if on_context(a) {
+    if ignored_setter(a) {
         return;
     }
     with_state(|s| s.indices = u(a[1]));
 }
 
 pub fn set_vertex_declaration(_c: &mut PPCContext, a: &[u64; 8]) {
-    if on_context(a) {
+    if ignored_setter(a) {
         return;
     }
     with_state(|s| s.decl = u(a[1]));
@@ -349,7 +390,7 @@ fn container_of_object(obj: u32) -> u32 {
 
 /// Records the object's container when it is not known from a `CreateXShader` hook.
 fn bind_shader(obj: u32) {
-    let frame = FRAMES.load(Ordering::Relaxed);
+    let frame = frame();
     if STATE.lock().unwrap().as_ref().is_some_and(|s| s.hooked_shader(obj) || s.runtime_fresh(obj, frame)) {
         return;
     }
@@ -358,7 +399,7 @@ fn bind_shader(obj: u32) {
 }
 
 pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
-    if on_context(a) {
+    if ignored_setter(a) {
         return;
     }
     let obj = u(a[1]);
@@ -367,7 +408,7 @@ pub fn set_vertex_shader(_c: &mut PPCContext, a: &[u64; 8]) {
 }
 
 pub fn set_pixel_shader(_c: &mut PPCContext, a: &[u64; 8]) {
-    if on_context(a) {
+    if ignored_setter(a) {
         return;
     }
     let obj = u(a[1]);
@@ -384,7 +425,9 @@ pub fn set_texture(_c: &mut PPCContext, a: &[u64; 8]) {
             return;
         }
     }
-    with_state(|s| s.set_texture(u(a[1]), u(a[2])));
+    if let Some(t) = TEXTURES.lock().unwrap().get_mut(u(a[1]) as usize) {
+        *t = u(a[2]);
+    }
 }
 
 /// `SetDepthStencilSurface(dev, surface)`.
@@ -392,7 +435,9 @@ pub fn set_depth_stencil(_c: &mut PPCContext, a: &[u64; 8]) {
     if on_context(a) {
         return;
     }
-    with_state(|s| s.depth = u(a[1]));
+    if !queued() {
+        with_state(|s| s.depth = u(a[1]));
+    }
     if log_frame() {
         eprintln!("[gpu] f{} SetDepthStencilSurface {:#x}", frame(), u(a[1]));
     }
@@ -403,7 +448,9 @@ pub fn set_render_target(_c: &mut PPCContext, a: &[u64; 8]) {
     if on_context(a) {
         return;
     }
-    with_state(|s| s.set_render_target(u(a[1]), u(a[2])));
+    if !queued() {
+        with_state(|s| s.set_render_target(u(a[1]), u(a[2])));
+    }
     if log_frame() {
         eprintln!("[gpu] f{} SetRenderTarget[{}] {:#x}", frame(), u(a[1]), u(a[2]));
     }
@@ -426,8 +473,9 @@ fn logging() -> bool {
     log_frames().is_some()
 }
 
+/// The frame number: that of the item on the GPU thread, else the guest's count of presents.
 pub(crate) fn frame() -> u64 {
-    FRAMES.load(Ordering::Relaxed)
+    ITEM_FRAME.get().unwrap_or_else(|| FRAMES.load(Ordering::Relaxed))
 }
 
 pub(crate) fn log_frame() -> bool {
@@ -509,12 +557,8 @@ fn describe_shadows(sh: &Shadows) -> String {
 }
 
 /// One line per consumer call on the logged frames: current surfaces, bound shaders, textures and the
-/// register shadows. Creates the Vulkan images of what it mentions (the lookup batch 3 relies on).
-fn log_consumer(name: &str, c: &PPCContext) {
-    log_consumer_on(name, device(), [c.r[4] as u32, c.r[5] as u32, c.r[6] as u32, c.r[7] as u32]);
-}
-
-/// As [`log_consumer`], for the device structure `dev` (a replayed snapshot) and the call's registers r4..r7.
+/// register shadows. Creates the Vulkan images of what it mentions (the lookup batch 3 relies on). `dev` is the
+/// device structure (live or a snapshot), `r` the call's registers r4..r7.
 fn log_consumer_on(name: &str, dev: u32, r: [u32; 4]) {
     if !log_frame() {
         return;
@@ -637,16 +681,12 @@ pub fn clear_f(c: &mut PPCContext) {
     clear_call(c, "ClearF", rects, flags, colour, z, stencil);
 }
 
-fn clear_call(c: &mut PPCContext, name: &str, rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32) {
-    if record_with(u(c.r[3]), |snap, _| Op::Clear { rects: rects.clone(), flags, colour, z, stencil, snap }) {
+fn clear_call(c: &mut PPCContext, name: &'static str, rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32) {
+    if record_with(u(c.r[3]), |snap, _| Op::Clear { rects: rects.clone(), flags, colour, z, stencil, dev: Dev::Snap(snap, latch::Set::from([])) }) {
         c.r[3] = 0;
         return;
     }
-    let _d = DRAW.lock().unwrap();
-    log_consumer(name, c);
-    sync_surfaces(device());
-    with_gpu("Clear", |g, st| g.clear(st, &rects, flags, colour, z, stencil));
-    noop(c);
+    direct(name, c, |dev, _| Op::Clear { rects, flags, colour, z, stencil, dev });
 }
 
 /// The `D3DVECTOR4` (big-endian floats r, g, b, a) at `p` as a `D3DCOLOR` (ARGB); 0 for a null pointer.
@@ -665,26 +705,19 @@ fn colour_at(p: u32) -> u32 {
 /// frame and draws on the depth it holds (reversed z, gequal), so without the clear the depth of an earlier frame
 /// rejects every draw of a scene with no sky (its depth resolves to 1.0 everywhere and the G-buffer stays black).
 pub fn begin_tiling(c: &mut PPCContext) {
-    let _d = DRAW.lock().unwrap();
-    log_consumer("BeginTiling", c);
     let (flags, tiles, z) = (u(c.r[4]), read_rects(u(c.r[5]), u(c.r[6])), c.f[1] as f32);
     let (p, stencil) = (u(c.r[7]), u(c.r[9])); // r8 is shadowed by z (f1)
     if log_frame() {
         eprintln!("[gpu]    tiling tiles {tiles:?} flags {flags:#x} z {z} stencil {stencil:#x} clearcolour ptr {p:#x}");
     }
-    sync_surfaces(device());
     let colour = colour_at(p);
-    with_gpu("BeginTiling", |g, st| g.begin_tiling(st, &tiles, true, colour, z, stencil));
-    noop(c);
+    direct("BeginTiling", c, |dev, _| Op::BeginTiling { tiles, colour, z, stencil, dev });
 }
 
 /// `EndTiling(dev, flags, resolveRects, destTexture, ...)`.
 pub fn end_tiling(c: &mut PPCContext) {
-    let _d = DRAW.lock().unwrap();
-    log_consumer("EndTiling", c);
     let dest = u(c.r[6]);
-    with_gpu("EndTiling", |g, _| g.end_tiling(dest));
-    noop(c);
+    direct("EndTiling", c, |dev, _| Op::EndTiling { dest, dev });
 }
 
 /// `Resolve(dev, flags, srcRect, destTexture, destPoint, level, face, clearColor, z, stencil, params)`: the stencil
@@ -700,15 +733,11 @@ pub fn resolve(c: &mut PPCContext) {
         0 => (0, 0),
         p => (mem::r32(p), mem::r32(p + 4)),
     };
-    if record_with(u(c.r[3]), |snap, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, snap }) {
+    if record_with(u(c.r[3]), |snap, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, dev: Dev::Snap(snap, latch::Set::from([])) }) {
         c.r[3] = 0;
         return;
     }
-    let _d = DRAW.lock().unwrap();
-    log_consumer("Resolve", c);
-    sync_surfaces(device());
-    exec_resolve(flags, dest, rect, at, clear_colour, z, stencil);
-    noop(c);
+    direct("Resolve", c, |dev, _| Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, dev });
 }
 
 fn exec_resolve(flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32) {
@@ -757,7 +786,7 @@ fn sync_bindings(dev: u32) {
             let offset = match l.stream_offset {
                 StreamOffset::At(o) => mem::r32(dev + o + 8 * i),
                 StreamOffset::Remaining(o) => {
-                    let size = if vb == 0 { 0 } else { mem::r32(vb + l.vb_size) };
+                    let size = if vb == 0 { 0 } else { decode::vertex_buffer_words(vb)[1] };
                     let left = mem::r32(dev + o - 8 * i);
                     size.saturating_sub(left)
                 }
@@ -767,30 +796,29 @@ fn sync_bindings(dev: u32) {
     });
 }
 
+/// A pointer to the caller's vertices is only good until the call returns: keep a copy.
+fn copy_user_data(src: Source) -> Option<Vec<u8>> {
+    match src {
+        Source::UserData { count, data, stride } => mem::try_read_bytes(data, count.saturating_mul(stride).min(REPLAY_VERTICES) as usize),
+        _ => None,
+    }
+}
+
 fn draw_call(name: &'static str, c: &mut PPCContext, prim: u32, src: Source) {
     let t0 = std::time::Instant::now();
     let dev_arg = u(c.r[3]);
-    if record_with(dev_arg, |snap, tex| {
-        // A pointer to the caller's vertices is only good until the call returns: keep a copy.
-        let up = match src {
-            Source::UserData { count, data, stride } => mem::try_read_bytes(data, count.saturating_mul(stride).min(REPLAY_VERTICES) as usize),
-            _ => None,
-        };
-        Op::Draw { name, prim, src, up, snap, tex }
-    }) {
+    if record_with(dev_arg, |snap, tex| Op::Draw { name, prim, src, up: copy_user_data(src), dev: Dev::Snap(snap, latch::Set::from([])), tex }) {
         record_time("record", t0);
         c.r[3] = 0;
         return;
     }
     CB_DIRECT.fetch_add(1, Ordering::Relaxed);
-    let _d = DRAW.lock().unwrap();
-    let mut lap = draw::Lap::new();
-    sync_bindings(device());
-    log_consumer(name, c);
-    lap.lap(10);
-    record_time("sync", t0);
-    exec_draw(name, device(), prim, src);
-    noop(c);
+    direct(name, c, |dev, queued| {
+        let tex = *TEXTURES.lock().unwrap();
+        // The synchronous path draws before the call returns, from the caller's memory.
+        let up = if queued { copy_user_data(src) } else { None };
+        Op::Draw { name, prim, src, up, dev, tex }
+    });
 }
 
 fn exec_draw(name: &str, dev: u32, prim: u32, src: Source) {
@@ -806,17 +834,82 @@ fn exec_draw(name: &str, dev: u32, prim: u32, src: Source) {
 // ---------------------------------------------------------------------------------------------------
 // Command buffers (`crate::cmdbuf`).
 
-/// One recorded operation. `snap` is a copy of the context's device structure at that moment: a replay puts it in
-/// guest memory (`ReplayScratch`) and passes that address to the consumers where they expect the device.
+/// The device structure an operation reads.
+enum Dev {
+    /// The guest's own, at this address (the synchronous path: the operation runs before the call returns).
+    Live(u32),
+    /// A copy made at the call: execution puts it in guest memory (`ReplayScratch`) and passes that address to the
+    /// consumers where they expect the device. With it, the headers of the objects the operation names ([`Op::latch`]).
+    Snap(Snap, latch::Set),
+}
+
+/// One operation, direct or recorded in a command buffer.
 enum Op {
     /// `up`: the vertices of a draw from a user pointer (`src` then holds no address).
-    Draw { name: &'static str, prim: u32, src: Source, up: Option<Vec<u8>>, snap: Snap, tex: [u32; 16] },
-    Clear { rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32, snap: Snap },
-    Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32, snap: Snap },
+    Draw { name: &'static str, prim: u32, src: Source, up: Option<Vec<u8>>, dev: Dev, tex: [u32; 16] },
+    Clear { rects: Vec<draw::Rect>, flags: u32, colour: [f32; 4], z: f32, stencil: u32, dev: Dev },
+    Resolve { flags: u32, dest: u32, rect: Option<draw::Rect>, at: (u32, u32), clear_colour: u32, z: f32, stencil: u32, dev: Dev },
+    /// Direct only (never recorded), as `EndTiling`.
+    BeginTiling { tiles: Vec<draw::Rect>, colour: u32, z: f32, stencil: u32, dev: Dev },
+    EndTiling { dest: u32, dev: Dev },
+}
+
+impl Op {
+    fn dev(&self) -> &Dev {
+        match self {
+            Op::Draw { dev, .. } | Op::Clear { dev, .. } | Op::Resolve { dev, .. } | Op::BeginTiling { dev, .. } | Op::EndTiling { dev, .. } => dev,
+        }
+    }
+
+    /// Copies the headers of what a snapshot operation names: its textures, targets, buffers and Resolve destination.
+    fn latch(&mut self) {
+        use latch::Kind;
+        let mut objects = [(0, Kind::Buffer); 40];
+        let mut n = 0;
+        let mut add = |obj: u32, kind| {
+            if obj != 0 {
+                objects[n] = (obj, kind);
+                n += 1;
+            }
+        };
+        let (snap, dest, tex, draws) = match self {
+            Op::Draw { dev: Dev::Snap(s, _), tex, .. } => (&*s, 0, Some(*tex), true),
+            Op::Clear { dev: Dev::Snap(s, _), .. } | Op::BeginTiling { dev: Dev::Snap(s, _), .. } => (&*s, 0, None, false),
+            Op::Resolve { dev: Dev::Snap(s, _), dest, .. } | Op::EndTiling { dev: Dev::Snap(s, _), dest } => (&*s, *dest, None, false),
+            _ => return,
+        };
+        let l = layout::current();
+        let word = |o: u32| snap_word(snap, o);
+        for i in 0..4 {
+            add(word(l.render_targets + 4 * i), Kind::Surface);
+        }
+        add(word(l.depth_stencil), Kind::Surface);
+        add(dest, Kind::Texture);
+        if draws {
+            for i in 0..16 {
+                add(word(l.stream_vb + l.stream_vb_step * i), Kind::Buffer);
+            }
+            add(l.index_buffer.map_or(0, word), Kind::Buffer);
+            tex.into_iter().flatten().for_each(|t| add(t, Kind::Texture));
+        }
+        let set = latch::capture(&objects[..n]);
+        if let Op::Draw { dev: Dev::Snap(_, s), .. }
+        | Op::Clear { dev: Dev::Snap(_, s), .. }
+        | Op::Resolve { dev: Dev::Snap(_, s), .. }
+        | Op::BeginTiling { dev: Dev::Snap(_, s), .. }
+        | Op::EndTiling { dev: Dev::Snap(_, s), .. } = self
+        {
+            *s = set;
+        }
+    }
 }
 
 /// A copy of a device structure, shared by the consecutive operations that saw it unchanged.
 type Snap = std::sync::Arc<Vec<u8>>;
+
+fn snap_word(snap: &[u8], o: u32) -> u32 {
+    u32::from_be_bytes(snap[o as usize..o as usize + 4].try_into().unwrap())
+}
 
 /// How much of the device structure the consumers read (the last field is the vertex shader slot, `dev + 0x3310`;
 /// only the 17559 layout has command buffers).
@@ -840,7 +933,7 @@ fn record_with(dev: u32, make: impl FnOnce(Snap, [u32; 16]) -> Op) -> bool {
     }
     let Some(now) = mem::try_read_bytes(dev, SNAPSHOT_SIZE as usize) else { return false };
     let mut r = RECORDER.lock().unwrap();
-    let tex = if r.is_context(dev) { r.textures(dev) } else { STATE.lock().unwrap().as_ref().map_or([0; 16], |s| s.textures) };
+    let tex = if r.is_context(dev) { r.textures(dev) } else { *TEXTURES.lock().unwrap() };
     let Some(rec) = r.recording_mut(dev) else { return false };
     let snap = match &rec.last_snapshot {
         Some(last) if **last == now => last.clone(),
@@ -850,13 +943,15 @@ fn record_with(dev: u32, make: impl FnOnce(Snap, [u32; 16]) -> Op) -> bool {
             s
         }
     };
-    let op = make(snap, tex);
+    let mut op = make(snap, tex);
+    op.latch();
     r.push(dev, op);
     CB_RECORDED.fetch_add(1, Ordering::Relaxed);
     true
 }
 
-/// Guest memory a replay stands in for the recorded device (and user-pointer vertices): one set, used under `DRAW`.
+/// Guest memory that stands in for a copied device (and user-pointer vertices): one set, used by the GPU thread, or
+/// under `DRAW` once the queue is empty.
 struct ReplayScratch {
     dev: u32,
     vertices: u32,
@@ -965,21 +1060,18 @@ pub fn submit_command_buffer(c: &mut PPCContext, a: &[u64; 8]) {
         }
         return;
     };
-    let t0 = std::time::Instant::now();
-    let mut n = 0;
-    {
-        let _d = DRAW.lock().unwrap();
-        for buf in &list {
-            for op in &buf.ops {
-                replay(op);
-            }
-            n += buf.ops.len();
-        }
-    }
+    let (buffers, n) = (list.len(), list.iter().map(|b| b.ops.len()).sum::<usize>());
     CB_SUBMITS.fetch_add(1, Ordering::Relaxed);
-    record_time("replay", t0);
+    if queued() {
+        let reads = check_on().then(|| list.iter().flat_map(|b| b.ops.iter()).map(draw_reads).collect());
+        push(Work::Submit { list, reads });
+    } else {
+        let _d = DRAW.lock().unwrap();
+        drain();
+        run_work(frame(), Work::Submit { list, reads: None });
+    }
     if cb_log() {
-        eprintln!("[cb] f{} Submit parent {parent:#x} buffers {} ops {n} flags {:#x} {:#x} {:#x} on {}", frame(), list.len(), u(a[2]), u(a[3]), u(a[4]), thread_name());
+        eprintln!("[cb] f{} Submit parent {parent:#x} buffers {buffers} ops {n} flags {:#x} {:#x} {:#x} on {}", frame(), u(a[2]), u(a[3]), u(a[4]), thread_name());
     }
 }
 
@@ -1017,16 +1109,27 @@ fn cb_stat(frame: u64) {
     );
 }
 
-fn replay(op: &Op) {
-    CB_REPLAYED.fetch_add(1, Ordering::Relaxed);
+/// What a direct call is, for its log line and its draw stage clocks: the name and the registers r4..r7.
+type Direct = (&'static str, [u32; 4]);
+
+/// Runs one operation on the device (the GPU thread, or the calling thread on the synchronous path). `direct` is
+/// none for an operation replayed from a command buffer.
+fn run_op(op: &Op, direct: Option<Direct>) {
     let scratch = replay_scratch();
-    let put = |snap: &Snap| {
-        mem::write_bytes(scratch.dev, snap);
-        scratch.dev
+    let dev = match op.dev() {
+        Dev::Live(a) => *a,
+        Dev::Snap(snap, _) => {
+            mem::write_bytes(scratch.dev, snap);
+            scratch.dev
+        }
+    };
+    let log = || {
+        if let Some((name, r)) = direct {
+            log_consumer_on(name, dev, r);
+        }
     };
     match op {
-        Op::Draw { name, prim, src, up, snap, tex } => {
-            let dev = put(snap);
+        Op::Draw { name, prim, src, up, tex, .. } => {
             let src = match (src, up) {
                 (Source::UserData { count, stride, .. }, Some(bytes)) => {
                     mem::write_bytes(scratch.vertices, bytes);
@@ -1034,22 +1137,437 @@ fn replay(op: &Op) {
                 }
                 (s, _) => *s,
             };
+            let t0 = std::time::Instant::now();
+            let mut lap = direct.map(|_| draw::Lap::new());
             sync_bindings(dev);
             with_state(|s| s.tex_override = Some(*tex));
-            if log_frame() {
-                log_consumer_on(&format!("cb:{name} {prim} {src:?}"), dev, [0; 4]);
+            match direct {
+                Some(_) => log(),
+                None if log_frame() => log_consumer_on(&format!("cb:{name} {prim} {src:?}"), dev, [0; 4]),
+                None => {}
+            }
+            if let Some(lap) = lap.as_mut() {
+                lap.lap(10);
+                record_time("sync", t0);
             }
             exec_draw(name, dev, *prim, src);
             with_state(|s| s.tex_override = None);
         }
-        Op::Clear { rects, flags, colour, z, stencil, snap } => {
-            sync_surfaces(put(snap));
+        Op::Clear { rects, flags, colour, z, stencil, .. } => {
+            log();
+            sync_surfaces(dev);
             with_gpu("Clear", |g, st| g.clear(st, rects, *flags, *colour, *z, *stencil));
         }
-        Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, snap } => {
-            sync_surfaces(put(snap));
+        Op::Resolve { flags, dest, rect, at, clear_colour, z, stencil, .. } => {
+            log();
+            sync_surfaces(dev);
             exec_resolve(*flags, *dest, *rect, *at, *clear_colour, *z, *stencil);
         }
+        Op::BeginTiling { tiles, colour, z, stencil, .. } => {
+            log();
+            sync_surfaces(dev);
+            with_gpu("BeginTiling", |g, st| g.begin_tiling(st, tiles, true, *colour, *z, *stencil));
+        }
+        Op::EndTiling { dest, .. } => {
+            log();
+            with_gpu("EndTiling", |g, _| g.end_tiling(*dest));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The GPU thread (`docs/gpu-thread.md`, `crate::exec`): with a live ring, the native work of every call runs on
+// `gpu-exec` in call order, and the command processor holds back the fences of what it has not done yet.
+
+/// What one item of the queue asks for.
+enum Work {
+    /// A direct call; `reads`: see `WN_GPU_THREAD_CHECK`.
+    Op { op: Op, call: Direct, reads: Option<Vec<Read>> },
+    /// A submitted parent: the buffers to replay, and with the check what each operation reads.
+    Submit { list: Vec<std::sync::Arc<Buffer<Op>>>, reads: Option<Vec<Option<Vec<Read>>>> },
+    Present { front: u32, headers: latch::Set },
+    CreateShader { obj: u32, container: u32 },
+    CreateDecl { obj: u32, elems: Vec<decode::VertexElement> },
+}
+
+/// A piece of work with what the calling thread knew: its frame number and its D3D build.
+struct Job {
+    frame: u64,
+    layout: &'static layout::Layout,
+    work: Work,
+}
+
+/// How many items may wait in the queue.
+const QUEUE_LIMIT: usize = 8192;
+
+thread_local! {
+    /// The frame of the item `gpu-exec` is running.
+    static ITEM_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Nanoseconds the guest (present bound, full queue) and `gpu-cp` waited for `gpu-exec` since the last report.
+static GUEST_WAIT: AtomicU64 = AtomicU64::new(0);
+static CP_WAIT: AtomicU64 = AtomicU64::new(0);
+static QUEUE: OnceLock<Queue<Job>> = OnceLock::new();
+
+/// Whether the calling thread's native work goes through the queue: the ring is live (else the fence mailbox is
+/// written by the calls themselves) and its D3D build has a verified snapshot. `WN_NO_GPU_THREAD=1`: never.
+fn queued() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("WN_NO_GPU_THREAD").is_some()) && layout::current().build == t::LAYOUT.build && ring_live()
+}
+
+/// The queue, with its consumer started on first use.
+fn queue() -> &'static Queue<Job> {
+    QUEUE.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("gpu-exec".into())
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let q = queue();
+                loop {
+                    let (seq, job) = q.pop();
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        layout::set(job.layout);
+                        ITEM_FRAME.set(Some(job.frame));
+                        run_work(job.frame, job.work);
+                    });
+                    if std::panic::catch_unwind(run).is_err() {
+                        // A dead consumer would hang the guest.
+                        eprintln!("[gpu] gpu-exec panicked: giving up");
+                        std::process::abort();
+                    }
+                    q.done(seq);
+                }
+            })
+            .expect("gpu-exec thread");
+        Queue::new(QUEUE_LIMIT)
+    })
+}
+
+fn count_wait(counter: &AtomicU64, waited: std::time::Duration) {
+    counter.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+}
+
+fn push(work: Work) {
+    // Noted under the number the item is about to get, so that no lock slips between the two.
+    let next = queue().enqueued() + 1;
+    match &work {
+        Work::Op { op, .. } => note_pending(next, std::iter::once(op)),
+        Work::Submit { list, .. } => note_pending(next, list.iter().flat_map(|b| b.ops.iter())),
+        _ => {}
+    }
+    let job = Job { frame: frame(), layout: layout::current(), work };
+    let (_, waited) = queue().push(job);
+    count_wait(&GUEST_WAIT, waited);
+}
+
+/// Waits until nothing is queued: the synchronous path never runs while items are pending.
+fn drain() {
+    if let Some(q) = QUEUE.get() {
+        count_wait(&GUEST_WAIT, q.wait(q.enqueued()));
+    }
+}
+
+/// Queues `work`, or runs it now on the synchronous path.
+fn submit(work: Work) {
+    if queued() {
+        push(work);
+    } else {
+        drain();
+        run_work(frame(), work);
+    }
+}
+
+/// The device structure as it is now, shared with the previous direct operation of the device while unchanged.
+fn snapshot(dev: u32) -> Snap {
+    static LAST: Mutex<Vec<(u32, Snap)>> = Mutex::new(Vec::new());
+    // SAFETY: the device structure is mapped guest memory, longer than the snapshot; its owner is the calling thread.
+    let now = unsafe { std::slice::from_raw_parts(mem::ptr(dev), SNAPSHOT_SIZE as usize) };
+    let mut last = LAST.lock().unwrap();
+    match last.iter_mut().find(|e| e.0 == dev) {
+        Some((_, s)) if s.as_slice() == now => s.clone(),
+        Some((_, s)) => {
+            *s = Snap::new(now.to_vec());
+            s.clone()
+        }
+        None => {
+            let s = Snap::new(now.to_vec());
+            last.push((dev, s.clone()));
+            s
+        }
+    }
+}
+
+/// A call of the main device: `make` builds its operation from the device (and is told whether it is queued).
+fn direct(name: &'static str, c: &mut PPCContext, make: impl FnOnce(Dev, bool) -> Op) {
+    let regs = [c.r[4] as u32, c.r[5] as u32, c.r[6] as u32, c.r[7] as u32];
+    let dev = device();
+    if dev != 0 && queued() {
+        let t0 = std::time::Instant::now();
+        let mut op = make(Dev::Snap(snapshot(dev), latch::Set::from([])), true);
+        op.latch();
+        let reads = if check_on() { draw_reads(&op) } else { None };
+        record_time("queue", t0);
+        push(Work::Op { op, call: (name, regs), reads });
+    } else {
+        let _d = DRAW.lock().unwrap();
+        drain();
+        run_op(&make(Dev::Live(dev), false), Some((name, regs)));
+    }
+    noop(c);
+}
+
+/// Puts the headers of an operation in the table, on `gpu-exec` only: the synchronous path reads guest memory.
+fn apply_latched(set: &latch::Set) {
+    if ITEM_FRAME.get().is_some() {
+        latch::apply(set);
+    }
+}
+
+fn run_work(frame: u64, work: Work) {
+    let run = |op: &Op, reads: Option<&Vec<Read>>, direct: Option<Direct>| {
+        if let Dev::Snap(_, set) = op.dev() {
+            apply_latched(set);
+        }
+        if let Some(reads) = reads {
+            check(op, reads, direct.is_some());
+        }
+        run_op(op, direct);
+    };
+    match work {
+        Work::Op { op, call, reads } => run(&op, reads.as_ref(), Some(call)),
+        Work::Submit { list, reads } => {
+            let t0 = std::time::Instant::now();
+            for (i, op) in list.iter().flat_map(|b| b.ops.iter()).enumerate() {
+                CB_REPLAYED.fetch_add(1, Ordering::Relaxed);
+                run(op, reads.as_ref().and_then(|r| r[i].as_ref()), None);
+            }
+            record_time("replay", t0);
+        }
+        Work::Present { front, headers } => {
+            apply_latched(&headers);
+            // As the guest counts it once `Swap` is in.
+            if ITEM_FRAME.get().is_some() {
+                ITEM_FRAME.set(Some(frame + 1));
+            }
+            exec_present(frame, front);
+        }
+        Work::CreateShader { obj, container } => exec_create_shader(obj, container),
+        Work::CreateDecl { obj, elems } => with_state(|s| s.create_decl(obj, elems)),
+    }
+}
+
+/// The command processor's side of the ordering (`kernel::pm4`): the number of the last operation queued.
+pub fn gpu_sample() -> u64 {
+    QUEUE.get().map_or(0, Queue::enqueued)
+}
+
+/// Waits until every operation up to `seq` ([`gpu_sample`]) is done.
+pub fn gpu_wait(seq: u64) {
+    if let Some(q) = QUEUE.get() {
+        count_wait(&CP_WAIT, q.wait(seq));
+    }
+}
+
+// `WN_GPU_THREAD_CHECK=1`: the guest memory a draw reads (its indices and the vertices they reach) is hashed at the
+// call (at the submit for a replayed one) and again when it executes. A difference means the guest reused memory
+// without waiting for a fence held back.
+
+/// (draws checked, draws that differ) since the start.
+type Check = [AtomicU64; 2];
+static CHECK_DIRECT: Check = [AtomicU64::new(0), AtomicU64::new(0)];
+static CHECK_REPLAY: Check = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Differences written out one by one.
+static CHECK_SHOWN: AtomicU64 = AtomicU64::new(0);
+/// Differences by what differs first (indices, a stream of vertex attributes, a stream the shader indexes with a
+/// computed register), then those whose buffer the guest locked since the call, to rewrite it or to append to it.
+static CHECK_WHAT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// With the check: per buffer, the locks that may rewrite it and those that only append; and the calls by their flags.
+static LOCKS: Mutex<Option<std::collections::HashMap<u32, [u32; 2]>>> = Mutex::new(None);
+static LOCK_FLAGS: Mutex<std::collections::BTreeMap<u32, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn locks_of(obj: u32) -> [u32; 2] {
+    LOCKS.lock().unwrap().as_ref().and_then(|m| m.get(&obj).copied()).unwrap_or_default()
+}
+
+/// `D3DLOCK_READONLY` and `D3DLOCK_NOOVERWRITE`: the caller promises not to change what the GPU may still read.
+const LOCK_KEEPS_DATA: u32 = 0x10 | 0x1000;
+
+/// Buffer object to the number of the last queued item that reads it.
+static PENDING: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, u64>>> = std::sync::LazyLock::new(Default::default);
+/// Locks that waited for `gpu-exec` and the nanoseconds they waited, since the last report.
+static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
+static LOCK_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// Records that item `seq` reads the buffers of `ops`.
+fn note_pending<'a>(seq: u64, ops: impl Iterator<Item = &'a Op>) {
+    let mut pending = PENDING.lock().unwrap();
+    let mut last: Option<&latch::Set> = None;
+    for op in ops {
+        let Dev::Snap(_, set) = op.dev() else { continue };
+        if last.is_some_and(|l| std::sync::Arc::ptr_eq(l, set)) {
+            continue;
+        }
+        last = Some(set);
+        for h in set.iter().filter(|h| h.kind == latch::Kind::Buffer) {
+            pending.insert(h.obj, seq);
+        }
+    }
+}
+
+/// `VertexBuffer_Lock` / `IndexBuffer_Lock(buffer, offset, size, flags)`. On the console, D3D waits here while the GPU
+/// still reads the buffer, unless the flags promise to keep its data. Nothing marks a resource busy for a native draw,
+/// so the wait for the queued ones is here. Returns false: the guest body runs.
+pub fn lock_buffer(c: &mut PPCContext) -> bool {
+    let (obj, flags) = (u(c.r[3]), u(c.r[6]));
+    let rewrites = flags & LOCK_KEEPS_DATA == 0;
+    if check_on() {
+        LOCKS.lock().unwrap().get_or_insert_default().entry(obj).or_default()[usize::from(!rewrites)] += 1;
+        *LOCK_FLAGS.lock().unwrap().entry(flags).or_insert(0) += 1;
+    }
+    if rewrites {
+        let seq = PENDING.lock().unwrap().get(&obj).copied();
+        if let (Some(seq), Some(q)) = (seq, QUEUE.get()) {
+            if q.completed() < seq {
+                LOCK_WAITS.fetch_add(1, Ordering::Relaxed);
+                count_wait(&LOCK_WAIT, q.wait(seq));
+            }
+        }
+    }
+    false
+}
+
+fn check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WN_GPU_THREAD_CHECK").is_some())
+}
+
+/// What a draw reads from one buffer.
+struct Read {
+    /// The vertex stream, none for the indices.
+    stream: Option<u32>,
+    address: u32,
+    size: u32,
+    stride: u32,
+    hash: u64,
+    /// The buffer object, and how many times it was locked by then ([`LOCKS`]).
+    buffer: u32,
+    locks: [u32; 2],
+}
+
+/// Compares what `op` reads now with what it read at the call, for the index range and the streams its vertex
+/// declaration names (other stream slots may hold leftovers).
+fn check(op: &Op, at_call: &[Read], direct: bool) {
+    let Some(now) = draw_reads(op) else { return };
+    let counts = if direct { &CHECK_DIRECT } else { &CHECK_REPLAY };
+    counts[0].fetch_add(1, Ordering::Relaxed);
+    let Op::Draw { dev: Dev::Snap(snap, _), .. } = op else { return };
+    // The streams the declaration names, and among them those the vertex shader indexes with a computed register.
+    let (used, computed): (Option<Vec<u32>>, Vec<u32>) = {
+        let l = layout::current();
+        let st = STATE.lock().unwrap();
+        let elements = st.as_ref().and_then(|s| s.elements(snap_word(snap, l.vertex_decl)));
+        let shader = st.as_ref().map_or(0, |s| s.container_of(snap_word(snap, l.vertex_shader)));
+        let computed = GPU.lock().unwrap().as_ref().and_then(|g| g.shader(shader)).zip(elements).map(|(sh, e)| draw::computed_streams(&sh.meta.vertex_attrs, e));
+        (elements.map(|e| e.iter().map(|e| u32::from(e.stream)).collect()), computed.unwrap_or_default())
+    };
+    let used = |s: Option<u32>| s.is_none_or(|s| used.as_ref().is_none_or(|u| u.contains(&s)));
+    let class = |r: &Read| r.stream.map_or(0, |s| if computed.contains(&s) { 2 } else { 1 });
+    let differs = at_call.iter().filter(|a| used(a.stream) && !now.iter().any(|b| b.stream == a.stream && b.hash == a.hash)).min_by_key(|a| class(a));
+    let Some(a) = differs else { return };
+    counts[1].fetch_add(1, Ordering::Relaxed);
+    CHECK_WHAT[class(a)].fetch_add(1, Ordering::Relaxed);
+    let locks = locks_of(a.buffer);
+    let locked = if locks[0] != a.locks[0] {
+        CHECK_WHAT[3].fetch_add(1, Ordering::Relaxed);
+        "to rewrite"
+    } else if locks[1] != a.locks[1] {
+        CHECK_WHAT[4].fetch_add(1, Ordering::Relaxed);
+        "to append"
+    } else {
+        "no"
+    };
+    if frame() >= check_from() && CHECK_SHOWN.fetch_add(1, Ordering::Relaxed) < 20 {
+        let what = a.stream.map_or_else(|| "index".into(), |s| format!("stream {s}{}", if computed.contains(&s) { " (computed fetch)" } else { "" }));
+        eprintln!("[gputc] f{} {} {what} address {:#x} size {} stride {} buffer {:#x} locked since the call: {locked}", frame(), if direct { "direct" } else { "replayed" }, a.address, a.size, a.stride, a.buffer);
+    }
+}
+
+/// The first frame whose differences are written out: the value of `WN_GPU_THREAD_CHECK`.
+fn check_from() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("WN_GPU_THREAD_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The reads of a draw from buffers (none for the other operations), with the headers it latched. Everything is read so
+/// that a stale binding cannot fault.
+fn draw_reads(op: &Op) -> Option<Vec<Read>> {
+    use std::hash::{Hash, Hasher};
+    /// Bytes read from one buffer, at most.
+    const BYTES: u32 = 0x40_0000;
+    let Op::Draw { src, dev: Dev::Snap(snap, set), .. } = op else { return None };
+    let l = layout::current();
+    let word = |o: u32| snap_word(snap, o);
+    let buffer = |obj: u32| set.iter().find(|h| h.obj == obj && h.kind == latch::Kind::Buffer).map(|h| (decode::VertexBufferFetch::decode(h.words[0], h.words[1]), h.words[1]));
+    let mut reads = Vec::new();
+    let mut read = |stream, buffer: u32, address: u32, size: u32, stride: u32, chunks: &mut dyn Iterator<Item = u32>| {
+        let bytes = mem::try_read_bytes(address, size as usize);
+        let mut h = std::hash::DefaultHasher::new();
+        match &bytes {
+            Some(b) => chunks.for_each(|at| b.get(at as usize..(at + stride).min(size) as usize).hash(&mut h)),
+            None => 0u8.hash(&mut h),
+        }
+        reads.push(Read { stream, address, size, stride, hash: h.finish(), buffer, locks: locks_of(buffer) });
+    };
+    // The vertices the draw reaches, ascending.
+    let vertices: Vec<u32> = match *src {
+        Source::Streams { start, count } => (start..start.saturating_add(count.min(0x10_0000))).collect(),
+        Source::Indexed { start_index, base_vertex, count } => {
+            let obj = l.index_buffer.map(word).filter(|&o| o != 0)?;
+            let (ib, _) = buffer(obj)?;
+            let address = ib.address.wrapping_add(2 * start_index);
+            let size = count.saturating_mul(2).min(BYTES);
+            read(None, obj, address, size, size.max(1), &mut std::iter::once(0));
+            let bytes = mem::try_read_bytes(address, size as usize)?;
+            let mut v: Vec<u32> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)).filter(|&i| i != 0xFFFF).filter_map(|i| u32::try_from(i64::from(i) + i64::from(base_vertex)).ok()).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        Source::UserData { .. } => return None,
+    };
+    let (Some(&lo), Some(&hi)) = (vertices.first(), vertices.last()) else { return Some(reads) };
+    for i in 0..16u32 {
+        let vb = word(l.stream_vb + l.stream_vb_step * i);
+        let stride = 4 * u32::from(snap[(l.stream_stride + i) as usize]);
+        if vb == 0 || stride == 0 {
+            continue;
+        }
+        let Some((f, raw_size)) = buffer(vb) else { continue };
+        let offset = match l.stream_offset {
+            StreamOffset::At(o) => word(o + 8 * i),
+            StreamOffset::Remaining(o) => raw_size.saturating_sub(word(o - 8 * i)),
+        };
+        let clamp = |v: u64| v.min(u64::from(f.size)) as u32;
+        let from = clamp(u64::from(offset) + u64::from(lo) * u64::from(stride));
+        let size = (clamp(u64::from(offset) + (u64::from(hi) + 1) * u64::from(stride)) - from).min(BYTES);
+        read(Some(i), vb, f.address.wrapping_add(from), size, stride, &mut vertices.iter().map(|&v| (v - lo).saturating_mul(stride)).take_while(|&at| at < size));
+    }
+    Some(reads)
+}
+
+/// The GPU thread's lines of the `WN_FPS_LOG` report.
+fn thread_report() {
+    let Some(q) = QUEUE.get() else { return };
+    let secs = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 * 1e-9;
+    let (locks, lock_wait) = (LOCK_WAITS.swap(0, Ordering::Relaxed), secs(&LOCK_WAIT));
+    eprintln!("[fps]   gpu thread: guest waited {:.2}s, gpu-cp waited {:.2}s, gpu-exec idle {:.2}s, {locks} buffer locks waited {lock_wait:.2}s", secs(&GUEST_WAIT), secs(&CP_WAIT), q.take_idle().as_secs_f64());
+    if check_on() {
+        let c = |k: &Check| (k[0].load(Ordering::Relaxed), k[1].load(Ordering::Relaxed));
+        let ((d, dd), (r, rd)) = (c(&CHECK_DIRECT), c(&CHECK_REPLAY));
+        let w: [u64; 5] = std::array::from_fn(|i| CHECK_WHAT[i].load(Ordering::Relaxed));
+        eprintln!("[fps]   gpu thread check: direct {d} draws, {dd} differ; replayed {r} draws, {rd} differ; first difference: indices {}, vertices {}, computed fetch {}; buffer locked since the call to rewrite {}, to append {}; locks by flags {:x?}", w[0], w[1], w[2], w[3], w[4], LOCK_FLAGS.lock().unwrap());
     }
 }
 
@@ -1103,6 +1621,7 @@ pub fn draw_indexed_vertices(c: &mut PPCContext) {
 }
 
 pub fn report() -> String {
+    drain();
     if let Some(m) = DRAW_COUNTS.lock().unwrap().as_ref() {
         for (k, n) in m {
             eprintln!("[gpu] draws {k}: {n}");

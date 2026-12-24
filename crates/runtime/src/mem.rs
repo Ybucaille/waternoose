@@ -166,6 +166,17 @@ pub fn try_read_bytes(ea: u32, len: usize) -> Option<Vec<u8>> {
     (n == len as isize).then_some(v)
 }
 
+/// [`try_read_bytes`] of several ranges in one system call: their bytes follow each other in `out`, whose length is the
+/// sum of theirs. False when any of them is not mapped. At most 1024 ranges.
+pub fn try_read_ranges(ranges: &[(u32, usize)], out: &mut [u8]) -> bool {
+    assert_eq!(ranges.iter().map(|r| r.1).sum::<usize>(), out.len());
+    let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
+    let remote: Vec<libc::iovec> = ranges.iter().map(|&(ea, len)| libc::iovec { iov_base: ptr(ea).cast(), iov_len: len }).collect();
+    // SAFETY: process_vm_readv on our own process reports bad ranges as an error.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, remote.as_ptr(), remote.len() as libc::c_ulong, 0) };
+    n == out.len() as isize
+}
+
 /// True when the whole range lies in the views of physical memory, which are always mapped.
 pub fn in_physical_views(ea: u32, len: usize) -> bool {
     let end = PHYS_VIEWS[2] as usize + PHYS_SIZE - E0_PHYS_OFFSET as usize;

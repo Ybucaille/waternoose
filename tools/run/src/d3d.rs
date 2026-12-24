@@ -86,6 +86,7 @@ fn kind_of(name: &str) -> Kind {
         "SubmitCommandBuffer" => Wrap(native::submit_command_buffer),
         "SubmitJob" => Either(native::wait_job_run),
         "BlockUntilFence" | "BlockUntilIdle" => Either(native::wait),
+        "VertexBuffer_Lock" | "IndexBuffer_Lock" => Either(native::lock_buffer),
         _ => Guest,
     }
 }
@@ -454,6 +455,8 @@ pub fn report() -> String {
 /// `set_handle` after. With `trace` every function around D3D's entry points is shimmed too (named `fn_<addr>`),
 /// to list what the module calls.
 pub fn setup(img: &recomp::Image, reference: &recomp::Image, dir: &std::path::Path, trace: bool) -> Result<(), String> {
+    // The command processor waits for the GPU thread before anything the guest can see.
+    kernel::pm4::set_gate(kernel::pm4::Gate { sample: native::gpu_sample, wait: native::gpu_wait });
     let table = sigs::match_module(reference, img).map_err(|e| format!("d3d {}: {e}", img.module))?;
     eprintln!("[run] d3d {}: {} of {} entry points found by signature", img.module, table.unique_count(), table.found.len());
     let slot = table.device_global().map_err(|e| e.to_string())?;
