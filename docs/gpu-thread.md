@@ -36,6 +36,14 @@ that a leftover binding to unmapped memory is left out instead of faulting.
 Still read late, on `gpu-exec`: the shader objects and containers (at the bind, and at the first use of a container).
 Vertex declarations are copied at their creation.
 
+## Looking at guest memory once
+
+What the guest wrote before queuing an item is visible to `gpu-exec` once it has read an `enqueued` count that covers
+the item. So bytes compared or hashed at that point serve every item up to the count: their data was written before
+their calls (`native::Stamp`). The mirrors of the indexed vertex streams and the hashed (untracked) textures are read
+again only for a later item. A write-back by `gpu-exec` itself forgets these marks. On the synchronous path every look
+is made again.
+
 ## Queue
 
 - One FIFO of items, one consumer. Items carry a sequence number; `enqueued` and `completed` are atomics, with a

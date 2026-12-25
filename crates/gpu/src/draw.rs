@@ -40,6 +40,8 @@ const STENCIL_ALIAS_BASE: u32 = 0xFFFF_1000;
 const RING_SIZE: usize = 64 << 20;
 const MAX_SETS: u32 = 4096;
 pub(crate) const UBO_SIZE: usize = 4096;
+/// The largest Resolve written back: 1280x720 at 16 bytes a texel fits.
+const READBACK_SIZE: usize = 16 << 20;
 /// Boolean constants (8 words) and loop constants (32 words) of both stages, copied from the device as is.
 const BOOL_LOOP_SIZE: usize = 160;
 /// The whole `BoolLoopConstants` block: those, then one sampling word per texture slot (`xenos::glsl::TEXTURE_WORDS_BASE`).
@@ -230,6 +232,9 @@ pub struct Renderer {
     mip_chains: HashMap<(u32, u32, u32, u32), Option<std::sync::Arc<Vec<tiling::MipLevel>>>>,
     /// Whether the CPU reads each Resolve destination, by (base, width, height, format).
     cpu_readers: HashMap<(u32, u32, u32, u32), CpuReader>,
+    /// Where `write_back` has the texels copied: in cached memory, as the CPU reads it (the rings are
+    /// write-combined, where each load costs a trip to memory).
+    readback: (vk::Buffer, *mut u8),
     /// (width, height, samples) -> colour surface drawn into last, and the frame each surface was last drawn into. The console's
     /// resolve reads EDRAM, so a surface object never drawn to resolves what another one of its size drew
     /// (their EDRAM bases are not readable from the object here, all read 0).
@@ -295,7 +300,7 @@ impl Renderer {
     pub fn new(instance: &ash::Instance, phys: vk::PhysicalDevice, device: &ash::Device, cmds: &[(vk::CommandBuffer, vk::Fence)], dyn_vi: bool, float_bias: bool) -> Result<Renderer, String> {
         // SAFETY: valid device; every object is kept for the life of the process.
         unsafe {
-            let new_buffer = |size: usize| -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+            let new_buffer = |size: usize, cached: bool| -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
             let ring = device
                 .create_buffer(
                     &vk::BufferCreateInfo::default().size(size as u64).usage(
@@ -310,14 +315,18 @@ impl Renderer {
                 )
                 .map_err(vkerr)?;
             let req = device.get_buffer_memory_requirements(ring);
-            let mt = crate::vk::find_memory(instance, phys, req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+            let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let mt = cached
+                .then(|| crate::vk::find_memory(instance, phys, req.memory_type_bits, host | vk::MemoryPropertyFlags::HOST_CACHED))
+                .flatten()
+                .or_else(|| crate::vk::find_memory(instance, phys, req.memory_type_bits, host))
                 .ok_or("no host-visible memory")?;
             let mem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(vkerr)?;
             device.bind_buffer_memory(ring, mem, 0).map_err(vkerr)?;
             let ring_ptr = device.map_memory(mem, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(vkerr)?.cast::<u8>();
             Ok((ring, mem, ring_ptr))
             };
-            let (ring, mem, ring_ptr) = new_buffer(RING_SIZE)?;
+            let (ring, mem, ring_ptr) = new_buffer(RING_SIZE, false)?;
 
             let mut b = vec![
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
@@ -344,7 +353,7 @@ impl Renderer {
             let pool = new_pool()?;
             let mut slots = vec![Slot { cmd: cmds[0].0, fence: cmds[0].1, ring, ring_ptr, pool, pending: false }];
             for &(cmd, fence) in &cmds[1..] {
-                let (ring, _, ring_ptr) = new_buffer(RING_SIZE)?;
+                let (ring, _, ring_ptr) = new_buffer(RING_SIZE, false)?;
                 slots.push(Slot { cmd, fence, ring, ring_ptr, pool: new_pool()?, pending: false });
             }
             let default_sampler = device
@@ -360,7 +369,7 @@ impl Renderer {
                 ring_ptr,
                 ring_off: 0,
                 geom: {
-                    let (buffer, memory, ptr) = new_buffer(geom::SIZE)?;
+                    let (buffer, memory, ptr) = new_buffer(geom::SIZE, false)?;
                     GeomCache::new(buffer, memory, ptr)
                 },
                 mirrors: Default::default(),
@@ -379,6 +388,10 @@ impl Renderer {
                 next_stencil_key: STENCIL_ALIAS_BASE,
                 mip_chains: HashMap::new(),
                 cpu_readers: HashMap::new(),
+                readback: {
+                    let (buffer, _, ptr) = new_buffer(READBACK_SIZE, true)?;
+                    (buffer, ptr)
+                },
                 edram_writer: HashMap::new(),
                 edram: Edram::default(),
                 drawn: Default::default(),
@@ -411,6 +424,12 @@ fn hash_bytes(b: &[u8]) -> u64 {
     let (quads, tail) = words.as_chunks::<4>();
     let mut l = [h, h ^ 1, h ^ 2, h ^ 3];
     for q in quads {
+        // Ahead of the hardware prefetcher, which stops at every page: half as fast again on cold textures.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a prefetch reads nothing, whatever the address.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(q.as_ptr().cast::<i8>().wrapping_add(1024), std::arch::x86_64::_MM_HINT_T0);
+        }
         for (lane, c) in l.iter_mut().zip(q) {
             *lane = (*lane ^ u64::from_le_bytes(*c)).wrapping_mul(P).rotate_left(5);
         }
@@ -1237,29 +1256,34 @@ impl Gpu {
             return Ok(());
         }
         let size = w as usize * h as usize * bpb as usize;
-        let off = self.ring_alloc(size, 16)?;
+        if size > READBACK_SIZE {
+            crate::native::warn_once(&format!("write back of a Resolve of {size} bytes not handled"));
+            return Ok(());
+        }
+        let (readback, texels) = self.r.readback;
         self.transition(dest, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let region = vk::BufferImageCopy::default()
-            .buffer_offset(off as u64)
+            .buffer_offset(0)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
             .image_offset(vk::Offset3D { x: at.0 as i32, y: at.1 as i32, z: 0 })
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
         let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-        let ring = self.r.ring;
-        // SAFETY: recording outside a rendering instance, layout set above, region inside the ring.
+        // SAFETY: recording outside a rendering instance, layout set above, region inside the buffer.
         unsafe {
-            self.device.cmd_copy_image_to_buffer(self.cmd, self.images[&dest].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ring, &[region]);
+            self.device.cmd_copy_image_to_buffer(self.cmd, self.images[&dest].image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback, &[region]);
             self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
         }
-        // The ring of the slot the copy is recorded in: submitting moves on to the next one.
-        let texels = self.ring_slice(off, size).as_ptr();
         self.submit_chunk()?;
         self.wait_all_submitted()?;
-        // SAFETY: the copy has completed and nothing records into that slot's ring before it comes round again.
+        // SAFETY: the copy has completed, and the next one into the buffer is recorded after this returns.
         let texels = unsafe { std::slice::from_raw_parts(texels, size) };
         // SAFETY: the texture's memory, checked above to lie inside physical memory.
         let guest = unsafe { std::slice::from_raw_parts_mut(mem::ptr(mem::physical_to_view(phys, 0)), len as usize) };
         tiling::store_2d(texels, guest, (at.0, at.1, w, h), bpb, pitch, t.tiled, t.endian);
+        // This thread wrote guest memory: what was compared or hashed of it, were it also read as vertices or as
+        // another texture, is read again.
+        self.r.mirrors.recheck();
+        self.r.tex.cpu.values_mut().for_each(|c| c.seen = 0);
         Ok(())
     }
 
@@ -1606,6 +1630,8 @@ impl Gpu {
         let desc = [pitch_b, addr, mip_addr, src_len as u32, mip_len as u32, f.width, f.height, d, f.format | (f.endian << 8) | (f.dimension << 12) | (u32::from(f.tiled) << 16) | (u32::from(f.packed_mips) << 17) | ((levels as u32) << 18)];
         let frame = crate::native::frame();
         let tracking = self.r.tex.enabled;
+        // Taken before the bytes are read, tracked or hashed.
+        let now = crate::native::stamp();
         if let Some(e) = self.r.tex.cpu.get_mut(&obj).filter(|e| e.desc == desc) {
             if tracking && e.clean() {
                 texcache::count(texcache::CLEAN);
@@ -1613,7 +1639,7 @@ impl Gpu {
             }
             // Hashing a large texture costs more than a draw's whole recording, and the game fills textures between
             // frames: one check per frame (small textures, which UI code may rewrite between draws, are always checked).
-            if src_len + mip_len > 0x4000 && e.checked == frame {
+            if now.item <= e.seen || (src_len + mip_len > 0x4000 && e.checked == frame) {
                 return Ok(());
             }
         }
@@ -1639,7 +1665,7 @@ impl Gpu {
         texcache::count(texcache::HASHED);
         let hash = hash_bytes(src) ^ if mip_len > 0 { hash_bytes(mip_src).rotate_left(17) } else { 0 };
         if let Some(e) = self.r.tex.cpu.get_mut(&obj).filter(|e| e.desc == desc && e.hash == hash) {
-            (e.granules, e.epoch, e.checked) = (granules, epoch, frame);
+            (e.granules, e.epoch, e.checked, e.seen) = (granules, epoch, frame, now.queued);
             return Ok(());
         }
         // Endianness is a property of the memory words: swap first, then rearrange.
@@ -1711,7 +1737,7 @@ impl Gpu {
         unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.r.ring, self.images[&obj].image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
         self.r.tex.serial += 1;
         let serial = self.r.tex.serial;
-        self.r.tex.cpu.insert(obj, CpuTex { desc, hash, serial, granules, epoch, checked: frame });
+        self.r.tex.cpu.insert(obj, CpuTex { desc, hash, serial, granules, epoch, checked: frame, seen: now.queued });
         Ok(())
     }
 
@@ -1889,12 +1915,15 @@ impl Gpu {
         let vsh = self.shaders.get(&st.vs_container()).ok_or("vertex shader not loaded")?;
         let vs_addr = vsh.address;
         let vs_meta = vsh.meta.clone();
+        let vs_regs = vsh.float_regs;
         let vattrs = &vs_meta.vertex_attrs[..];
         // No pixel shader bound (`SetPixelShader(NULL)`): depth-only pass, nothing is written to the colour target.
+        let mut ps_regs = 0;
         let (ps_addr, ps_meta) = if st.ps == 0 {
             (0, None)
         } else {
             let psh = self.shaders.get(&st.ps_container()).ok_or_else(|| format!("pixel shader {:#x} (container {:#x}) not loaded", st.ps, st.ps_container()))?;
+            ps_regs = psh.float_regs;
             (psh.address, Some(psh.meta.clone()))
         };
         // A pass with no colour target (shadow maps: the guest leaves the previous pixel shader bound) gains nothing
@@ -2060,12 +2089,13 @@ impl Gpu {
                     // SAFETY: the mapped ring; only the ranges the mirrors were given are written.
                     let ring = unsafe { std::slice::from_raw_parts_mut(self.r.ring_ptr, RING_SIZE) };
                     let mut written = 0;
-                    let o = match self.r.mirrors.reuse(ring, base, g, &mut written) {
+                    let now = crate::native::stamp();
+                    let o = match self.r.mirrors.reuse(ring, base, g, now, &mut written) {
                         Some(o) => o,
                         None => {
                             let o = self.ring_alloc(len, 16)?;
                             written = len;
-                            self.r.mirrors.insert(ring, o, base, g);
+                            self.r.mirrors.insert(ring, o, base, g, now);
                             o
                         }
                     };
@@ -2173,15 +2203,20 @@ impl Gpu {
         }
 
         lap.lap(2);
-        // Constants: both 4 KiB blocks, word-swapped.
+        // Constants: of both 4 KiB blocks, the registers the shader can read, word-swapped. The rest of a block is
+        // left as the ring had it: the shader has no way to reach it.
         let constants = |at: u32| match &st.snapshot {
             Some(s) => &s[at as usize..at as usize + UBO_SIZE],
             None => guest_bytes(dev + at, UBO_SIZE),
         };
-        let vs_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(vs_off, UBO_SIZE), constants(layout::current().vs_constants), 2);
-        let ps_off = self.ring_alloc(UBO_SIZE, 256)?;
-        swap_copy(self.ring_slice(ps_off, UBO_SIZE), constants(layout::current().ps_constants), 2);
+        let mut upload = |at: u32, regs: u32| -> Result<usize, String> {
+            let off = self.ring_alloc(UBO_SIZE, 256)?;
+            let len = 16 * regs as usize;
+            swap_copy(self.ring_slice(off, len), &constants(at)[..len], 2);
+            Ok(off)
+        };
+        let vs_off = upload(layout::current().vs_constants, vs_regs)?;
+        let ps_off = upload(layout::current().ps_constants, ps_regs)?;
 
         // Boolean and loop constants: the device's register shadows of 0x4900.. (8 words) and 0x4908.. (32 words).
         let bl_off = self.ring_alloc(BL_BLOCK_SIZE, 256)?;

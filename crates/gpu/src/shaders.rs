@@ -132,6 +132,8 @@ pub struct Shader {
     pub meta: std::sync::Arc<Meta>,
     /// Whether it exports `gl_FragDepth` (a pixel shader that does not and writes no colour target has no effect).
     pub writes_depth: bool,
+    /// Float constant registers it can read, from c0 (see `spv_float_regs`): a draw uploads no more.
+    pub float_regs: u32,
 }
 
 /// Whether SPIR-V `words` decorate a variable `BuiltIn FragDepth`.
@@ -149,6 +151,72 @@ fn spv_writes_depth(words: &[u32]) -> bool {
         i += n;
     }
     false
+}
+
+/// The whole float constant block, in registers.
+pub(crate) const FLOAT_REGS: u32 = 256;
+
+/// How many registers of the float constant block SPIR-V `words` can read: one past the highest constant index, 0
+/// without a block, and the whole block as soon as anything else touches it (relative addressing by a0 / aL, a
+/// block of another shape, a use this does not know).
+fn spv_float_regs(words: &[u32]) -> u32 {
+    use xenos::glsl::{PS_CONSTANTS_BINDING, VS_CONSTANTS_BINDING};
+    // Pointers into the constant blocks that have not selected a register yet, with the id of their pointer type:
+    // the blocks' variables, and what access chains make of them.
+    let mut pointers: crate::geom::FxMap<u32, u32> = Default::default();
+    let mut blocks = Vec::new();
+    let mut defs: crate::geom::FxMap<u32, &[u32]> = Default::default(); // types and constants
+    let (mut regs, mut in_functions) = (0, false);
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return FLOAT_REGS;
+        }
+        let w = &words[i..i + n];
+        i += n;
+        match w[0] & 0xFFFF {
+            // OpDecorate target, Binding (33)
+            71 if n == 4 && w[2] == 33 && (w[3] == VS_CONSTANTS_BINDING || w[3] == PS_CONSTANTS_BINDING) => blocks.push(w[1]),
+            // OpTypeArray, OpTypeStruct, OpTypePointer: result id first. OpConstant: after the type.
+            28 | 30 | 32 if n >= 2 => drop(defs.insert(w[1], w)),
+            43 if n >= 4 => drop(defs.insert(w[2], w)),
+            59 if n >= 4 && blocks.contains(&w[2]) => drop(pointers.insert(w[2], w[1])), // OpVariable
+            54 => in_functions = true, // OpFunction
+            _ if !in_functions => {}
+            // OpAccessChain, OpInBoundsAccessChain: type, result, base, indices.
+            65 | 66 if n >= 4 && pointers.contains_key(&w[3]) => {
+                let get = |id: u32, op: u32| defs.get(&id).filter(|d| d[0] & 0xFFFF == op);
+                let constant = |id: u32| get(id, 43).map(|d| d[3]);
+                let Some(mut ty) = get(pointers[&w[3]], 32).map(|p| p[3]) else { return FLOAT_REGS };
+                let mut selected = false;
+                for &index in &w[4..] {
+                    // Through structs of one member down to the array of 256, whose index is the register.
+                    if let Some(s) = get(ty, 30).filter(|s| s.len() == 3 && constant(index) == Some(0)) {
+                        ty = s[2];
+                        continue;
+                    }
+                    let whole = get(ty, 28).is_some_and(|a| constant(a[3]) == Some(FLOAT_REGS));
+                    match constant(index) {
+                        Some(r) if whole && r < FLOAT_REGS => regs = regs.max(r + 1),
+                        _ => return FLOAT_REGS,
+                    }
+                    selected = true;
+                    break;
+                }
+                if !selected {
+                    pointers.insert(w[2], w[1]);
+                }
+            }
+            // (OpExtInst's instruction number is a literal that may look like an id)
+            op => {
+                if w.iter().enumerate().skip(1).any(|(k, x)| !(op == 12 && k == 4) && pointers.contains_key(x)) {
+                    return FLOAT_REGS;
+                }
+            }
+        }
+    }
+    regs
 }
 
 /// Reads `index.txt` and the `S<n>` files of `dir` into shader modules, keyed by container address.
@@ -170,7 +238,7 @@ pub(crate) fn load(device: &ash::Device, dir: &Path) -> Result<crate::geom::FxMa
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
             .map_err(|e| format!("S{n}: vkCreateShaderModule {e:?}"))?;
-        out.insert(addr, Shader { index: n, address: addr, module, id: fnv_words(&words), meta: meta.into(), writes_depth: spv_writes_depth(&words) });
+        out.insert(addr, Shader { index: n, address: addr, module, id: fnv_words(&words), meta: meta.into(), writes_depth: spv_writes_depth(&words), float_regs: spv_float_regs(&words) });
     }
     Ok(out)
 }
@@ -388,13 +456,28 @@ impl crate::vk::Gpu {
         // SAFETY: valid device and SPIR-V words.
         let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
             .map_err(|e| format!("vkCreateShaderModule {e:?}"))?;
-        Ok(Shader { index, address: addr, module, id, meta: meta.into(), writes_depth: spv_writes_depth(words) })
+        Ok(Shader { index, address: addr, module, id, meta: meta.into(), writes_depth: spv_writes_depth(words), float_regs: spv_float_regs(words) })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_registers_a_shader_can_read() {
+        let regs = |body: &str| {
+            let glsl = format!(
+                "#version 450\nlayout(set = 0, binding = 0, std140) uniform FloatConstants {{ vec4 fc[256]; }};\n\
+                 void main() {{ {body} }}\n"
+            );
+            spv_float_regs(&xenos::spirv::glsl_to_spirv(&glsl, xenos::ShaderKind::Vertex).unwrap())
+        };
+        assert_eq!(regs("gl_Position = fc[3] + fc[17].wzyx + vec4(fc[5].y);"), 18);
+        assert_eq!(regs("gl_Position = vec4(0.0);"), 0);
+        assert_eq!(regs("int a0 = int(gl_VertexIndex); gl_Position = fc[clamp(3 + a0, 0, 255)];"), FLOAT_REGS);
+        assert_eq!(regs("gl_Position = max(fc[40], fc[2]);"), 41);
+    }
 
     #[test]
     fn parse_meta() {

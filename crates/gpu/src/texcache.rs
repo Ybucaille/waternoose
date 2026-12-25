@@ -23,6 +23,8 @@ pub(crate) struct CpuTex {
     pub epoch: u64,
     /// Frame the bytes were last hashed in.
     pub checked: u64,
+    /// Last item queued at that hash: those up to it need no other (see `native::Stamp`). 0 when unknown.
+    pub seen: u64,
 }
 
 impl CpuTex {
@@ -144,7 +146,7 @@ mod tests {
         let epoch = watch::epoch();
         assert!(watch::track(&watch::granules(p, 64).unwrap().collect::<Vec<_>>(), &mut granules));
         let mut t = TexCache::new();
-        t.cpu.insert(7, CpuTex { desc: [0; 9], hash: 1, serial: 5, granules, epoch, checked: 0 });
+        t.cpu.insert(7, CpuTex { desc: [0; 9], hash: 1, serial: 5, granules, epoch, checked: 0, seen: 0 });
         let key = SlotKey { obj: 1, header: [2; 6], fetch: [3; 6], dimension: 0 };
         t.remember(key, memo(&t, Some(5)));
         assert_eq!(t.lookup(&key).map(|m| m.word), Some(3));

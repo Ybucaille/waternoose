@@ -1240,6 +1240,25 @@ fn queued() -> bool {
     !*OFF.get_or_init(|| std::env::var_os("WN_NO_GPU_THREAD").is_some()) && layout::current().build == t::LAYOUT.build && ring_live()
 }
 
+thread_local! {
+    /// Number of the queue item the thread is running; on the synchronous path, one no look at memory covers.
+    static ITEM: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Where the work running stands against the guest, taken before guest memory is read.
+#[derive(Clone, Copy)]
+pub(crate) struct Stamp {
+    /// Number of the item running.
+    pub item: u64,
+    /// Number of the last item queued. What the guest wrote before queuing one is visible from here on, so
+    /// what is read now serves every item up to this one: their data was written before their calls.
+    pub queued: u64,
+}
+
+pub(crate) fn stamp() -> Stamp {
+    Stamp { item: ITEM.get(), queued: QUEUE.get().map_or(0, Queue::enqueued) }
+}
+
 /// The queue, with its consumer started on first use.
 fn queue() -> &'static Queue<Job> {
     QUEUE.get_or_init(|| {
@@ -1250,6 +1269,7 @@ fn queue() -> &'static Queue<Job> {
                 let q = queue();
                 loop {
                     let (seq, job) = q.pop();
+                    ITEM.set(seq);
                     let run = std::panic::AssertUnwindSafe(|| {
                         layout::set(job.layout);
                         ITEM_FRAME.set(Some(job.frame));
