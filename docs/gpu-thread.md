@@ -64,10 +64,14 @@ of the guest. `watch::tick` moves to the present item.
 ## Ordering with the ring
 
 `gpu-cp` reads `CP_RB_WPTR`, then samples `enqueued` (in that order: every operation called before the kick is then
-counted). Before the first packet of that batch with an effect the guest can see (`INTERRUPT`, `EVENT_WRITE_SHD`,
-`MEM_WRITE`, `COND_WRITE` to memory, scratch write-back, read pointer write-back) it waits until `completed` reaches
-the sample. This holds a fence a little longer than needed (operations called between the fence and the kick count
-too), never less. The kernel crate does not depend on the gpu crate: the wait is a hook that `run` installs.
+counted). It also looks at the pointer while it waits (for the queue or for `WAIT_REG_MEM`) and after an interrupt
+handler, noting each new value with its own sample, and then executes the ring kick by kick: a fence does not wait for
+operations called after a later kick. The list is bounded (the last entry absorbs what does not fit, waiting longer) and
+forgotten when the ring is set up again. Before the first packet of a kick with an effect the guest can see
+(`INTERRUPT`, `EVENT_WRITE_SHD`, `MEM_WRITE`, `COND_WRITE` to memory, scratch write-back, read pointer write-back) it
+waits until `completed` reaches the kick's sample; the read pointer is written back after each kick. This holds a fence
+a little longer than needed (operations called between the fence and the kick count too), never less. The kernel crate
+does not depend on the gpu crate: the wait is a hook that `run` installs.
 
 ## Buffer locks
 

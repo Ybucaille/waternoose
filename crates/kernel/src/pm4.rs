@@ -7,7 +7,7 @@
 
 use crate::video::{gpu_state, GpuState};
 use runtime::mem;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -43,17 +43,74 @@ pub struct Pm4 {
     pub regs: BTreeMap<u32, u32>,
     /// Frame counter written by `EVENT_WRITE_SHD` when the initiator asks for it.
     pub counter: u32,
-    /// The wait still due before the next effect the guest can see: the [`Gate`]'s function and its sample.
-    pub hold: Option<(fn(u64), u64)>,
+    /// The wait still due before the next effect the guest can see: the [`Gate`]'s wait and its sample.
+    pub hold: Option<(Wait, u64)>,
+    /// The kicks of the primary ring not yet executed.
+    pub kicks: Kicks,
 }
 
 /// Holds back what the guest can see of the ring until work done elsewhere has caught up (the GPU thread of
 /// `crates/gpu`, which this crate does not depend on; `run` installs it). `sample` is taken after `CP_RB_WPTR`
-/// is read, so it covers every call made before that kick; `wait` returns once that much is done.
+/// is read, so it covers every call made before that kick; `wait` waits at most the given time for that much to
+/// be done and says whether it is.
 #[derive(Clone, Copy)]
 pub struct Gate {
     pub sample: fn() -> u64,
-    pub wait: fn(u64),
+    pub wait: Wait,
+}
+
+pub type Wait = fn(u64, Duration) -> bool;
+
+/// How long a gate wait sleeps between two looks at the write pointer.
+const WATCH: Duration = Duration::from_micros(100);
+
+/// Kicks noted apart at most; beyond that the last one absorbs the new ones.
+const MAX_KICKS: usize = 64;
+
+/// The write pointers seen and not yet executed, each with the gate's sample taken right after it was read, so
+/// that the packets of one kick do not wait for work called after a later one.
+#[derive(Default)]
+pub struct Kicks {
+    /// Guest address of `CP_RB_WPTR`; 0: nothing to watch.
+    wptr_addr: u32,
+    /// Ring size in dwords, minus one.
+    mask: u32,
+    /// Physical address of the ring.
+    ring: u32,
+    /// The last write pointer noted.
+    last: u32,
+    list: VecDeque<(u32, u64)>,
+    gate: Option<Gate>,
+}
+
+impl Kicks {
+    /// Sets the ring watched; the kicks noted for another one are forgotten. `rptr` is where execution stands.
+    fn set_ring(&mut self, ring: u32, size: u32, rptr: u32) {
+        if (ring, size - 1) != (self.ring, self.mask) {
+            (self.ring, self.mask, self.last) = (ring, size - 1, rptr);
+            self.list.clear();
+        }
+    }
+
+    /// Notes the write pointer if it moved.
+    fn note(&mut self) {
+        if self.wptr_addr == 0 {
+            return;
+        }
+        let wptr = mem::r32(self.wptr_addr) & self.mask;
+        if wptr == self.last {
+            return;
+        }
+        // The write pointer first, the sample after: see `Gate`.
+        fence(Ordering::SeqCst);
+        let sample = self.gate.map_or(0, |g| (g.sample)());
+        pm4_log(format_args!("kick {:#x} -> {wptr:#x}", self.last));
+        self.last = wptr;
+        if self.list.len() >= MAX_KICKS {
+            self.list.pop_back();
+        }
+        self.list.push_back((wptr, sample));
+    }
 }
 
 static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
@@ -124,11 +181,27 @@ const SCRATCH_UMSK: u32 = 0x01DC;
 const SCRATCH_ADDR: u32 = 0x01DD;
 
 impl Pm4 {
-    /// Waits for the gate, once per batch, before anything the guest can see.
+    /// Waits for the gate, once per kick, before anything the guest can see; later kicks are noted meanwhile.
     fn settle(&mut self) {
         if let Some((wait, sample)) = self.hold.take() {
-            wait(sample);
+            self.kicks.note();
+            while !wait(sample, WATCH) {
+                self.kicks.note();
+            }
         }
+    }
+
+    /// Executes the oldest kick not yet executed, from `rptr`, in the ring at guest address `base`; false if the
+    /// guest has not moved the write pointer.
+    fn next_kick(&mut self, base: u32, rptr: &mut u32) -> bool {
+        self.kicks.note();
+        let Some((wptr, sample)) = self.kicks.list.pop_front() else { return false };
+        self.hold = self.kicks.gate.map(|g| (g.wait, sample));
+        let mask = self.kicks.mask;
+        // In one pass, wrapping: Direct3D lets a packet (an indirect buffer, say) straddle the end of the ring.
+        self.run_ring(base, mask, *rptr, wptr.wrapping_sub(*rptr) & mask, 0);
+        *rptr = wptr;
+        true
     }
 
     /// Writes a GPU register. A scratch register whose bit is set in `SCRATCH_UMSK` is also written to
@@ -214,6 +287,8 @@ impl Pm4 {
                 Some(f) => f(w(0)),
                 None => self.interrupts.push(w(0)),
                 }
+                // The handler may have taken a while.
+                self.kicks.note();
             }
             OP_EVENT_WRITE_SHD if n >= 3 => {
                 let value = if w(0) >> 31 != 0 { self.counter } else { w(2) };
@@ -263,6 +338,7 @@ impl Pm4 {
                     let start = std::time::Instant::now();
                     let mut warned = false;
                     while !compare(info, load(poll) & mask, reference) {
+                        self.kicks.note();
                         // Spin briefly (the guest usually retires the segment within microseconds; a sleep
                         // costs 150 us or more), then back off so a long stall does not burn a core.
                         if wait >= 0x100 && start.elapsed() > Duration::from_micros(300) {
@@ -309,16 +385,6 @@ fn ring_dwords(g: &GpuState) -> u32 {
     1u32 << (g.ring_log2.min(20) + 1)
 }
 
-/// Executes the ring between the read pointer and `wptr` (dwords). Returns the interrupts to deliver.
-fn consume(pm4: &mut Pm4, g: &GpuState, wptr: u32, rptr: &mut u32) -> Vec<u32> {
-    let size = ring_dwords(g);
-    let wptr = wptr & (size - 1);
-    // In one pass, wrapping: Direct3D lets a packet (an indirect buffer, say) straddle the end of the ring.
-    pm4.run_ring(view(g.ring_phys), size - 1, *rptr, wptr.wrapping_sub(*rptr) & (size - 1), 0);
-    *rptr = wptr;
-    pm4.take_interrupts()
-}
-
 /// Starts the command processor thread (once the ring exists): polls `CP_RB_WPTR`, executes new packets,
 /// delivers `INTERRUPT`s as `callback(1, context)`, and copies the read pointer to the writeback address.
 pub fn start() {
@@ -362,21 +428,20 @@ pub fn start() {
                 continue;
             }
             // The 3-dword-aligned write pointer lives in the GPU register window (dwords).
-            let wptr = mem::r32(0x7FC8_0714);
+            pm4.kicks.wptr_addr = 0x7FC8_0714;
+            pm4.kicks.gate = GATE.get().copied();
             let size = ring_dwords(&g);
             if trace && last_print.elapsed() > Duration::from_secs(2) {
                 last_print = std::time::Instant::now();
+                let wptr = mem::r32(0x7FC8_0714);
                 eprintln!("[pm4] wptr {wptr:#x} rptr {rptr:#x} ring {:#x}/2^{}: {}", g.ring_phys, g.ring_log2, pm4.histogram());
             }
-            if wptr & (size - 1) == rptr {
+            pm4.kicks.set_ring(g.ring_phys, size, rptr);
+            if !pm4.next_kick(view(g.ring_phys), &mut rptr) {
                 continue;
             }
             idle_since = std::time::Instant::now();
-            pm4_log(format_args!("kick {rptr:#x} -> {wptr:#x}"));
-            // The write pointer first, the sample after: see `Gate`.
-            fence(Ordering::SeqCst);
-            pm4.hold = GATE.get().map(|g| (g.wait, (g.sample)()));
-            consume(&mut pm4, &g, wptr, &mut rptr);
+            pm4.take_interrupts();
             RPTR.store(rptr, Ordering::Relaxed);
             // The read pointer write-back Direct3D watches to tell that the GPU still makes progress.
             if g.writeback != 0 {
@@ -480,13 +545,76 @@ mod tests {
         mem::init().unwrap();
         let phys = mem::phys_alloc(0x1000, 0x1000).unwrap();
         let ring = mem::sys_alloc(0x100, 16);
-        let mut pm4 = Pm4 { hold: Some((|s| assert_eq!(WAITED.fetch_add(s, Ordering::SeqCst), 0), 7)), ..Default::default() };
+        let mut pm4 = Pm4 { hold: Some((|s, _| { assert_eq!(WAITED.fetch_add(s, Ordering::SeqCst), 0); true }, 7)), ..Default::default() };
         put(ring, &[t3(OP_NOP, 1), 0]);
         pm4.run(ring, 2, 0);
         assert_eq!(WAITED.load(Ordering::SeqCst), 0);
         put(ring, &[t3(OP_MEM_WRITE, 2), phys | 2, 1, t3(OP_INTERRUPT, 1), 1]);
         pm4.run(ring, 5, 0);
         assert_eq!(WAITED.load(Ordering::SeqCst), 7);
+    }
+
+    #[test]
+    fn kicks_noted_during_a_wait_keep_their_own_samples() {
+        // The guest, played by the gate's wait: two more kicks while the first one is held, the second of them
+        // wrapping around the ring.
+        static ENQUEUED: AtomicU64 = AtomicU64::new(3);
+        static WPTR: AtomicU32 = AtomicU32::new(0);
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static SAMPLES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        fn kick(wptr: u32, enqueued: u64) {
+            ENQUEUED.store(enqueued, Ordering::SeqCst);
+            mem::w32(WPTR.load(Ordering::SeqCst), wptr);
+        }
+        fn wait(sample: u64, _: Duration) -> bool {
+            match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => kick(14, 5),
+                1 => kick(2, 8),
+                _ => {
+                    ENQUEUED.store(100, Ordering::SeqCst);
+                    SAMPLES.lock().unwrap().push(sample);
+                    return true;
+                }
+            }
+            false
+        }
+        mem::init().unwrap();
+        let ring = mem::sys_alloc(0x40, 16);
+        let wptr = mem::sys_alloc(0x10, 16);
+        WPTR.store(wptr, Ordering::SeqCst);
+        // A 16-dword ring read from dword 10: INTERRUPTs at 10, 12 and, straddling the end, 14 to 1.
+        put(ring + 4 * 10, &[t3(OP_INTERRUPT, 1), 1, t3(OP_INTERRUPT, 1), 2, t3(OP_NOP, 1), 0]);
+        put(ring, &[t3(OP_INTERRUPT, 1), 3]);
+        mem::w32(wptr, 12);
+        let gate = Gate { sample: || ENQUEUED.load(Ordering::SeqCst), wait };
+        let mut pm4 = Pm4 { kicks: Kicks { wptr_addr: wptr, gate: Some(gate), ..Default::default() }, ..Default::default() };
+        let mut rptr = 10;
+        pm4.kicks.set_ring(ring, 16, rptr);
+        assert!(pm4.next_kick(ring, &mut rptr));
+        assert_eq!((rptr, pm4.take_interrupts()), (12, vec![1]));
+        assert!(pm4.next_kick(ring, &mut rptr));
+        assert_eq!((rptr, pm4.take_interrupts()), (14, vec![2]));
+        assert!(pm4.next_kick(ring, &mut rptr));
+        assert_eq!((rptr, pm4.take_interrupts()), (2, vec![3]));
+        assert!(!pm4.next_kick(ring, &mut rptr));
+        assert_eq!(*SAMPLES.lock().unwrap(), [3, 5, 8]);
+    }
+
+    #[test]
+    fn the_list_of_kicks_is_bounded_and_forgotten_with_its_ring() {
+        mem::init().unwrap();
+        let wptr = mem::sys_alloc(0x10, 16);
+        let mut kicks = Kicks { wptr_addr: wptr, ..Default::default() };
+        kicks.set_ring(0x1000, 256, 0);
+        for i in 1..=MAX_KICKS as u32 + 3 {
+            mem::w32(wptr, i);
+            kicks.note();
+            kicks.note();
+        }
+        assert_eq!(kicks.list.len(), MAX_KICKS);
+        assert_eq!(kicks.list.back(), Some(&(MAX_KICKS as u32 + 3, 0)));
+        kicks.set_ring(0x2000, 256, 0);
+        assert!(kicks.list.is_empty());
     }
 
     #[test]

@@ -154,6 +154,23 @@ impl<T> Queue<T> {
         t0.elapsed()
     }
 
+    /// [`Queue::wait`] for at most `timeout`: whether item `seq` is finished, and the time waited.
+    pub fn wait_timeout(&self, seq: u64, timeout: Duration) -> (bool, Duration) {
+        if self.completed() >= seq {
+            return (true, Duration::ZERO);
+        }
+        let t0 = Instant::now();
+        let mut g = self.lock();
+        while self.completed() < seq {
+            let Some(left) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else { break };
+            g.waiters += 1;
+            g = self.progress.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            g.waiters -= 1;
+        }
+        drop(g);
+        (self.completed() >= seq, t0.elapsed())
+    }
+
     /// The time the consumer slept since the last call.
     pub fn take_idle(&self) -> Duration {
         Duration::from_nanos(self.idle.swap(0, Ordering::Relaxed))
@@ -209,6 +226,16 @@ mod tests {
         q.done(2);
         t.join().unwrap();
         assert_eq!(q.wait(2), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_timed_wait_gives_up_and_later_succeeds() {
+        let q = Queue::new(16);
+        q.push(1);
+        assert!(!q.wait_timeout(1, SHORT).0);
+        q.pop();
+        q.done(1);
+        assert_eq!(q.wait_timeout(1, SHORT), (true, Duration::ZERO));
     }
 
     #[test]

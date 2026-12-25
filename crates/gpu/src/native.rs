@@ -1386,11 +1386,12 @@ pub fn gpu_sample() -> u64 {
     QUEUE.get().map_or(0, Queue::enqueued)
 }
 
-/// Waits until every operation up to `seq` ([`gpu_sample`]) is done.
-pub fn gpu_wait(seq: u64) {
-    if let Some(q) = QUEUE.get() {
-        count_wait(&CP_WAIT, q.wait(seq));
-    }
+/// Waits at most `timeout` until every operation up to `seq` ([`gpu_sample`]) is done; whether it is.
+pub fn gpu_wait(seq: u64, timeout: std::time::Duration) -> bool {
+    let Some(q) = QUEUE.get() else { return true };
+    let (done, waited) = q.wait_timeout(seq, timeout);
+    count_wait(&CP_WAIT, waited);
+    done
 }
 
 // `WN_GPU_THREAD_CHECK=1`: the guest memory a draw reads (its indices and the vertices they reach) is hashed at the
